@@ -472,3 +472,48 @@ fn a_merge_far_bigger_than_usual_waits_for_a_review() {
     try_merge(db, &mut bot, "ten", "update t set v = 4 where id <= 10").unwrap_err();
     assert!(review_of(db, "ten").0.contains("usually change"));
 }
+
+/// The merge ledger names the policy each merge into main was judged by, a hash of that policy's row, and how it got
+/// in: "merged" on its own, "approved" with the hold's reasons when a person approved it. An approval of a world
+/// written to since it was held is refused, as it would merge what wasn't reviewed.
+#[test]
+fn the_ledger_records_the_policy_its_hash_and_an_approval() {
+    let t = open(
+        "ledger",
+        "create table payments (id int primary key, amount int);
+         create merge policy p with (row_rules = 'payments: new.amount >= -50')",
+    );
+    let db = &t.db;
+    let last = || db.ledger_rows().unwrap().pop().expect("a ledger row");
+    let mut bot = agent(db, "bot", &WRITER, Some("p"));
+    try_merge(db, &mut bot, "ok", "insert into payments values (1, 10)").unwrap();
+    let ok = last();
+    assert_eq!(ok["policy"], "p", "{ok}");
+    assert_eq!(ok["verdict"], "merged", "{ok}");
+    assert_eq!(ok["actor"], "bot", "{ok}");
+    let hash = ok["policy_hash"].as_str().unwrap_or_else(|| panic!("no policy hash: {ok}")).to_string();
+    assert_eq!(hash.len(), 64, "{ok}");
+
+    // held, then written to: approving it is refused, and nothing reaches main
+    try_merge(db, &mut bot, "late", "insert into payments values (2, -500)").unwrap_err();
+    bot.run(db, "use world late; insert into payments values (3, 1); use world main", &[]).unwrap();
+    let e = run(db, MAIN, "review world late approve", &[]).unwrap_err();
+    assert_eq!(e.code, "40001", "{}", e.message);
+    assert_eq!(count(db, "select count(*) from payments"), "1");
+
+    // held and approved by a person as it was held: in the ledger as approved, under the policy that held it
+    try_merge(db, &mut bot, "big", "insert into payments values (4, -500)").unwrap_err();
+    run(db, MAIN, "review world big approve reason 'checked'", &[]).unwrap();
+    let big = last();
+    assert_eq!(big["verdict"], "approved", "{big}");
+    assert_eq!(big["policy"], "p", "{big}");
+    assert_eq!(big["policy_hash"], hash.as_str(), "the same rules: {big}");
+    assert!(big["reasons"].to_string().contains("payments: new.amount >= -50"), "{big}");
+
+    // the rules changed: the next merge names their new hash
+    run(db, MAIN, "alter merge policy p set (row_rules = 'payments: new.amount >= -100')", &[]).unwrap();
+    try_merge(db, &mut bot, "after", "insert into payments values (5, -80)").unwrap();
+    let after = last();
+    assert_ne!(after["policy_hash"], hash.as_str(), "{after}");
+    assert_eq!(after["verdict"], "merged", "{after}");
+}

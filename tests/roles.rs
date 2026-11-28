@@ -473,9 +473,11 @@ fn a_roles_settings_apply_when_it_logs_in() {
 fn the_superusers_and_a_databases_settings_apply_when_logging_in() {
     let (_server, port) = start("dbconfig", None);
     let mut admin = connect(port, "admin").unwrap();
+    // (on its own: CREATE DATABASE can't run in a script of several statements, one transaction, as in Postgres)
+    admin.batch_execute("create database app").unwrap();
     admin
         .batch_execute(
-            "create schema s; create role r2_cfg login; create database app;
+            "create schema s; create role r2_cfg login;
              alter role postgres set statement_timeout = '9s';
              alter database app set search_path = s, public; alter database app set statement_timeout = '3s';
              alter database app set \"app.settings.jwt_secret\" to 'shh';

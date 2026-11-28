@@ -1494,6 +1494,38 @@ fn gone_since(past: &View, now: &View, st: &Stmt) -> Result<Option<(String, Opti
     Ok(None)
 }
 
+/// A table read AS OF a moment (`FROM t AS OF '-1 second'`), `name` as stored: the statement's privileges were
+/// checked against the catalog now, so a table dropped since (none of its name now) or dropped and made again (one
+/// of another owner now) would be read with no check of its own. Then the role needs SELECT on the table as it was,
+/// its owner and ACL of that moment, or it is refused (42501) as a read of the whole world as it was would be.
+pub(crate) fn past_source(past: &View, now: &View, name: &str) -> Result<()> {
+    if !now.core.has_privileges() {
+        return Ok(());
+    }
+    let Some(who) = roles::current() else { return Ok(()) };
+    if who.superuser {
+        return Ok(());
+    }
+    let Some(then) = rel(past, name)? else { return Ok(()) };
+    if rel(now, name)?.is_some_and(|o| o.owner == then.owner) {
+        return Ok(());
+    }
+    if then.has(&who, SELECT) {
+        return Ok(());
+    }
+    Err(SqlError {
+        code: "42501",
+        message: format!("permission denied for table {}", rel_part(name)),
+        info: Some(Box::new(Violation {
+            detail: Some(format!(
+                "Relation \"{name}\" as it was then isn't the relation of its name now (dropped, or dropped and \
+                 made again since), and this role had no SELECT on it then."
+            )),
+            ..Violation::default()
+        })),
+    })
+}
+
 /// 42501 for a statement only a superuser may run (see `superuser_only`).
 fn only_superusers(st: &Stmt) -> Result<()> {
     match superuser_only(st) {
@@ -1960,6 +1992,41 @@ fn ddl(v: &View, who: &Who, st: &Stmt) -> Result<()> {
                 let (f, t) = (ty(from)?, ty(to)?);
                 if !owns(&f) && !owns(&t) {
                     return err("42501", format!("must be owner of type {} or type {}", f.name, t.name));
+                }
+            }
+        }
+        // an operator: CREATE needs CREATE on its schema and EXECUTE on its function, as Postgres's DefineOperator
+        // asks (its function runs as whoever uses the operator); DROP its owner's or its schema's, ALTER its owner's, as
+        // RemoveObjects and AlterOperator ask. One made before operators kept an owner is the bootstrap superuser's, in
+        // public. (CREATE of one that is there is left to the statement's 42710.)
+        Stmt::UserDef { tag: "CREATE OPERATOR", key, json: Some(j), .. } if v.get(key)?.is_none() => {
+            let j: serde_json::Value = serde_json::from_str(j).unwrap_or_default();
+            let at =
+                j["schema"].as_str().map(str::to_string).or_else(current_schema).unwrap_or_else(|| "public".into());
+            let s = schema(v, &at)?;
+            if !s.has(who, CREATE) {
+                return Err(s.denied());
+            }
+            let types: Vec<Type> =
+                [&j["left"], &j["right"]].into_iter().filter_map(|t| t.as_str().and_then(Type::from_name)).collect();
+            if let Some(name) = j["func"].as_str()
+                && let Some(f) = functions::find_routine(v, name, Some(&types[..]))?
+                && !func(v, &f)?.has(who, EXECUTE)
+            {
+                return err("42501", format!("permission denied for function {}", shown_name(&f.name)));
+            }
+        }
+        Stmt::UserDef { tag: tag @ ("DROP OPERATOR" | "ALTER OPERATOR"), key, .. } => {
+            if let Some(raw) = v.get(key)? {
+                let row: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                let owner = row["owner"].as_i64().unwrap_or(BOOTSTRAP);
+                let by_schema =
+                    *tag == "DROP OPERATOR" && owns(&schema(v, row["schema"].as_str().unwrap_or("public"))?);
+                if !who.has_privs_of(owner) && !by_schema {
+                    return err(
+                        "42501",
+                        format!("must be owner of operator {}", row["sym"].as_str().unwrap_or_default()),
+                    );
                 }
             }
         }

@@ -90,3 +90,84 @@ fn transaction_commands_with_nothing_to_do() {
     assert_eq!(said(&db, &mut s, "begin"), ["WARNING: there is already a transaction in progress"]);
     assert!(said(&db, &mut s, "commit").is_empty());
 }
+
+/// Publications, subscriptions, foreign tables and tablespaces are kept in the catalog and do nothing here: each is
+/// made with its usual tag (a dump restores) and a WARNING saying so, or refused (0A000) when the session says
+/// `chronos.catalog_only_objects = error`.
+#[test]
+fn catalog_only_objects_warn_or_are_refused() {
+    let (db, mut s) = setup();
+    let warned = |db: &Db, s: &mut Session, sql: &str, want: &str| {
+        let n = said(db, s, sql);
+        assert!(n.iter().any(|m| m.starts_with("WARNING: ") && m.contains(want)), "{sql}: {n:?}");
+    };
+    let tag = |db: &Db, s: &mut Session, sql: &str| s.run(db, sql, &[]).unwrap().pop().unwrap().tag;
+    take_notices();
+    assert_eq!(tag(&db, &mut s, "create publication p for table t"), "CREATE PUBLICATION");
+    assert!(
+        take_notices().iter().any(|n| n.code == "01000"
+            && n.message
+                == "publication \"p\" was created, but Chronos has no logical replication: no changes are sent"),
+        "the warning's words and code"
+    );
+    s.run(&db, "create table u (id int primary key)", &[]).unwrap();
+    warned(
+        &db,
+        &mut s,
+        "alter publication p add table u",
+        "publication \"p\" was changed, but Chronos has no logical replication",
+    );
+    // dropping one, or renaming it, says nothing
+    assert!(said(&db, &mut s, "alter publication p rename to p2").is_empty());
+    warned(
+        &db,
+        &mut s,
+        "create subscription sub connection 'dbname=x' publication p2 with (connect = false, slot_name = none)",
+        "subscription was created, but Chronos has no logical replication: nothing is received",
+    );
+    s.run(&db, "create foreign data wrapper w", &[]).unwrap();
+    s.run(&db, "create server srv foreign data wrapper w", &[]).unwrap();
+    warned(
+        &db,
+        &mut s,
+        "create foreign table f (a int) server srv",
+        "foreign table \"f\" was created, but Chronos reaches no other server",
+    );
+    s.run(&db, "set allow_in_place_tablespaces = true", &[]).unwrap();
+    warned(
+        &db,
+        &mut s,
+        "create tablespace ts location ''",
+        "tablespace \"ts\" was created, but Chronos keeps no files",
+    );
+    warned(
+        &db,
+        &mut s,
+        "alter table t set tablespace ts",
+        "\"t\" was moved to tablespace \"ts\", but Chronos keeps no files",
+    );
+    // back to the default: nothing to say
+    assert!(!said(&db, &mut s, "alter table t set tablespace pg_default").iter().any(|m| m.contains("keeps no files")));
+    assert!(said(&db, &mut s, "drop publication p2").is_empty());
+
+    // a strict session refuses them, before anything is made
+    let shown = s.run(&db, "show chronos.catalog_only_objects", &[]).unwrap();
+    assert_eq!(shown[0].rows[0][0].to_text(), "warn", "the default");
+    s.run(&db, "set chronos.catalog_only_objects = error", &[]).unwrap();
+    for sql in [
+        "create publication q for table t",
+        "create subscription sub2 connection 'dbname=x' publication q with (connect = false, slot_name = none)",
+        "create foreign table g (a int) server srv",
+        "create tablespace ts2 location ''",
+        "alter table t set tablespace ts",
+    ] {
+        let e = s.run(&db, sql, &[]).expect_err(sql);
+        assert_eq!(e.code, "0A000", "{sql}: {e}");
+        assert!(e.message.contains("chronos.catalog_only_objects = error"), "{sql}: {e}");
+    }
+    let made = s.run(&db, "select count(*) from pg_publication where pubname = 'q'", &[]).unwrap();
+    assert_eq!(made[0].rows[0][0].to_text(), "0");
+    assert_eq!(s.run(&db, "set chronos.catalog_only_objects = sometimes", &[]).unwrap_err().code, "22023");
+    s.run(&db, "reset chronos.catalog_only_objects", &[]).unwrap();
+    assert_eq!(tag(&db, &mut s, "create publication q for table t"), "CREATE PUBLICATION");
+}

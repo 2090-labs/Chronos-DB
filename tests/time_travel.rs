@@ -102,6 +102,49 @@ fn read_restore_fork_and_diff_the_past() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What docs/security.md promises of a deleted row: gone from queries at once, still in history within the window,
+/// and out of history (and the log) once the window has passed and a checkpoint has run, after a reopen too.
+#[test]
+fn a_deleted_row_leaves_history_after_the_window_and_a_checkpoint() {
+    use chronos::sql::{Session, Value};
+    let dir = std::env::temp_dir().join(format!("chronos-time-delete-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let mut s = Session::new(MAIN);
+    s.run(&db, "create table people (id int primary key, email text)", &[]).unwrap();
+    s.run(&db, "insert into people values (1, 'ada@example.com'), (2, 'bob@example.com')", &[]).unwrap();
+    let count = |sql: &str, p: &[Value]| -> Result<String, String> {
+        let out = Session::new(MAIN).run(&db, sql, p).map_err(|e| e.message)?;
+        Ok(out.last().unwrap().rows[0][0].to_text())
+    };
+    let then = Value::Text(count("select now()::text", &[]).unwrap());
+    let before = mark();
+    s.run(&db, "delete from people where id = 1", &[]).unwrap();
+    assert_eq!(count("select count(*) from people where id = 1", &[]).unwrap(), "0", "gone from queries at once");
+    let p = std::slice::from_ref(&then);
+    let as_of = "select count(*) from people as of $1 where id = 1";
+    assert_eq!(count(as_of, p).unwrap(), "1", "still in history within the window");
+    db.checkpoint().unwrap();
+    assert_eq!(count(as_of, p).unwrap(), "1", "a checkpoint alone keeps the window");
+
+    // the window passes (none kept), then a checkpoint cuts history
+    s.run(&db, "alter system set history_retention = '0'", &[]).unwrap();
+    db.checkpoint().unwrap();
+    let e = count(as_of, p).unwrap_err();
+    assert!(e.contains("history starts at"), "{e}");
+    assert!(db.view_at(MAIN, before).is_err());
+    assert_eq!(count("select count(*) from people", &[]).unwrap(), "1", "the rows kept stay");
+    drop(s);
+    drop(db);
+
+    // and after a reopen: nothing on disk brings the row back into history
+    let db = Db::open(&dir).unwrap();
+    let e = db.view_at(MAIN, before).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("history starts at"), "{e}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An open world's writes are logged in batches, after records made later (a batch goes in when
 /// something needs it: here, the reads of the past), yet each keeps its own time: the past shows
 /// it from the moment it was made, history lists it then, and both hold across a restart.

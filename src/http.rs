@@ -36,6 +36,13 @@ pub struct Request {
 }
 
 impl Request {
+    /// A request as `read` makes it from its headers, for tests.
+    #[cfg(test)]
+    pub fn of(method: &str, path: &str, headers: &[(&str, &str)], peer: Option<std::net::IpAddr>) -> Request {
+        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Request { method: method.into(), path: path.into(), headers, body: vec![], peer }
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
@@ -61,8 +68,23 @@ pub fn live() -> usize {
 /// Connections from one address that have not yet said who they are (logged in, or sent an admitted request): a client
 /// that opens connections and says nothing would otherwise hold every slot until each one's login time runs out,
 /// shutting everyone out, the admin too. Past this many from its address, a new one is refused as one past the limit.
-/// shortcut: per address, so many addresses at once still fill the slots; a reserve for the admin if that shows.
+/// Per address, so many addresses at once could still fill the slots: `RESERVE` keeps some for the admin.
 const UNKNOWN_PER_ADDRESS: usize = 64;
+
+/// Connections past `max_connections()` kept for the admin token over HTTP: a flood of clients from many addresses
+/// can fill the others, and the owner must still get in to see and stop it. One taken from the reserve is served only
+/// if its first request sends the admin token (see `reserved`); a Postgres login can't use it.
+pub const RESERVE: usize = 4;
+
+thread_local! {
+    /// The connection this thread serves holds one of the admin's reserved slots.
+    static RESERVED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the connection this thread serves took one of the slots kept for the admin (see `RESERVE`).
+pub fn reserved() -> bool {
+    RESERVED.get()
+}
 
 static UNKNOWN: LazyLock<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>> =
     LazyLock::new(Default::default);
@@ -126,18 +148,27 @@ pub fn connections<F: Fn(TcpStream) + Sync>(l: &TcpListener, refuse: impl Fn(Tcp
                     continue;
                 }
             };
-            let Some(unknown) = Unknown::take(c.peer_addr().ok().map(|a| a.ip())) else {
+            let peer = c.peer_addr().ok().map(|a| a.ip());
+            // (an address opening connections faster than CHRONOS_CONN_RATE a second: see `rate`)
+            if !crate::rate::connection(peer) {
+                refuse(c);
+                continue;
+            }
+            let Some(unknown) = Unknown::take(peer) else {
                 refuse(c);
                 continue;
             };
-            if live.fetch_add(1, Ordering::SeqCst) >= max {
+            let n = live.fetch_add(1, Ordering::SeqCst);
+            if n >= max + RESERVE {
                 live.fetch_sub(1, Ordering::SeqCst);
                 refuse(c);
                 continue;
             }
+            let reserve = n >= max;
             let f = &f;
             let spawned = std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, move || {
                 let _slot = Release(live);
+                RESERVED.set(reserve);
                 THIS_UNKNOWN.with(|u| *u.borrow_mut() = Some(unknown));
                 guarded(|| f(c));
                 known(); // (a thread outlives its connection only here: give the place back now)

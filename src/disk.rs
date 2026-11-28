@@ -1482,6 +1482,18 @@ pub(crate) fn copy_database(
             copy(&e.path(), &to.join("pages").join(e.file_name()), None, &[])?;
         }
     }
+    // the security audit's months (see `secaudit`): the month being written is copied as far as it has been, and a
+    // line cut short at its end is one a reader skips
+    if dir.join("audit").is_dir() {
+        private_dir_all(&to.join("audit"))?;
+        for e in fs::read_dir(dir.join("audit"))? {
+            let e = e?;
+            if e.file_name().to_str().is_some_and(|n| n.ends_with(".jsonl")) {
+                copy(&e.path(), &to.join("audit").join(e.file_name()), None, &[])?;
+            }
+        }
+        sync_dir(&to.join("audit"))?;
+    }
     for seg in segments(dir)?.into_iter().filter(|&s| cut.is_none_or(|(live, _)| s <= live)) {
         let path = seg_path(dir, seg);
         match cut {

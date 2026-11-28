@@ -24,6 +24,7 @@ const PG_TRIGGER: i64 = 2620;
 const PG_POLICY: i64 = 3256;
 const PG_AM: i64 = 2601;
 const PG_NAMESPACE: i64 = 2615;
+const PG_EXTENSION: i64 = 3079;
 
 /// A catalog table with every column of Postgres's: their names and types, and the rows.
 pub(super) type Whole = (Vec<(String, Type)>, Vec<Vec<Value>>);
@@ -189,6 +190,36 @@ pub(super) fn new_func_oid(core: &crate::Core, v: &crate::View, sig: &str) -> su
 }
 
 impl Catalog {
+    /// The extensions CREATE EXTENSION made, each with its schema's oid.
+    fn made_extensions(&self) -> Vec<(String, i64)> {
+        self.extensions.iter().map(|(name, schema, _)| (name.clone(), self.schema_oid(schema))).collect()
+    }
+
+    /// The built-in extensions with objects of their own in the catalog (hstore, ltree, vector, bloom) whose objects
+    /// it shows, each with the schema they are in: the extension's, where CREATE EXTENSION made it (`member`: they are
+    /// its members); else pg_catalog, where the world uses them anyway (an hstore column, an hnsw index), which Postgres
+    /// can't have without the extension and Chronos can, so that a column's type is still a row of pg_type.
+    fn extension_schemas(&self) -> Vec<(String, i64, bool)> {
+        let made = self.made_extensions();
+        let column_of = |f: &dyn Fn(&Type) -> bool| self.rels.iter().any(|r| r.columns.iter().any(|c| f(&c.1)));
+        let used = |e: &str| match e {
+            // (an array of one too: `ltree[]` is `Type::Array(ltree::OID)`)
+            "hstore" => column_of(&|t| matches!(t, Type::Hstore | Type::Array(super::hstore::OID))),
+            "ltree" => column_of(&|t| {
+                matches!(t, Type::Ltree | Type::Lquery | Type::Array(super::ltree::OID | super::ltree::LQUERY_OID))
+            }),
+            "vector" => self.idx.iter().any(|(_, x)| x.method == "hnsw"),
+            _ => self.idx.iter().any(|(_, x)| x.method == "bloom"),
+        };
+        ["hstore", "ltree", "vector", "bloom"]
+            .into_iter()
+            .filter_map(|e| match made.iter().find(|(n, _)| n == e) {
+                Some((_, schema)) => Some((e.to_string(), *schema, true)),
+                None => used(e).then(|| (e.to_string(), self.schema_oid("pg_catalog"), false)),
+            })
+            .collect()
+    }
+
     /// Where the oids of the objects no reg type names begin (defaults, rules, triggers, enum labels, policies): each
     /// its place after the ones before it, below the oids worked out from names (see `catalog::Named`).
     fn base(&self) -> i64 {
@@ -648,6 +679,22 @@ impl Catalog {
                 n += 1;
             }
         }
+        // the built-in extensions' objects are members of the extension that made them (`e`), as an extension's script
+        // records each object it creates: its functions, and hstore's and ltree's types (their arrays depend on them)
+        let made = self.made_extensions();
+        let ext_oid = |e: &str| made.iter().any(|(n, _)| n == e).then(|| super::pgcrypto::oid(e));
+        // (only those made: one shown in pg_catalog for a column of it is no extension's)
+        for &(oid, name, ..) in catalog_schema::EXTENSION_PROCS.iter() {
+            if let Some(e) = ext_oid(catalog_schema::extension_of(name)) {
+                out.push((PG_PROC, oid, 0, PG_EXTENSION, e, 0, 'e'));
+            }
+        }
+        let types = [(super::hstore::OID, "hstore"), (super::ltree::OID, "ltree"), (super::ltree::LQUERY_OID, "ltree")];
+        for (oid, e) in types {
+            if let Some(e) = ext_oid(e) {
+                out.push((PG_TYPE, i64::from(oid), 0, PG_EXTENSION, e, 0, 'e'));
+            }
+        }
         out
     }
 }
@@ -864,17 +911,22 @@ pub(super) fn objects(name: &str, cat: &Catalog) -> Option<Whole> {
                     rows.push(row(a));
                 }
             }
-            // the hstore and ltree extensions' types and their arrays: what a driver looks up by name to read and
-            // write them. In pg_catalog, as they are built in (in public, pg_dump would write a CREATE TYPE for each)
+            // the hstore and ltree extensions' types and their arrays, what a driver looks up by name to read and write
+            // them: once CREATE EXTENSION made the extension, in its schema, as members of it (see `depends`), so
+            // pg_dump writes the CREATE EXTENSION and no CREATE TYPE; else in pg_catalog where a column is of one
+            // (see `Catalog::extension_schemas`). Their values work whether or not the extension was made.
+            let made = cat.extension_schemas();
             let ext = [
                 (super::hstore::OID, super::hstore::ARRAY_OID, "hstore", "hstore_subscript_handler"),
                 (super::ltree::OID, super::ltree::ARRAY_OID, "ltree", "-"),
                 (super::ltree::LQUERY_OID, super::ltree::LQUERY_ARRAY_OID, "lquery", "-"),
             ];
             for (oid, array, name, subscript) in ext {
+                let owner = if name == "hstore" { "hstore" } else { "ltree" };
+                let Some(&(_, schema, _)) = made.iter().find(|(e, ..)| e == owner) else { continue };
                 let common = |f: &mut Vec<(&'static str, Value)>| {
                     f.extend([
-                        ("typnamespace", int(cat.schema_oid("pg_catalog"))),
+                        ("typnamespace", int(schema)),
                         ("typowner", int(10)),
                         ("typlen", int(-1)),
                         ("typbyval", b(false)),
@@ -1129,6 +1181,10 @@ pub(super) fn objects(name: &str, cat: &Catalog) -> Option<Whole> {
                     ("proacl", acl.1),
                 ])
             })
+            // and the built-in extensions' functions of the extensions made, in their schemas
+            .chain(catalog_schema::extension_proc_rows(
+                &cat.extension_schemas().into_iter().map(|(e, schema, _)| (e, schema)).collect::<Vec<_>>(),
+            ))
             .collect(),
         // what each statement took, its constants taken out (see `stmtstats`), in the world it is read in
         // (by who ran them where: another role's text and id are hidden from a caller without

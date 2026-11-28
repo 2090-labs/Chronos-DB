@@ -63,6 +63,13 @@ fn unescape(s: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "%-escapes that aren't UTF-8".to_string())
 }
 
+/// Whether `url` carries a password (`user:password@`): a command line shows it to anyone who can list processes.
+pub fn url_has_password(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = rest.split_once('?').map_or(rest, |(r, _)| r);
+    rest.rsplit_once('@').is_some_and(|(auth, _)| auth.contains(':'))
+}
+
 pub fn parse(url: &str) -> Result<Url, String> {
     let rest = url
         .strip_prefix("postgres://")
@@ -1047,6 +1054,15 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_in_the_url_is_seen() {
+        assert!(url_has_password("postgres://u:secret@h:5432/db"));
+        assert!(url_has_password("postgresql://u:p%40ss@h/db?sslmode=require"));
+        assert!(!url_has_password("postgres://u@h:5432/db"));
+        assert!(!url_has_password("postgres://h:5432/db"));
+        assert!(!url_has_password("postgres://u@h/db?options=a:b@c"), "a query isn't the user's part");
+    }
 
     /// A server that takes the connection and then says nothing is given up on at connect_timeout, not READ_TIMEOUT:
     /// the limit holds for all of connecting, the TLS request and the login too.

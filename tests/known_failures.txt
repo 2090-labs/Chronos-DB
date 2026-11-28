@@ -13,28 +13,24 @@
 #   regression_suite_stoppers_5: macOS has no locale named en_US.utf8 (Postgres refuses it; Chronos accepts it).
 #   time_zone_catalog_views, time_zone_rules_match_around_their_changes: Postgres 16.14's time zone data isn't the
 #     version Chronos carries (one zone fewer; Casablanca's rules past 2086).
-# - Chronos, filed as engine issues:
-#   builtin_functions_in_pg_proc: pg_catalog lists 3300 functions, Postgres 16 3286 (#450).
-#   settings: one superuser setting Postgres 16 doesn't have (363 against 362) (#451).
 #   statistical_aggregates: corr, covar_* and regr_* differ in the last digits on inputs from 1e-10 to 1e10 (#452).
-#   view_definitions_as_postgres_writes_them: a char(n) compared with a literal deparses as (c)::text = 'x'::text,
-#     Postgres writes c = 'x'::bpchar (#453).
-#   xml_functions_as_postgres_writes_them: xpath's namespace:: axis gives the URI, Postgres the attribute's text (#454).
+#     Postgres's float8_regr_accum is Chronos's step for step; Apple clang on arm64 fuses its a*b+c into one FMA
+#     (-ffp-contract=on), and the reference's digits are the fused ones. A Postgres built for x86-64 doesn't fuse and
+#     gives Chronos's (checked 2026-11-28 by doing the sums both ways).
+# (#450, #451, #453 and #454, Chronos's own, were fixed 2026-11-28.)
 # - Failed once in a full run beside the other suites, pass alone (they make roles and settings the whole
 #   server shares): alter_options_that_only_tune_postgres, reg_types_and_settings_tables,
-#   roles_are_created_altered_and_dropped.
+#   roles_are_created_altered_and_dropped. They read objects of the whole server (roles, tablespaces, settings), which
+#   no database of their own keeps apart: reg_types_and_settings_tables once found a regress_tblspace that no test
+#   here makes (pg_regress's name), from something else using the server on 5416.
 chronos::all	pgdiff::alter_options_that_only_tune_postgres
-chronos::all	pgdiff::builtin_functions_in_pg_proc
 chronos::all	pgdiff::citext_compares_by_lower_case
 chronos::all	pgdiff::reg_types_and_settings_tables
 chronos::all	pgdiff::regression_suite_stoppers_5
 chronos::all	pgdiff::regular_expression_syntax
 chronos::all	pgdiff::roles_are_created_altered_and_dropped
-chronos::all	pgdiff::settings
 chronos::all	pgdiff::statistical_aggregates
 chronos::all	pgdiff::text_extension_functions
 chronos::all	pgdiff::text_functions_translate_unistr_sha224_and_case
 chronos::all	pgdiff::time_zone_catalog_views
 chronos::all	pgdiff::time_zone_rules_match_around_their_changes
-chronos::all	pgdiff::view_definitions_as_postgres_writes_them
-chronos::all	pgdiff::xml_functions_as_postgres_writes_them

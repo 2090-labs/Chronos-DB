@@ -190,3 +190,48 @@ fn grant_rows_shown_in_diff_and_dry_run() {
     let sql = shown("diff world w as sql");
     assert!(sql.iter().any(|r| r.starts_with("-- _sonos_acl/")), "{sql:?}");
 }
+
+/// Audit D (2026-11-17): every row a merge brings is one the diff and the dry run show. Beside grants (above): a
+/// new owner, a rule and a cast made in a world, each in a world of its own.
+#[test]
+fn owner_rule_and_cast_rows_shown_in_diff_and_dry_run() {
+    let db = Db::new();
+    run(&db, MAIN, "create table t (id int primary key)");
+    run(&db, MAIN, "create table t_log (id int)");
+    run(&db, MAIN, "create role bob");
+    run(&db, MAIN, "create type pair_a as (x int)");
+    run(&db, MAIN, "create type pair_b as (y int)");
+    run(&db, MAIN, "create function a_to_b(pair_a) returns pair_b language sql as $$ select row($1.x)::pair_b $$");
+    let shown = |q: &str| -> Vec<String> {
+        let o = Session::new(MAIN).run(&db, q, &[]).unwrap().pop().unwrap();
+        o.rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| if *v == Value::Null { "null".into() } else { v.to_text() })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect()
+    };
+    for (w, change) in [
+        ("owned", "alter table t owner to bob"),
+        ("ruled", "create rule t_ins as on insert to t do also insert into t_log values (new.id)"),
+        ("cast", "create cast (pair_a as pair_b) with function a_to_b(pair_a)"),
+    ] {
+        db.fork(MAIN, w).unwrap();
+        run(&db, w, change);
+        let diff = db.diff(w).unwrap();
+        assert!(!diff.is_empty(), "{w}: {change} changes rows that merge");
+        check(&db, w, None);
+        let plan = shown(&format!("merge world {w} dry run")).join("\n");
+        let rows = shown(&format!("diff world {w}")).join("\n");
+        let sql = shown(&format!("diff world {w} as sql")).join("\n");
+        assert!(!rows.is_empty(), "{w}: DIFF WORLD shows nothing");
+        for c in &diff {
+            let top = c.key.split('/').next().unwrap();
+            assert!(plan.contains(top), "{w}: dry run doesn't show {}: {plan}", c.key);
+            assert!(sql.contains(top), "{w}: diff as sql doesn't show {}: {sql}", c.key);
+        }
+    }
+}

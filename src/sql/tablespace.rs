@@ -477,6 +477,29 @@ pub(super) fn set_writes(v: &View, name: &str, space: &str) -> Result<Vec<(Strin
 /// The move of an ALTER TABLE's SET TABLESPACE `space`, if it has one, after the statement's other changes `writes`,
 /// which aren't written yet: made on the relation as they leave it and added to them (in place of their write of a key
 /// it writes too), so that it is written with them.
+/// What a tablespace is here (see `super::catalog_only`).
+const NO_FILES: &str = "keeps no files in a tablespace: its relations are stored with the rest";
+
+/// Whether moving relation `name` to tablespace `space` may go ahead (`super::catalog_only`): to Postgres's own two,
+/// always.
+pub(super) fn moved_check(name: &str, space: &str) -> Result<()> {
+    if matches!(space, "pg_default" | "pg_global") {
+        return Ok(());
+    }
+    super::catalog_only(&format!("moving \"{}\" to tablespace \"{space}\"", super::rel_part(name)), NO_FILES)
+}
+
+/// After relation `name` moved to `space`: the warning that nothing moved on disk.
+pub(super) fn moved_said(name: &str, space: &str) {
+    if !matches!(space, "pg_default" | "pg_global") {
+        super::catalog_only_said(
+            &format!("\"{}\"", super::rel_part(name)),
+            &format!("moved to tablespace \"{space}\""),
+            NO_FILES,
+        );
+    }
+}
+
 pub(super) fn set_after(
     v: &View,
     writes: &mut Vec<(String, Option<String>)>,
@@ -494,6 +517,7 @@ pub(super) fn set_after(
             None => writes.push((k, x)),
         }
     }
+    moved_said(name, space);
     Ok(())
 }
 
@@ -720,6 +744,7 @@ pub(super) fn run(db: &Db, branch: &str, st: &TsStmt) -> Result<Output> {
                 return err("42P17", "tablespace location must be an absolute path");
             }
             reserved(name)?;
+            super::catalog_only(&format!("tablespace \"{name}\""), NO_FILES)?;
             let v = db.view_tx(branch)?;
             if find(&v, name)?.is_some() {
                 return err("42710", format!("tablespace \"{name}\" already exists"));
@@ -749,6 +774,7 @@ pub(super) fn run(db: &Db, branch: &str, st: &TsStmt) -> Result<Output> {
                 }
                 Ok((vec![s.write()], ()))
             })?;
+            super::catalog_only_said(&format!("tablespace \"{name}\""), "created", NO_FILES);
         }
         TsStmt::Alter { name, how } => {
             db.batch_with::<(), SqlError>(branch, |v| {

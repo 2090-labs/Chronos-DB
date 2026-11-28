@@ -209,12 +209,11 @@ fn defaults_worked_out_for_each_row() {
     assert_eq!(message, "cannot use column reference in DEFAULT expression");
 
     // ALTER TABLE: SET DEFAULT takes one too. ADD COLUMN on a table with rows takes the clock's (the
-    // rows there get what it gives now), and refuses one that would give each of them its own
+    // rows there get what it gives now), and works out one that gives each row its own for each of them, as Postgres
     sql(&db, "alter table t alter column secs set default (pick() * 60)");
     sql(&db, "alter table t add column seen timestamptz default now() - interval '1 hour'");
-    let (code, message) = fails(&db, "alter table t add column r2 float default random()");
-    assert_eq!(code, "0A000", "{message}");
-    assert!(message.contains("DEFAULT random()"), "{message}");
+    sql(&db, "alter table t add column r2 float default random()");
+    assert_eq!(rows(&sql(&db, "select count(*) = count(distinct r2), count(*) > 1 from t")), ["true|true"]);
     sql(&db, "insert into t (id) values (5)");
     assert_eq!(rows(&sql(&db, &format!("select secs, k > {k4} from t where id = 5"))), ["420|true"]);
     assert_eq!(rows(&sql(&db, "select count(*) from t where seen < now()")), ["5"]);
@@ -2667,6 +2666,8 @@ fn prepare_transaction_ends_the_transaction() {
     assert_eq!(q("select 1").unwrap().rows.len(), 1, "no transaction is left open");
     assert_eq!(fails(&db, "commit prepared 'x'").0, "42704");
     assert_eq!(fails(&db, "rollback prepared 'x'").0, "42704");
+    // what Hibernate and XA drivers read first, to know there is no two-phase commit
+    assert_eq!(rows(&q("show max_prepared_transactions").unwrap()), ["0"]);
 }
 
 /// ON DELETE SET NULL (columns) / SET DEFAULT (columns): only those of the key's columns are set.
@@ -4258,4 +4259,45 @@ fn statement_statistics_are_kept_by_role() {
         ),
         ["1"]
     );
+}
+
+/// ADD COLUMN with a default that gives each row its own value fills each row already there, as Postgres does:
+/// gen_random_uuid(), a sequence's nextval, random(), a function of the user's. SERIAL is still refused there.
+#[test]
+fn add_column_with_a_per_row_default_fills_each_row() {
+    let db = Db::new();
+    sql(&db, "create table p (id int primary key, name text)");
+    sql(&db, "insert into p select i, 'n' || i from generate_series(1, 50) i");
+    sql(&db, "alter table p add column tag uuid default gen_random_uuid()");
+    assert_eq!(rows(&sql(&db, "select count(distinct tag), count(*) filter (where tag is null) from p")), ["50|0"]);
+    sql(&db, "create sequence p_no");
+    sql(&db, "alter table p add column no bigint default nextval('p_no')");
+    assert_eq!(
+        rows(&sql(&db, "select count(distinct no), count(*) filter (where no is null), min(no) >= 1 from p")),
+        ["50|0|true"]
+    );
+    // a new row still takes the default, after the numbers the rows there took
+    sql(&db, "insert into p (id, name) values (51, 'new')");
+    assert_eq!(rows(&sql(&db, "select no > (select max(no) from p where id <= 50) from p where id = 51")), ["true"]);
+    sql(&db, "create function stamp() returns text language sql as $$ select md5(random()::text) $$");
+    sql(&db, "alter table p add column s text default stamp()");
+    assert_eq!(rows(&sql(&db, "select count(distinct s) from p")), ["51"]);
+    // a NOT NULL one: every row has its value, so it holds
+    sql(&db, "alter table p add column k uuid not null default gen_random_uuid()");
+    assert_eq!(rows(&sql(&db, "select count(distinct k) from p")), ["51"]);
+    // each row's value is held to the column as an insert's is: out of smallint's range, refused, the table as it was
+    sql(&db, "create sequence big start 40000");
+    let (code, message) = fails(&db, "alter table p add column sm smallint default nextval('big')");
+    assert_eq!(code, "22003", "{message}");
+    assert!(rows(&sql(&db, "select count(*) from information_schema.columns where table_name = 'p' and column_name = 'sm'")) == ["0"]);
+    // an index on it is made from the rows' own values
+    sql(&db, "create unique index p_tag on p (tag)");
+    // SERIAL on a table with rows: still refused, saying what to do instead
+    let (code, message) = fails(&db, "alter table p add column n serial");
+    assert_eq!(code, "0A000");
+    assert!(message.contains("nextval"), "{message}");
+    // an empty table: nothing to fill
+    sql(&db, "create table e (id int)");
+    sql(&db, "alter table e add column tag uuid default gen_random_uuid()");
+    assert_eq!(rows(&sql(&db, "select count(*) from e")), ["0"]);
 }

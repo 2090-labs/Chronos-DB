@@ -542,6 +542,41 @@ fn walk(
     Ok(())
 }
 
+/// What `salvage` read of a tree: the entries of every page that read back whole, in key order, and each page that
+/// didn't (missing, or failing its hash), with the keys it held: after `.1` (none: from the start) up to and including
+/// `.2` (none: to the end).
+#[derive(Default)]
+pub struct Salvaged {
+    pub entries: Vec<(String, Val)>,
+    pub lost: Vec<(Hash, Option<String>, Option<String>)>,
+}
+
+/// Every entry of the tree at `root` that can be read, past pages that can't: `get` and `range` stop at the first
+/// bad page, this goes round it (see `chronos verify --salvage`). An internal entry's key is its child's last key,
+/// so a lost child held the keys after its left neighbour's, up to its own.
+pub fn salvage(store: &Pages, root: &Hash) -> Salvaged {
+    fn go(store: &Pages, h: &Hash, after: Option<&str>, upto: Option<&str>, out: &mut Salvaged) {
+        let node = match load(store, h) {
+            Ok(n) => n,
+            Err(_) => {
+                out.lost.push((*h, after.map(str::to_string), upto.map(str::to_string)));
+                return;
+            }
+        };
+        let mut prev = after.map(str::to_string);
+        for (k, kid) in &node.entries {
+            match kid {
+                Kid::Val(v) => out.entries.push((k.clone(), v.clone())),
+                Kid::Node(c) => go(store, c, prev.as_deref(), Some(k), out),
+            }
+            prev = Some(k.clone());
+        }
+    }
+    let mut out = Salvaged::default();
+    go(store, root, None, None, &mut out);
+    out
+}
+
 /// Every page reachable from `roots`. Reads internal nodes only: a level-1 node already names
 /// its leaves, and leaves are nearly all of the pages. Shared subtrees are visited once.
 pub fn reachable(store: &Pages, roots: &[Hash]) -> io::Result<HashSet<Hash>> {

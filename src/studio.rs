@@ -334,18 +334,24 @@ fn signed(backend: Backend, name: &str, login: Login, open: bool) -> std::io::Re
         match (op, who) {
             ("login", who) => {
                 // an address that failed too often waits before its next try, told at once (see `backoff`)
-                if let Some(left) = crate::backoff::wait(req.peer) {
-                    let secs = left.as_secs_f64().ceil() as u64;
-                    let error = format!("too many failed sign-ins from this address: try again in {secs} s");
-                    return json_reply(429, json!({ "error": error }));
-                }
                 let s = |k: &str| args.get(k).and_then(Value::as_str);
                 let (Some(user), Some(password)) = (s("user"), s("password")) else {
                     return json_reply(400, json!({ "error": "send {\"user\": \"<role>\", \"password\": \"...\"}" }));
                 };
+                // (counted from now, for the address and the role: see `backoff`)
+                let mut attempt = match crate::backoff::begin(req.peer, Some(user)) {
+                    Ok(a) => Some(a),
+                    Err(left) => {
+                        let secs = left.as_secs_f64().ceil() as u64;
+                        let error = format!(
+                            "too many failed sign-ins from this address or for this role: try again in {secs} s"
+                        );
+                        return json_reply(429, json!({ "error": error }));
+                    }
+                };
                 let (status, r) = backend.call(&json!({ "sign_in": { "user": user, "password": password } }));
                 if status == 401 {
-                    crate::backoff::failed(req.peer);
+                    crate::backoff::failed(&mut attempt);
                 }
                 let (200, Some(role), Some(oid)) = (status, r["name"].as_str(), r["oid"].as_i64()) else {
                     return json_reply(status, r);
@@ -478,11 +484,26 @@ fn call_as_role(db: &Arc<Db>, op: &str, a: &Value, role: &str, oid: Option<i64>)
         "sql" => api::run_sql_as_role(db, a, role),
         "tables" => tables(db, a.get("branch").and_then(Value::as_str).unwrap_or(chronos::MAIN), Some(role)),
         "status" => return call(db, op, a),
-        "worlds" | "branches" if !superuser => api::call(db, op, a),
+        // (only the worlds it may connect to, as SQL would let it: names, owners and sizes of the others are not
+        // its to see)
+        "worlds" | "branches" if !superuser => api::call(db, op, a).map(|v| connectable(db, role, v)),
         _ if superuser => return call(db, op, a),
         _ => Err(api::Fail(403, format!("{op} needs a superuser role").into())),
     };
     reply(r)
+}
+
+/// A list of worlds (`branches`) kept to those role `role` may connect to (`Session::may_connect`).
+fn connectable(db: &Db, role: &str, mut v: Value) -> Value {
+    let may = |world: &str| {
+        let mut s = crate::Closing(Session::new(world), db);
+        s.0.user = Some(role.to_string());
+        s.0.log_in(db, role).and_then(|()| s.0.may_connect(db)).is_ok()
+    };
+    if let Some(list) = v.get_mut("branches").and_then(Value::as_array_mut) {
+        list.retain(|w| w["name"].as_str().is_some_and(may));
+    }
+    v
 }
 
 fn reply(r: Result<Value, api::Fail>) -> (u16, Value) {

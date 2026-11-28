@@ -236,6 +236,17 @@ pub struct Attached {
     src: Box<dyn Source>,
     /// the connection to MySQL kept between write-backs and refreshes
     my: Mutex<Option<crate::myclient::Client>>,
+    /// Postgres's statistics of the attached tables at the last refresh that read them all (see `unwritten`)
+    seen: Mutex<Seen>,
+}
+
+/// What a refresh saw of Postgres's statistics (CHRONOS-291): per table (by name), its counters as one text, and when
+/// a refresh last read every table whole (ms since 1970). Kept in memory only: after a restart the first refresh on
+/// the timer reads every table.
+#[derive(Debug, Default)]
+struct Seen {
+    full: u64,
+    sig: BTreeMap<String, String>,
 }
 
 /// A folder attached a tenant at a time (`chronos attach --lazy-tenant org_id`): the tables with the column start
@@ -668,6 +679,7 @@ impl Attached {
             lazy: None,
             src: Box::new(source::Postgres),
             my: Mutex::default(),
+            seen: Mutex::default(),
         }
     }
 
@@ -798,6 +810,7 @@ impl Attached {
             },
             src: source::from_saved(j["source"].as_str(), j["flavor"].as_str()),
             my: Mutex::default(),
+            seen: Mutex::default(),
         }))
     }
 
@@ -3793,6 +3806,9 @@ pub struct Refreshed {
     pub labels: Vec<String>,
     /// tables left as they were, and why (their shape changed in Postgres)
     pub skipped: Vec<String>,
+    /// tables whose rows weren't read, as Postgres's statistics showed no write to them since the last refresh (a
+    /// refresh on the timer only: see `refresh_on_timer`)
+    pub unread: Vec<String>,
     /// when Postgres was read (ms since 1970)
     pub at: u64,
     /// the replication slot `follow` made (and refreshed every table, as its changes start there)
@@ -3814,6 +3830,7 @@ impl Refreshed {
             "altered": self.altered,
             "labels": self.labels,
             "skipped": self.skipped,
+            "unread": self.unread,
             "slot": self.slot,
         })
     }
@@ -3832,6 +3849,73 @@ pub fn refresh(core: &Core) -> std::result::Result<Refreshed, String> {
     refresh_with(core, None)
 }
 
+/// `refresh`, as `serve --refresh-every` runs it (CHRONOS-291): beside Postgres, the rows of a table Postgres's
+/// statistics (`pg_stat_user_tables`: rows inserted, updated, deleted, live and dead, and its file, a truncate's new
+/// one; summed over a partitioned table's partitions) show unwritten since the last refresh aren't read; its columns
+/// are still checked. They are read before the refresh's snapshot, so a write they count is in what it reads; but
+/// Postgres sends a backend's counts on about a second after its commit (up to a minute when busy), so a write that
+/// close to a refresh can wait for the next one: why only the timer skips, and an asked-for `refresh` reads every
+/// table. Every table is read whole at least every `FULL_EVERY_MS`, after a restart, while a column waits for its
+/// values (`unsettled`), and with `track_counts` off (no counts). MySQL, MariaDB and MongoDB: `refresh` as it is.
+pub fn refresh_on_timer(core: &Core) -> std::result::Result<Refreshed, String> {
+    let Some(att) = core.attached.as_deref() else {
+        return Err("this folder isn't attached to a database (chronos attach makes one that is)".into());
+    };
+    let _held = att.hold();
+    if att.pending() {
+        resolve(core).map_err(|e| format!("a merge written to Postgres before isn't settled yet: {e}"))?;
+    }
+    match att.src.kind() {
+        source::SourceKind::Postgres => pg_refresh_skipping(core, att, None, true),
+        _ => refresh_now(core, att, None),
+    }
+}
+
+/// How often a refresh on the timer reads every table whole, whatever Postgres's statistics say: 1 hour.
+const FULL_EVERY_MS: u64 = 3_600_000;
+
+/// Each attached table's counters in Postgres's statistics as one text (see `refresh_on_timer`), by place; a row only
+/// for a table that has any (a view or a foreign table has none), and the setting `track_counts` beside each.
+const STATS_SQL: &str = "select k.i, current_setting('track_counts'), \
+     string_agg(concat_ws(':', s.relid::oid::text, s.n_tup_ins, s.n_tup_upd, s.n_tup_del, s.n_live_tup, \
+                          s.n_dead_tup, pg_relation_filenode(s.relid)), ',' order by s.relid) \
+     from unnest($1::text[]) with ordinality as k(t, i) join pg_stat_user_tables s \
+     on s.relid = k.t::regclass or s.relid in (select relid from pg_partition_tree(k.t::regclass)) \
+     group by k.i";
+
+/// Which attached tables (by place) Postgres's statistics show unwritten since the refresh that last read them all,
+/// and what they show now, to keep once this refresh is in (None: they couldn't be read, or count nothing). Read on
+/// its own, before the refresh's transaction, so every write counted is in its snapshot. `skip`: whether this refresh
+/// may skip any (a timer refresh; at least every `FULL_EVERY_MS` it may not).
+fn unwritten(att: &Attached, pg: &mut Lease, skip: bool) -> (BTreeSet<usize>, Option<Seen>) {
+    let tables = att.tables();
+    let names = text_array(tables.iter().map(|t| Some(t.pg.as_str())));
+    let Ok(rows) = pg.first(|pg| pg.query_params(STATS_SQL, &[Some(names.as_str())])) else {
+        return (BTreeSet::new(), None);
+    };
+    let mut sig = BTreeMap::new();
+    for r in &rows {
+        if r[1].as_deref() != Some("on") {
+            return (BTreeSet::new(), None); // track_counts off: nothing counted, so nothing to tell by
+        }
+        let i = r[0].as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        if let (Some(t), Some(v)) = (i.checked_sub(1).and_then(|i| tables.get(i)), &r[2]) {
+            sig.insert(t.name.clone(), v.clone());
+        }
+    }
+    let now = crate::now_ms();
+    let seen = att.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = !att.unsettled.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let skip = skip && !waiting && seen.full > 0 && now.saturating_sub(seen.full) < FULL_EVERY_MS;
+    let unread = match skip {
+        false => BTreeSet::new(),
+        true => (0..tables.len())
+            .filter(|&i| sig.get(&tables[i].name).is_some_and(|v| seen.sig.get(&tables[i].name) == Some(v)))
+            .collect(),
+    };
+    let full = if unread.is_empty() { now } else { seen.full };
+    (unread, Some(Seen { full, sig }))
+}
 /// `refresh`, of the tables `only` names (by place) if given: then the folder doesn't count as refreshed (`as_of`),
 /// as the other tables weren't read.
 fn refresh_with(core: &Core, only: Option<&[usize]>) -> std::result::Result<Refreshed, String> {
@@ -3852,8 +3936,23 @@ fn refresh_now(core: &Core, att: &Attached, only: Option<&[usize]>) -> std::resu
 
 /// `refresh_now`, from Postgres.
 fn pg_refresh(core: &Core, att: &Attached, only: Option<&[usize]>) -> std::result::Result<Refreshed, String> {
+    pg_refresh_skipping(core, att, only, false)
+}
+
+/// `pg_refresh`; `timer`: skipping the rows of tables Postgres's statistics show unwritten (see `refresh_on_timer`).
+/// A refresh of every table, asked for or not, keeps what the statistics showed for the next timer refresh.
+fn pg_refresh_skipping(
+    core: &Core,
+    att: &Attached,
+    only: Option<&[usize]>,
+    timer: bool,
+) -> std::result::Result<Refreshed, String> {
     let mut pg = att.lease()?;
-    let out = refresh_read(core, att, &mut pg, only, false);
+    let (unread, seen) = match only {
+        None => unwritten(att, &mut pg, timer),
+        Some(_) => (BTreeSet::new(), None),
+    };
+    let out = refresh_read(core, att, &mut pg, only, false, &unread);
     rollback(&mut pg);
     drop(pg);
     let mut done = out.map_err(|e| e.to_string())?;
@@ -3863,6 +3962,9 @@ fn pg_refresh(core: &Core, att: &Attached, only: Option<&[usize]>) -> std::resul
     done.0.skipped.extend(unsettled);
     if only.is_none() {
         att.refreshed(done.0.at).map_err(|e| e.to_string())?;
+        if let Some(seen) = seen {
+            *att.seen.lock().unwrap_or_else(|e| e.into_inner()) = seen;
+        }
     }
     Ok(done.0)
 }
@@ -3887,19 +3989,21 @@ pub fn reconcile(core: &Core) -> std::result::Result<Refreshed, String> {
 /// `reconcile`, against Postgres.
 fn pg_reconcile(core: &Core, att: &Attached) -> std::result::Result<Refreshed, String> {
     let mut pg = att.lease()?;
-    let out = refresh_read(core, att, &mut pg, None, true);
+    let out = refresh_read(core, att, &mut pg, None, true, &BTreeSet::new());
     rollback(&mut pg);
     out.map(|(r, _)| r).map_err(|e| e.to_string())
 }
 
 /// The read of a refresh: what main is to take, per table (see `refresh`). `check`: the reconciliation scan's (see
-/// `reconcile`), which changes nothing in main, columns and enum labels included.
+/// `reconcile`), which changes nothing in main, columns and enum labels included. `unread`: tables (by place) whose
+/// rows aren't read if their columns are as main has them (see `refresh_on_timer`).
 fn refresh_read(
     core: &Core,
     att: &Attached,
     pg: &mut Lease,
     only: Option<&[usize]>,
     check: bool,
+    unread: &BTreeSet<usize>,
 ) -> Result<(Refreshed, Vec<Stored>)> {
     let start = format!(
         "begin isolation level repeatable read, read only; set local statement_timeout = '{STATEMENT_TIMEOUT}'; \
@@ -3924,7 +4028,13 @@ fn refresh_read(
         }
         let before = att.tables();
         let t = &before[ti];
-        match shape(pg, t)? {
+        let shaped = shape(pg, t)?;
+        if matches!(shaped, Shape::Same) && unread.contains(&ti) {
+            out.tables.push((t.name.clone(), 0, 0, 0));
+            out.unread.push(t.name.clone());
+            continue;
+        }
+        match shaped {
             Shape::Same => {}
             // (only metadata an older attach didn't record, filled in by a refresh: the columns are the same)
             Shape::Reshaped(re) if check && re.quiet() => {}
@@ -4827,6 +4937,16 @@ pub(crate) fn refuse_main(core: &Core, what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit E: a literal sent to Postgres reads the same with standard_conforming_strings on or off.
+    #[test]
+    fn a_literal_for_postgres_is_an_escape_string() {
+        assert_eq!(pg_lit("plain"), "E'plain'");
+        assert_eq!(pg_lit(r"a\b"), r"E'a\\b'");
+        assert_eq!(pg_lit("it's"), "E'it''s'");
+        // a trailing backslash can't end the literal early and let what follows in
+        assert_eq!(pg_lit(r"x\' or true --"), r"E'x\\'' or true --'");
+    }
 
     #[test]
     fn the_record_reads_back_as_written() {

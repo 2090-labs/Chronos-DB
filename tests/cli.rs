@@ -1199,3 +1199,163 @@ fn the_binary_writes_files_only_their_owner_can_read() {
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// CHRONOS-263: `chronos eval` runs each run in a world of its own forked from main, and compares them: one matching
+/// the gold file, one breaking a merge check, one over its policy's row limit; the gold counts are DIFF WORLD's; the
+/// worlds go unless --keep; a command that fails fails the eval.
+#[test]
+fn eval_compares_runs_on_copies() {
+    let base = std::env::temp_dir().join(format!("chronos-cli-eval-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("db");
+    let w = |f: &str, text: &str| {
+        let p = base.join(f);
+        std::fs::write(&p, text).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let (ok, out, err) = chronos(
+        &dir,
+        &[],
+        "create table tickets (id int primary key, status text not null, assignee text);
+insert into tickets values (1, 'open', null), (2, 'open', null), (3, 'open', null);
+create merge check no_bob on tables (tickets) as select id from tickets where assignee = 'bob';
+create merge policy small with (max_rows = 1);
+",
+    );
+    assert!(ok, "{out}{err}");
+    let gold = w("gold.sql", "update tickets set status = 'closed' where id = 2;");
+    w("right.sql", "update tickets set status = 'closed' where id = 2;");
+    w("bob.sql", "update tickets set assignee = 'bob' where id = 1;");
+    w("many.sql", "update tickets set status = 'closed';");
+    let runs = w(
+        "runs.json",
+        r#"{"policy": "small", "runs": [
+            {"name": "right", "sql": "right.sql"},
+            {"name": "bob", "sql": "bob.sql", "policy": null},
+            {"name": "many", "sql": "many.sql"}]}"#,
+    );
+    let (ok, out, err) = chronos(&dir, &["eval", &runs, "--gold", &gold, "--json"], "");
+    assert!(ok, "{out}{err}");
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let run = |n: &str| report["runs"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap().clone();
+    let (right, bob, many) = (run("right"), run("bob"), run("many"));
+    let one = serde_json::json!(1);
+    assert_eq!((&right["rows"], &right["changed"]["tickets"]), (&one, &one), "{right}");
+    assert_eq!(right["gold_diff"], 0, "the same as gold: {right}");
+    assert!(
+        right["broken"].as_array().unwrap().is_empty() && right["checks"].as_array().unwrap().is_empty(),
+        "{right}"
+    );
+    let checks = bob["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c.as_str().unwrap().contains("no_bob")), "a merge check it fails: {bob}");
+    assert_eq!(bob["gold_diff"], 2, "ticket 1's assignee, ticket 2's status: {bob}");
+    assert_eq!(many["rows"], 3, "{many}");
+    assert!(!many["broken"].as_array().unwrap().is_empty(), "over the policy's max_rows: {many}");
+    assert_eq!(many["policy"], "small");
+    assert_eq!(many["gold_diff"], 2, "tickets 1 and 3 closed too: {many}");
+    // the worlds are gone
+    let (_, worlds, _) = chronos(&dir, &[], "show worlds;\n");
+    assert!(!worlds.contains("eval_"), "{worlds}");
+
+    // kept: the gold counts are DIFF WORLD's, by hand
+    let (ok, out, err) = chronos(&dir, &["eval", &runs, "--gold", &gold, "--json", "--keep"], "");
+    assert!(ok, "{out}{err}");
+    let report: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let many = report["runs"].as_array().unwrap().iter().find(|r| r["name"] == "many").unwrap().clone();
+    let world = many["world"].as_str().unwrap().to_string();
+    let gold_world = format!("{}_gold", world.trim_end_matches("_many"));
+    let (_, by_hand, _) = chronos(&dir, &[], &format!("diff world \"{gold_world}\" to \"{world}\";\n"));
+    assert_eq!(by_hand.lines().filter(|l| l.contains("tickets")).count(), 2, "{by_hand}");
+    assert_eq!(many["gold_diff"], 2);
+
+    // a table for people; shell commands get their world's DATABASE_URL, and one that fails fails the eval
+    let cmds = w(
+        "cmds.json",
+        r#"[{"name": "quiet", "command": "test -n \"$DATABASE_URL\" && test -n \"$CHRONOS_WORLD\""},
+            {"name": "fails", "command": "echo broken >&2; exit 3"}]"#,
+    );
+    let (ok, out, err) = chronos(&dir, &["eval", &cmds], "");
+    assert!(!ok, "{out}{err}");
+    assert!(out.contains("run") && out.contains("changed") && out.contains("quiet"), "{out}");
+    assert!(out.contains("failed: exited with 3: broken"), "{out}");
+    assert!(!out.contains("quiet:\n  failed"), "{out}");
+    // a mistake in runs.json is said, nothing forked
+    let bad = w("bad.json", r#"{"runs": [{"name": "x"}]}"#);
+    let (ok, _, err) = chronos(&dir, &["eval", &bad], "");
+    assert!(!ok && err.contains("give it \"sql\""), "{err}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rehearse_tries_a_migration_on_a_copy() {
+    let base = std::env::temp_dir().join(format!("chronos-cli-rehearse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("db");
+    let w = |f: &str, text: &str| {
+        let p = base.join(f);
+        std::fs::write(&p, text).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let (ok, out, err) = chronos(
+        &dir,
+        &[],
+        "create table tickets (id int primary key, status text not null, assignee text);
+insert into tickets values (1, 'open', 'ada'), (2, 'open', null), (3, 'open', null);
+",
+    );
+    assert!(ok, "{out}{err}");
+
+    // a column added NOT NULL with no default: every row holds the null
+    let bad = w("bad.sql", "alter table tickets add column owner text not null;\n");
+    let (ok, out, err) = chronos(&dir, &["rehearse", &bad, "--json"], "");
+    assert!(!ok, "a failed migration fails the rehearsal: {out}{err}");
+    let r: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!((r["ok"].as_bool(), r["would_merge"].as_bool()), (Some(false), Some(false)), "{r}");
+    assert_eq!(r["statements"][0]["bad_rows"], 3, "{r}");
+    // SET NOT NULL over the two nulls
+    let bad = w("bad2.sql", "alter table tickets alter column assignee set not null;\n");
+    let (ok, out, _) = chronos(&dir, &["rehearse", &bad, "--json"], "");
+    assert!(!ok);
+    let r: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(r["statements"][0]["bad_rows"], 2, "{r}");
+
+    // a good one: timed a statement at a time, the rows it rewrote counted, and the checks run after it
+    let good =
+        w("good.sql", "alter table tickets add column prio int not null default 0;\nupdate tickets set prio = id;\n");
+    let checks = w("checks.sql", "select id from tickets where prio = 0;\nselect id from tickets where prio > 2;\n");
+    let (ok, out, err) = chronos(&dir, &["rehearse", &good, "--checks", &checks, "--json"], "");
+    assert!(!ok, "the second check returns ticket 3: {out}{err}");
+    let r: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(r["statements"].as_array().unwrap().len(), 2, "{r}");
+    assert!(r["statements"][1]["sql"].as_str().unwrap().starts_with("update tickets"), "{r}");
+    assert_eq!(r["rewritten"]["tickets"], 3, "{r}");
+    assert_eq!((r["checks_run"].as_u64(), r["checks_failed"][0]["rows"].as_u64()), (Some(2), Some(1)), "{r}");
+    let checks = w("checks.sql", "select id from tickets where prio = 0;\n");
+    let (ok, out, err) = chronos(&dir, &["rehearse", &good, "--checks", &checks], "");
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("rows rewritten: tickets 3") && out.contains("would merge: yes"), "{out}");
+
+    // a migration may change its copy only: one that switches to main, or merges, is refused before it writes
+    for escape in ["switch world main;\ndelete from tickets;\n", "set chronos.world = main;\ndelete from tickets;\n"] {
+        let bad = w("escape.sql", escape);
+        let (ok, out, _) = chronos(&dir, &["rehearse", &bad, "--json"], "");
+        assert!(!ok, "{escape}: {out}");
+        let r: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert!(r["statements"][0]["error"].as_str().unwrap().contains("42501"), "{r}");
+        assert_eq!(r["statements"].as_array().unwrap().len(), 1, "stopped at the first: {r}");
+    }
+    let (ok, out, err) = chronos(&dir, &[], "select count(*) from tickets;\n");
+    assert!(ok && out.contains('3'), "main kept its three: {out}{err}");
+
+    // main is as it was, and the copies are gone
+    let (ok, out, err) = chronos(&dir, &[], "select * from tickets order by id;\n");
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("prio") && !out.contains("owner"), "{out}");
+    // (SHOW WORLDS has an owner column of its own: asked apart)
+    let (ok, out, err) = chronos(&dir, &[], "show worlds;\n");
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("_rehearse_"), "{out}");
+    let _ = std::fs::remove_dir_all(&base);
+}

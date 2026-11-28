@@ -611,6 +611,39 @@ fn pss_hash(params: &mut Der) -> Option<Hash> {
 }
 
 /// Reads DER: one tag-length-value after another.
+/// A certificate's subject common name (its first CN, as Postgres's `cert` login reads it), for a client certificate
+/// the TLS handshake already verified. None: no CN, or one not in a string type read here (UTF8String,
+/// PrintableString, IA5String, T61String).
+pub fn common_name(cert: &[u8]) -> Option<String> {
+    // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer,
+    //   validity, subject, ... }, ... }
+    let mut tbs = Der(Der(Der(cert).take(0x30)?).take(0x30)?);
+    if tbs.0.first() == Some(&0xa0) {
+        tbs.take(0xa0)?;
+    }
+    tbs.take(0x02)?; // serialNumber
+    tbs.take(0x30)?; // signature
+    tbs.take(0x30)?; // issuer
+    tbs.take(0x30)?; // validity
+    let mut subject = Der(tbs.take(0x30)?);
+    // Name ::= SEQUENCE OF SET OF SEQUENCE { type OID, value }
+    while !subject.0.is_empty() {
+        let mut set = Der(subject.take(0x31)?);
+        while !set.0.is_empty() {
+            let mut atv = Der(set.take(0x30)?);
+            if atv.take(0x06)? != [0x55, 0x04, 0x03] {
+                continue; // not 2.5.4.3, commonName
+            }
+            let tag = *atv.0.first()?;
+            return match tag {
+                0x0c | 0x13 | 0x16 | 0x14 => String::from_utf8(atv.take(tag)?.to_vec()).ok(),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 struct Der<'a>(&'a [u8]);
 
 impl<'a> Der<'a> {

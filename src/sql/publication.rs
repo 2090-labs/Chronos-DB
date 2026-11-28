@@ -856,6 +856,9 @@ fn owned(p: &Publication) -> Result<()> {
     }
 }
 
+/// What a publication does here (see `super::catalog_only`).
+const SENDS_NOTHING: &str = "has no logical replication: no changes are sent";
+
 /// Runs a publication statement on `branch`.
 pub(super) fn run(db: &Db, branch: &str, st: &PubStmt) -> Result<Output> {
     let (me, superuser) = me();
@@ -864,6 +867,15 @@ pub(super) fn run(db: &Db, branch: &str, st: &PubStmt) -> Result<Output> {
         PubStmt::Alter { .. } => "ALTER PUBLICATION",
         PubStmt::Drop { .. } => "DROP PUBLICATION",
     };
+    // (made, or given tables, it sends nothing: said, or refused, see `super::catalog_only`)
+    let said = match st {
+        PubStmt::Create { name, .. } => Some((name, "created")),
+        PubStmt::Alter { name, how: How::Add(_) | How::Set(_) } => Some((name, "changed")),
+        _ => None,
+    };
+    if let Some((name, _)) = said {
+        super::catalog_only(&format!("publication \"{name}\""), SENDS_NOTHING)?;
+    }
     db.batch_with::<(), SqlError>(branch, |v| {
         let cat = Catalog::of(v.core, &v.branch)?;
         let writes = match st {
@@ -1084,6 +1096,9 @@ pub(super) fn run(db: &Db, branch: &str, st: &PubStmt) -> Result<Output> {
         };
         Ok((writes, ()))
     })?;
+    if let Some((name, verb)) = said {
+        super::catalog_only_said(&format!("publication \"{name}\""), verb, SENDS_NOTHING);
+    }
     Ok(Output::tag(tag))
 }
 

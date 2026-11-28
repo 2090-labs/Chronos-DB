@@ -534,3 +534,34 @@ fn a_tsvector_made_from_a_masked_column_is_masked() {
     let r = rows(&db, &mut s, "select tsv::text from docs");
     assert!(r[0][0].starts_with("m_"), "{r:?}");
 }
+
+/// `chronos import --mask`'s functions are SET MASKED's: keyed by the database's own mask key, a value hashed as it
+/// was imported is what an agent reads of it masked in a table masked on read, so the two join; NULL, PARTIAL and
+/// FORMAT likewise. With CHRONOS_MASK_KEY a hash is the key's alone, not the database's.
+#[test]
+fn import_masks_match_what_set_masked_reads() {
+    if std::env::var_os("CHRONOS_MASK_KEY").is_some() {
+        return; // (the test is of the database's own key)
+    }
+    let db = Db::new();
+    setup(&db);
+    let mut s = bot(&db);
+    let read = rows(&db, &mut s, "select email, phone from customers where id = 1");
+    let masks = chronos::sql::import_masks(&db, "email=hash, customers.phone=partial,notes=null,tier=FORMAT").unwrap();
+    assert_eq!(masks.len(), 4);
+    assert_eq!(masks[0].apply("ann@example.com").as_deref(), Some(read[0][0].as_str()), "the same hash");
+    assert_eq!((masks[1].table.as_deref(), masks[1].column.as_str()), (Some("customers"), "phone"));
+    assert_eq!(masks[1].apply("555-0101").as_deref(), Some(read[0][1].as_str()));
+    assert_eq!(masks[2].apply("vip"), None);
+    let shaped = masks[3].apply("Gold-7").unwrap();
+    assert_eq!(shaped.len(), 6);
+    assert_eq!(shaped.as_bytes()[4], b'-');
+    assert_eq!(masks[3].apply("Gold-7").unwrap(), shaped, "deterministic");
+    assert_eq!(masks[3].mode(), "format");
+    // a mode it doesn't know, a column named twice, a rule with no `=`: refused
+    for bad in ["email=sha1", "email=hash,email=null", "email", ""] {
+        assert!(chronos::sql::import_masks(&db, bad).is_err(), "{bad}");
+    }
+    assert!(chronos::sql::mask_text_type("character varying(80)") && chronos::sql::mask_text_type("text"));
+    assert!(!chronos::sql::mask_text_type("integer") && !chronos::sql::mask_text_type("uuid"));
+}

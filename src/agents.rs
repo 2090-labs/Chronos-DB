@@ -54,6 +54,9 @@ pub(crate) const REVIEW: &str = "_sonos_review";
 pub const REVIEW_CHANNEL: &str = "chronos_review_held";
 /// How often a world's merge was refused, by kind (see `Core::note_refusal`).
 pub(crate) const REFUSALS: &str = "_sonos_refusals";
+/// How many refusals of one kind a world's metadata counts (each one logged): past it, a merge retried in a loop
+/// logs nothing more, and the counts say `capped`.
+pub(crate) const REFUSALS_LOGGED: u64 = 1000;
 /// World metadata key: the Postgres role and settings its owner agent writes as (see `Agent::act_as`), copied from
 /// the agent when it forks the world, so the world's write-back is the end user's however the agent changes after.
 pub(crate) const ACT_AS: &str = "_sonos_act_as";
@@ -547,6 +550,8 @@ pub struct Outcome {
     /// effects (NOTIFY ON MERGE) discarded with their worlds, never sent: vetoed, dropped, or swept (see
     /// `outbox::Discarded`)
     pub effects_discarded: u64,
+    /// worlds whose refusal counts stopped at `REFUSALS_LOGGED` (more were refused than counted)
+    pub refusals_capped: u64,
 }
 
 impl Outcome {
@@ -1303,6 +1308,7 @@ impl Core {
             review_at: Option<u64>,
             holds: u64,
             refusals: [u64; 3], // conflicts, stale reads, checks: as the world's metadata last said
+            capped: bool,       // and whether one of them stopped at `REFUSALS_LOGGED`
             refused_before: [u64; 3],
             merged_by: Option<String>,
             part: bool,
@@ -1325,6 +1331,7 @@ impl Core {
                 review_at: at,
                 refusals: r,
                 refused_before: r,
+                capped: meta[REFUSALS]["capped"] == true,
                 ..Default::default()
             };
             worlds.insert(m.name.clone(), seen);
@@ -1355,6 +1362,7 @@ impl Core {
                     for (have, now) in s.refusals.iter_mut().zip(refusals(&meta)) {
                         *have = (*have).max(now);
                     }
+                    s.capped |= meta[REFUSALS]["capped"] == true;
                 }
                 Step::Merge { world, .. } => {
                     if let Some(s) = worlds.get_mut(&world) {
@@ -1412,6 +1420,7 @@ impl Core {
             o.stale_reads += s.refusals[1] - s.refused_before[1].min(s.refusals[1]);
             o.check_refusals += s.refusals[2] - s.refused_before[2].min(s.refusals[2]);
             o.holds += s.holds;
+            o.refusals_capped += u64::from(s.capped);
         }
         // effects discarded with their worlds, by the world's owner (or its policy then)
         for d in self.discarded_effects(win.cut) {
@@ -1534,9 +1543,12 @@ impl Core {
         Some(cols.into_iter().filter(|(t, c)| set.may_have_read(t, c)).collect())
     }
 
-    pub(crate) fn note_refusal(&self, b: &str, e: &Error) {
+    /// Returns the error to answer instead: an agent's refusals count toward its `writes_per_minute`, as its writes
+    /// do, so one retrying a refused merge in a loop is slowed (53400) and the refusal isn't logged. Past
+    /// `REFUSALS_LOGGED` of one kind, a world's count stops there (`capped`): nothing more is logged for it.
+    pub(crate) fn note_refusal(&self, b: &str, e: &Error) -> Option<Error> {
         let kind = match e {
-            _ if b.starts_with("_tx_") => return,
+            _ if b.starts_with("_tx_") => return None,
             Error::Conflicts(_) => "conflicts",
             Error::Constraint { code: "40001", message } if message.starts_with("both sides changed table") => {
                 "conflicts"
@@ -1544,19 +1556,41 @@ impl Core {
             e if crate::attach::is_conflict(e) => "conflicts",
             e if crate::stale::is_stale(e) => "stale_reads",
             Error::Constraint { code: "23514", .. } => "checks",
-            _ => return,
+            _ => return None,
         };
-        // remembered on main, for an agent's world (see `proposals`)
-        if let Ok(w) = self.world(b)
-            && let Some(t) = self.tombstone_row(&w, "refused", &[for_people(&e.to_string())])
+        let actor = disk::actor();
+        if !actor.is_empty()
+            && let Ok(a) = self.agent(&actor)
+            && a.writes_per_minute > 0
+            && !self.take_write(&a.name, a.writes_per_minute)
         {
+            return Some(Error::Constraint {
+                code: "53400", // configuration_limit_exceeded
+                message: format!(
+                    "agent {} may write {} times a minute, and a refused merge counts as one; slow down",
+                    a.name, a.writes_per_minute
+                ),
+            });
+        }
+        let w = self.world(b).ok()?;
+        let had = w.meta.get(REFUSALS).and_then(|r| r[kind].as_u64()).unwrap_or(0);
+        if had >= REFUSALS_LOGGED {
+            return None; // (counted to the cap, and said so: see below)
+        }
+        // remembered on main, for an agent's world (see `proposals`)
+        if let Some(t) = self.tombstone_row(&w, "refused", &[for_people(&e.to_string())]) {
             self.bury(vec![t]);
         }
         let _ = self.put_meta(b, |meta| {
             let r = meta.entry(REFUSALS).or_insert_with(|| json!({}));
-            r[kind] = json!(r[kind].as_u64().unwrap_or(0) + 1);
+            let n = r[kind].as_u64().unwrap_or(0) + 1;
+            r[kind] = json!(n);
+            if n >= REFUSALS_LOGGED {
+                r["capped"] = json!(true);
+            }
             Ok(())
         });
+        None
     }
 }
 
@@ -2780,6 +2814,8 @@ impl Core {
         let v = json!({
             "policy": p, "reasons": reasons, "person": person, "at": disk::now_ms(), "version": version, "by": by,
         });
+        // (on disk, every write of it, before the hold is answered: see `durable_worlds`)
+        self.hold_durable(b)?;
         self.set_reserved(b, REVIEW, Some(v))?;
         // said on REVIEW_CHANNEL, so a reviewer (or a person's pager) hears of it now rather than at its next look
         let reviewer = self.policy(p).ok().and_then(|p| p.reviewer);

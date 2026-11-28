@@ -107,6 +107,7 @@ pub use copy::{CopyIn, CopyOut};
 pub(crate) use funcs::{mix, seeded};
 pub(crate) use impact::critical_reasons;
 pub use impact::{Impact, Reader, impact};
+pub use mask::{ImportMask, import_masks, text_type as mask_text_type};
 pub(crate) use opt::stats::KEY as RELSTATS;
 pub(crate) use opt::stats::merged as relstats_merged;
 pub(crate) use rls::{
@@ -4111,6 +4112,7 @@ fn outcome_columns(by_policy: bool) -> Vec<(&'static str, Type)> {
         "check_refusals",
         "holds",
         "effects_discarded",
+        "refusals_capped",
     ] {
         c.push((n, Type::BigInt));
     }
@@ -4149,6 +4151,46 @@ fn settled_notice(o: &crate::MergeOptions, b: &str, into: &str) {
             s.given
         ),
     );
+}
+
+/// CREATE INDEX ... USING gin on a jsonb column (or expression): made, so a dump restores and an ORM's migration
+/// runs, but nothing reads it yet: containment (@>, ?, ?|, ?&) scans the table. Said, so no one counts on it (the
+/// words have "isn't used", so a session that wants Postgres's exact output doesn't get it, as `notice` does).
+fn gin_jsonb_notice(index: Option<&str>, on: &str) {
+    let index = index.map_or_else(|| "a gin index".to_string(), |n| format!("gin index \"{n}\""));
+    notice(
+        "NOTICE",
+        format!(
+            "{index} on jsonb {on} is kept for compatibility but isn't used: queries with @>, ?, ?| and ?& scan \
+             the table; index an expression such as ((c ->> 'k')) instead"
+        ),
+    );
+}
+
+/// Objects Chronos keeps in its catalog and nothing more: a publication (nothing is sent), a subscription (nothing is
+/// received), a foreign table (no rows come from its server), a tablespace (no files of its own). Made, so a dump
+/// restores and a migration runs; said in a WARNING (01000), so no one thinks data is replicating. With
+/// `chronos.catalog_only_objects = error` refused instead (0A000), before anything is written.
+pub(super) fn catalog_only(object: &str, nothing: &str) -> Result<()> {
+    if session_setting("chronos.catalog_only_objects").is_some_and(|m| m.eq_ignore_ascii_case("error")) {
+        return err(
+            UNSUPPORTED,
+            format!("{object} would do nothing: Chronos {nothing} (chronos.catalog_only_objects = error)"),
+        );
+    }
+    Ok(())
+}
+
+/// What a subscription does here (see `catalog_only`).
+const SUBSCRIBES_NOTHING: &str = "has no logical replication: nothing is received";
+
+/// After `catalog_only` let it: the WARNING that it was made and does nothing (not in exact mode, where Postgres's
+/// own output is wanted).
+pub(super) fn catalog_only_said(object: &str, verb: &str, nothing: &str) {
+    if pg_exact() {
+        return;
+    }
+    notice_raised("WARNING", "01000", format!("{object} was {verb}, but Chronos {nothing}"), None, None);
 }
 
 /// `notice`, with a DETAIL line.
@@ -4342,6 +4384,8 @@ fn hold(vals: &[Value]) -> Result<()> {
 
 /// How ALTER SYSTEM SET world_idle_ttl is written.
 const IDLE_TTL: &str = "expected world_idle_ttl = '<interval>', like '7 days', or 0 for never";
+const AUDIT_RETENTION: &str =
+    "expected audit_retention = '<interval>' of a day or more, like '400 days', or 0 for the default (365 days)";
 
 thread_local! {
     /// Whether this thread's statement holds its agent's concurrency slot (see `Session::execute`).
@@ -8686,8 +8730,9 @@ enum Stmt {
         agent: Option<String>,
         limit: Option<usize>,
     },
-    /// SHOW SECURITY AUDIT [LIMIT n]: privileged actions since the server started (see `secaudit`)
+    /// SHOW SECURITY AUDIT [SINCE 't'] [LIMIT n]: privileged actions and logins, newest first (see `secaudit`)
     ShowSecurityAudit {
+        since: Option<String>,
         limit: Option<usize>,
     },
     /// CHECKPOINT WORLD name AS 'label' [PIN 'interval']; with no world (an empty name), Postgres's CHECKPOINT: the
@@ -12408,6 +12453,8 @@ impl Parser {
             "show" if self.kw("protect_main") => Ok(Stmt::ShowSystem(crate::Setting::ProtectMain)),
             "show" if self.kw("outbox_keep_payloads") => Ok(Stmt::ShowSystem(crate::Setting::OutboxKeepPayloads)),
             "show" if self.kw("agent_default_read") => Ok(Stmt::ShowSystem(crate::Setting::AgentDefaultRead)),
+            "show" if self.kw("durable_worlds") => Ok(Stmt::ShowSystem(crate::Setting::DurableWorlds)),
+            "show" if self.kw("audit_retention") => Ok(Stmt::ShowSystem(crate::Setting::AuditRetention)),
             "show" if self.kw("max_depth") => Ok(Stmt::ShowSystem(crate::Setting::MaxDepth)),
             "show" if self.kw("max_children") => Ok(Stmt::ShowSystem(crate::Setting::MaxChildren)),
             "show" if self.kw("disk") => Ok(Stmt::ShowDisk),
@@ -12720,6 +12767,13 @@ impl Parser {
             }
             "show" if self.kw("security") => {
                 self.expect_kw("audit")?;
+                let since = match self.kw("since") {
+                    false => None,
+                    true => match self.next() {
+                        Some(Tok::Str(t)) => Some(t),
+                        _ => return self.fail("expected a time or a time ago ('-1 day') after SINCE"),
+                    },
+                };
                 let limit = if self.kw("limit") {
                     match self.peek().cloned() {
                         Some(Tok::Num(n)) => {
@@ -12735,7 +12789,7 @@ impl Parser {
                 } else {
                     None
                 };
-                Ok(Stmt::ShowSecurityAudit { limit })
+                Ok(Stmt::ShowSecurityAudit { since, limit })
             }
             "show" if self.kw("audit") => {
                 let agent = if self.kw("for") {
@@ -13082,8 +13136,10 @@ impl Parser {
                     "protect_main",
                     "outbox_keep_payloads",
                     "agent_default_read",
+                    "durable_worlds",
                     "max_depth",
                     "max_children",
+                    "audit_retention",
                 ]
                 .into_iter()
                 .find(|k| self.kw(k));
@@ -13112,6 +13168,17 @@ impl Parser {
                             },
                             _ => return self.fail(IDLE_TTL),
                         },
+                        // (0: back to the default, 365 days; the trail is never kept for no time at all)
+                        crate::Setting::AuditRetention => match self.next() {
+                            Some(Tok::Num(n)) if n == "0" => 0,
+                            Some(Tok::Str(v)) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("default") => 0,
+                            Some(Tok::Word(w)) if w.eq_ignore_ascii_case("default") => 0,
+                            Some(Tok::Str(v)) => match time::parse_interval(&v).map(interval_ms) {
+                                Some(ms) if ms >= 86_400_000 => ms,
+                                _ => return self.fail(AUDIT_RETENTION),
+                            },
+                            _ => return self.fail(AUDIT_RETENTION),
+                        },
                         crate::Setting::ProtectMain | crate::Setting::OutboxKeepPayloads => match self.next() {
                             Some(Tok::Word(w) | Tok::Str(w))
                                 if ["on", "true", "yes"].contains(&w.to_lowercase().as_str()) =>
@@ -13133,6 +13200,15 @@ impl Parser {
                                 _ => return self.fail("expected agent_default_read = 'read_own,read_main' or 'read'"),
                             },
                             _ => return self.fail("expected agent_default_read = 'read_own,read_main' or 'read'"),
+                        },
+                        crate::Setting::DurableWorlds => match self.next() {
+                            Some(Tok::Word(w) | Tok::Ident(w) | Tok::Str(w)) => match w.to_lowercase().as_str() {
+                                "held" => crate::durable::HELD,
+                                "off" | "none" => crate::durable::OFF,
+                                "all" => crate::durable::ALL,
+                                _ => return self.fail("expected durable_worlds = held, all or off"),
+                            },
+                            _ => return self.fail("expected durable_worlds = held, all or off"),
                         },
                     };
                     return Ok(Stmt::SetSystem(k, v));
@@ -17050,7 +17126,8 @@ impl Parser {
                     (self.typmod, self.vdim) = (None, None);
                     let t = self.ty()?;
                     let mods = TypeMods {
-                        chars: self.chars.take(),
+                        // (a bpchar of no length is a column of text: see `held_chars`)
+                        chars: held_chars(self.chars.take()),
                         numeric: self.typmod.take(),
                         dim: self.vdim.take(),
                         small: std::mem::take(&mut self.small),
@@ -19432,7 +19509,7 @@ impl Parser {
             name,
             ty,
             numeric: self.typmod.take(),
-            chars: self.chars.take(),
+            chars: held_chars(self.chars.take()), // (a bpchar of no length: text, see `held_chars`)
             dim: self.vdim.take(),
             small: std::mem::take(&mut self.small),
             not_null: serial.is_some(), // (serial implies NOT NULL)
@@ -19986,6 +20063,11 @@ impl Parser {
                 // (a varchar of no length is a type of its own, character varying, though held as text)
                 if w == "varchar" && self.chars.is_none() {
                     self.chars = Some((VARLEN, false));
+                }
+                // (and a bpchar of no length one of its own, which pads nothing: `'x'::bpchar` is no text, so
+                // `c = 'x'::bpchar` over a char(n) column compares bpchars, as a view's stored text says)
+                if w == "bpchar" && self.chars.is_none() {
+                    self.chars = Some((VARLEN, true));
                 }
                 Type::Text
             }
@@ -23844,9 +23926,86 @@ impl fmt::Debug for PlanCache {
     }
 }
 
+/// A statement that runs only outside a transaction (25001 in one: see `Session::step_alone`).
+fn outside_tx(s: &Stmt) -> bool {
+    matches!(
+        s,
+        Stmt::UseBranch(..)
+            | Stmt::CreateBranch { .. }
+            | Stmt::DropBranch { .. }
+            | Stmt::MergeBranch { .. }
+            | Stmt::Rebase { .. }
+            | Stmt::Consolidate { .. }
+            | Stmt::CheckReads(_)
+            | Stmt::AlterWorld { .. }
+            | Stmt::GrantWorld { .. }
+            | Stmt::TransferWorld { .. }
+            | Stmt::Restore { .. }
+            | Stmt::UndoMerge { .. }
+            | Stmt::UndoMergeIds { .. }
+            | Stmt::UndoAgent { .. }
+            | Stmt::UndoDiff { .. }
+            | Stmt::ReviewWorld { .. }
+            | Stmt::AttachEvidence { .. }
+            | Stmt::ProposeMerge { .. }
+            | Stmt::WithdrawProposal(_)
+            | Stmt::DecideProposal { .. }
+            | Stmt::MergeProposal(_)
+            | Stmt::SetRetention(_)
+            | Stmt::SetSync(_)
+            | Stmt::SetShipping(..)
+            | Stmt::Simulate(_)
+            | Stmt::Replay { .. }
+            | Stmt::WorldSet(_)
+            | Stmt::SetSystem(..)
+    )
+}
+
+/// What a confined session (see `Session::confined`) may not run, named for its error: a statement that leaves its
+/// world, acts on other worlds, or changes what the whole database shares. None: one that changes its world only.
+fn confined_refusal(s: &Stmt) -> Option<&'static str> {
+    Some(match s {
+        Stmt::UseBranch(..) => "SWITCH WORLD",
+        Stmt::CreateBranch { .. } | Stmt::DropBranch { .. } | Stmt::AlterWorld { .. } | Stmt::GrantWorld { .. } => {
+            "a statement on worlds"
+        }
+        Stmt::TransferWorld { .. } | Stmt::AssignWorld { .. } | Stmt::Rebase { .. } | Stmt::WorldSet(_) => {
+            "a statement on worlds"
+        }
+        Stmt::MergeBranch { .. } | Stmt::ProposeMerge { .. } | Stmt::WithdrawProposal { .. } => "MERGE WORLD",
+        Stmt::DecideProposal { .. } | Stmt::MergeProposal { .. } | Stmt::ReviewWorld { .. } => "MERGE WORLD",
+        Stmt::UndoMerge { .. } | Stmt::UndoMergeIds { .. } | Stmt::UndoDiff { .. } | Stmt::UndoAgent { .. } => "UNDO",
+        Stmt::Restore { .. } | Stmt::Simulate(_) | Stmt::Replay { .. } | Stmt::Consolidate { .. } => {
+            "a statement on worlds"
+        }
+        Stmt::CreateDatabase(_) | Stmt::DropDatabase { .. } => "CREATE or DROP DATABASE",
+        Stmt::Role(_) | Stmt::SetRole(..) | Stmt::SetAuth(..) | Stmt::DropOwned(..) | Stmt::Reassign(..) => {
+            "a statement on roles"
+        }
+        Stmt::CreateAgent { .. } | Stmt::AlterAgent { .. } | Stmt::RotateAgentToken { .. } | Stmt::DropAgent { .. } => {
+            "a statement on agents"
+        }
+        Stmt::CreatePolicy { .. } | Stmt::AlterPolicy { .. } | Stmt::DropPolicy { .. } => "a merge policy",
+        Stmt::CreateCheck { .. } | Stmt::DropCheck { .. } => "a merge check",
+        Stmt::SetSystem { .. } | Stmt::SetRetention { .. } | Stmt::SetSync { .. } | Stmt::SetShipping { .. } => {
+            "a database setting"
+        }
+        Stmt::Checkpoint { .. } | Stmt::Backup { .. } | Stmt::PrepareTransaction => "a statement on the database",
+        Stmt::RegisterReader { .. } | Stmt::UnregisterReader { .. } | Stmt::MarkReader { .. } => "a reader",
+        _ => return None,
+    })
+}
+
+fn confined_refused<T>(what: &str) -> Result<T> {
+    err(
+        "42501",
+        format!("{what} is not allowed here: this session may change its own world only (a rehearsal's copy of main)"),
+    )
+}
+
 impl Statement {
     /// BEGIN, COMMIT or ROLLBACK: starts or ends a transaction.
-    pub(crate) fn ends_tx(&self) -> bool {
+    pub fn ends_tx(&self) -> bool {
         matches!(self.0, Stmt::Begin | Stmt::BeginRead(_) | Stmt::Commit | Stmt::Rollback | Stmt::Chain(_))
     }
 
@@ -24119,6 +24278,16 @@ impl Script {
 
     pub fn len(&self) -> usize {
         self.stmts.len()
+    }
+
+    /// Whether the statements, sent together in one simple Query, run as one implicit transaction, as Postgres runs
+    /// them (a failure in the third leaves the first two undone): several, none of which begins or ends a
+    /// transaction (a script with its own BEGIN or COMMIT runs as it says) or may run only outside one (a world's
+    /// statements: `CREATE WORLD x; USE WORLD x; ...` goes on as before, each as it runs), and no COPY (whose data
+    /// comes after the query).
+    pub fn one_transaction(&self) -> bool {
+        self.stmts.len() > 1
+            && self.stmts.iter().all(|s| !s.ends_tx() && !outside_tx(&s.0) && s.copy_direction().is_none())
     }
 
     /// An error about a value a statement wrote, pointing at the value where it is in the text (as Postgres's
@@ -25696,6 +25865,7 @@ fn sized_sql(c: &Col) -> String {
     match (c.chars, c.numeric, c.dim) {
         (Some((VARLEN, false)), ..) => "varchar".into(),
         (Some((n, false)), ..) => format!("varchar({n})"),
+        (Some((VARLEN, true)), ..) => "bpchar".into(),
         (Some((n, true)), ..) => format!("char({n})"),
         (_, Some((p, s)), _) => format!("numeric({p},{s})"),
         (.., Some(d)) => format!("vector({d})"),
@@ -36718,7 +36888,7 @@ fn projection(items: &[Item], cols: &[Col], pad: bool) -> Result<Vec<(String, Ex
     // a char(n) column is shown blank-padded to n, as Postgres shows a bpchar (a char(n)[]'s elements were padded as
     // they were stored: see `fit_text`)
     let shown = |i: usize| match cols[i].chars {
-        Some((n, true)) if pad && !matches!(cols[i].ty, Type::Array(_)) => {
+        Some((n, true)) if pad && n != VARLEN && !matches!(cols[i].ty, Type::Array(_)) => {
             Expr::Func(Func::Scalar(funcs::Scalar::Rpad), vec![Expr::Idx(i), Expr::Lit(Value::Int(n as i64))])
         }
         _ => Expr::Idx(i),
@@ -36794,9 +36964,11 @@ fn projection(items: &[Item], cols: &[Col], pad: bool) -> Result<Vec<(String, Ex
                             vec![e.clone(), Expr::Lit(Value::Int(i64::from(n)))],
                         )
                     }
-                    // (and a cast to char(n): see `Parser::cast`)
+                    // (and a cast to char(n): see `Parser::cast`; a bpchar of no length pads nothing)
                     Expr::Func(Func::Scalar(funcs::Scalar::Left), a)
-                        if pad && matches!(&a[..], [_, Expr::Lit(Value::Int(_)), Expr::Lit(Value::Bool(true))]) =>
+                        if pad
+                            && matches!(&a[..], [_, Expr::Lit(Value::Int(n)), Expr::Lit(Value::Bool(true))]
+                                if *n != i64::from(VARLEN)) =>
                     {
                         Expr::Func(Func::Scalar(funcs::Scalar::Rpad), vec![e.clone(), a[1].clone()])
                     }
@@ -37606,6 +37778,12 @@ fn plain_select(v: &View, db: &Db, s: &Statement) -> Option<Stmt> {
 
 const TX_PREFIX: &str = "_tx_";
 
+/// Why a world statement (CREATE, SWITCH, MERGE WORLD, ...) is refused in a transaction a driver opened unasked.
+const NO_TX_HINT: &str = "Drivers that open a transaction before the first statement need autocommit for world \
+     statements: psycopg and psycopg2 (autocommit=True), JDBC (setAutoCommit(true)), SQLAlchemy \
+     (isolation_level=\"AUTOCOMMIT\"). Or run it between transactions; inside one, SET LOCAL chronos.world = 'w' \
+     runs the transaction in another world.";
+
 /// A table (or view, materialized view or sequence) as psql's \d shows it.
 pub struct TableInfo {
     pub name: String,
@@ -38232,6 +38410,9 @@ pub fn cleanup(db: &Db) {
 /// Rows it only read aren't checked (like Postgres's REPEATABLE READ).
 pub struct Session {
     pub branch: String,
+    /// the session's world while its transaction runs in another, by `SET LOCAL chronos.world`: the world it goes
+    /// back to when the transaction ends (see `Session::set_world`)
+    tx_world: Option<String>,
     /// unique in the process: who holds an advisory lock (see `advisory`)
     id: u64,
     tx: Option<Tx>,
@@ -38241,6 +38422,10 @@ pub struct Session {
     /// masked columns read masked though no agent acts (a plain `chronos mcp <folder>`, a model the database's
     /// owner runs: see `mask`)
     pub masked: bool,
+    /// the session may change its own world only (`chronos rehearse`'s): a statement that would leave it (SWITCH
+    /// WORLD, SET chronos.world), act on other worlds (merges, forks, drops, undo, reviews) or change what the whole
+    /// database shares (roles, agents, policies, settings, retention, backups) is refused (see `confined_refusal`)
+    pub confined: bool,
     /// a client of the server (the Postgres port, HTTP), not the folder's own shell or the library: it can't turn
     /// main's protection off (see `Setting::ProtectMain`), as whoever holds the server's token could
     pub remote: bool,
@@ -38727,6 +38912,10 @@ fn setting(st: &SessState, live: &[(&str, String)], name: &str) -> Option<(Strin
     if name == "chronos.follow_pg_plan" {
         return Some((name.to_string(), if pg_exact() { "on" } else { "off" }.to_string()));
     }
+    // chronos.catalog_only_objects's: warn (see `catalog_only`)
+    if name == "chronos.catalog_only_objects" {
+        return Some((name.to_string(), "warn".to_string()));
+    }
     // a custom setting the session made once
     if name.contains('.') && st.placeholders.contains(name) {
         return Some((name.to_string(), String::new()));
@@ -38793,6 +38982,20 @@ fn checked_setting(name: &str, value: Option<&str>) -> Result<Option<String>> {
                 None => err("22023", "parameter \"chronos.follow_pg_plan\" requires a Boolean value"),
             }
         }
+        // chronos.catalog_only_objects: warn or error (see `catalog_only`)
+        (None, Some(v)) if name.eq_ignore_ascii_case("chronos.catalog_only_objects") => {
+            match v.trim().to_ascii_lowercase().as_str() {
+                m @ ("warn" | "error") => Ok(Some(m.to_string())),
+                _ => Err(SqlError {
+                    code: "22023",
+                    message: format!("invalid value for parameter \"chronos.catalog_only_objects\": \"{v}\""),
+                    info: Some(Box::new(Violation {
+                        hint: Some("Available values: warn, error.".into()),
+                        ..Violation::default()
+                    })),
+                }),
+            }
+        }
         (None, v) if name.contains('.') => Ok(v.map(String::from)),
         (None, _) => Err(unknown_setting(name)),
     }
@@ -38835,13 +39038,17 @@ fn setting_name_shown(name: &str) -> String {
 pub(super) const EXPLAIN_SETTING_ABOUT: &str = "Which plan EXPLAIN (COSTS OFF) shows: chronos (how Chronos runs it) or postgres (the plan PostgreSQL 16 would choose).";
 
 /// The settings only Chronos has, which SET takes by any case of their names.
-const CHRONOS_SETTINGS: [&str; 2] = ["chronos.explain", "chronos.follow_pg_plan"];
+const CHRONOS_SETTINGS: [&str; 3] = ["chronos.explain", "chronos.follow_pg_plan", "chronos.catalog_only_objects"];
 
 /// A Chronos setting's description, as SHOW ALL and pg_settings give it.
 pub(super) fn chronos_setting_about(name: &str) -> &'static str {
     match name {
         "chronos.explain" => EXPLAIN_SETTING_ABOUT,
         "chronos.follow_pg_plan" => opt::FOLLOW_SETTING_ABOUT,
+        "chronos.catalog_only_objects" => {
+            "What CREATE PUBLICATION, SUBSCRIPTION, FOREIGN TABLE and TABLESPACE do, as Chronos keeps them in its catalog \
+             only: warn (made, with a warning) or error (refused)."
+        }
         _ => "",
     }
 }
@@ -39435,6 +39642,7 @@ impl Session {
             tx: None,
             agent: None,
             masked: false,
+            confined: false,
             remote: false,
             ef: 0,
             timeout: None,
@@ -39443,6 +39651,7 @@ impl Session {
             pid: std::process::id() as i32, // (a Postgres connection gets its own at login)
             user: None,
             login: branch.into(),
+            tx_world: None,
             inbox: Default::default(),
             state: Default::default(),
             seed: None,
@@ -41256,6 +41465,12 @@ impl Session {
             }
         }
         let _read_only = ReadOnlyNow::set(if read_only { Arc::as_ptr(&db.core) as usize } else { 0 });
+        if self.confined
+            && let Some(what) = confined_refusal(&s.0)
+        {
+            self.abort();
+            return confined_refused(what);
+        }
         let (_as, agent) = match self.agent.clone() {
             Some(a) => {
                 let (done, agent) = self.agent_check(db, &a, s)?;
@@ -41593,8 +41808,90 @@ impl Session {
         out
     }
 
+    /// The world a session may switch to by `b` (a name, a world's ID, or `name@when`, read only): (the world's
+    /// name, what the session's branch becomes). Refused for a private world, and without CONNECT on it.
+    fn world_to(&mut self, db: &Db, b: &str) -> Result<(String, String)> {
+        // a name, or a world's ID; or a world as it was (`name@when`, read only), as a
+        // connection to that database name gets (see pg.rs's `startup`)
+        let (world, to) = match b.split_once('@').filter(|_| db.world(b).is_err()) {
+            Some((w, when)) => {
+                let w = db.world(w)?.name;
+                let past = format!("{w}@{when}");
+                db.view(&past)?; // a time in the history window, or why not
+                (w, past)
+            }
+            None => {
+                let w = db.world(b)?.name;
+                (w.clone(), w)
+            }
+        };
+        // (a session's transaction world is that session's own)
+        if db.private_world(&world) {
+            return Err(crate::Error::NoBranch(b.to_string()).into());
+        }
+        // CONNECT on the world it switches to, as a login there would need
+        if db.core.has_privileges() {
+            let (who, _) = self.who(db)?;
+            if !who.superuser && !acl::database(&db.view_tx(&to)?, &world)?.has(&who, acl::CONNECT) {
+                return Err(SqlError {
+                    code: "42501",
+                    message: format!("permission denied for database \"{to}\""),
+                    info: Some(Box::new(Violation {
+                        detail: Some("User does not have CONNECT privilege.".into()),
+                        ..Violation::default()
+                    })),
+                });
+            }
+        }
+        Ok((world, to))
+    }
+
+    /// `SET chronos.world`: SWITCH WORLD by another name. `SET LOCAL chronos.world`: the transaction runs in that
+    /// world, and the session is back in its own at COMMIT or ROLLBACK, so a connection pooler that hands the
+    /// connection on after the transaction hands it on in its own world. Only before the transaction reads or
+    /// writes anything (25001 after), as the transaction is a fork of the world it began in, made again here.
+    fn set_world(&mut self, db: &Db, value: Option<&str>, local: bool, in_tx: bool) -> Result<Output> {
+        // (RESET, or SET ... TO DEFAULT: the world the session logged in to)
+        let name = value.map_or_else(|| self.login.clone(), str::to_string);
+        // an agent's session: the world it may read, as for SWITCH WORLD (see `agent_check`), which a SET doesn't reach
+        if let Some(agent) = &self.agent {
+            db.as_agent(agent)?.may_read(&name)?;
+        }
+        if self.confined && name != self.branch {
+            return confined_refused("SET chronos.world");
+        }
+        if !local {
+            let switch = Statement(Stmt::UseBranch(name, "WORLD"), PlanCache::default(), false);
+            return self.step_alone(db, &switch, &[], &[]).map(|_| Output::tag("SET"));
+        }
+        if !in_tx {
+            notice("WARNING", "SET LOCAL can only be used in transaction blocks".into());
+            return tag("SET");
+        }
+        if self.tx.as_ref().is_some_and(|t| t.queried || t.imported || !t.saves.is_empty()) {
+            return err("25001", "SET LOCAL chronos.world must come before any query in the transaction");
+        }
+        let (world, to) = self.world_to(db, &name)?;
+        if to != world {
+            return err("0A000", "SET LOCAL chronos.world takes a world as it is now, not one as it was (name@when)");
+        }
+        let Some(t) = self.tx.as_mut() else { return tag("SET") };
+        let branch = format!("{TX_PREFIX}{}", new_id());
+        db.fork_info(&to, &branch, crate::Info::new())?;
+        let _ = db.discard(&std::mem::replace(&mut t.branch, branch));
+        let was = std::mem::replace(&mut self.branch, to);
+        self.tx_world.get_or_insert(was); // (a second SET LOCAL still goes back to the session's own)
+        tag("SET")
+    }
+
     fn step(&mut self, db: &Db, s: &Statement, params: &[Value], types: &[Type]) -> Result<Output> {
         let out = self.step_alone(db, s, params, types);
+        // a transaction that ran in another world (SET LOCAL chronos.world) has ended: the session is back in its own
+        if self.tx.is_none()
+            && let Some(world) = self.tx_world.take()
+        {
+            self.branch = world;
+        }
         // set_config() of a setting the session keeps itself, as SET takes it (a failed statement's are no matter)
         let own = std::mem::take(&mut self.state.lock().unwrap().own_set);
         if out.is_ok() {
@@ -41623,7 +41920,13 @@ impl Session {
             t.queried = true;
         }
         let in_tx = self.tx.is_some();
-        let no_tx = || err("25001", "branch statements can't run inside a transaction; COMMIT or ROLLBACK first");
+        let no_tx = || {
+            Err(SqlError {
+                code: "25001",
+                message: "branch statements can't run inside a transaction; COMMIT or ROLLBACK first".into(),
+                info: Some(Box::new(Violation { hint: Some(NO_TX_HINT.into()), ..Violation::default() })),
+            })
+        };
         match &s.0 {
             // CREATE and DROP TABLESPACE, as Postgres's would make or remove a directory: outside a transaction
             Stmt::Foreign(f) if in_tx && foreign::tablespace_alone(f).is_some() => err(
@@ -41771,6 +42074,9 @@ impl Session {
                     }
                 };
                 self.set_transaction_read_only(on)
+            }
+            Stmt::SetVar { name, value, local } if name.eq_ignore_ascii_case("chronos.world") => {
+                self.set_world(db, value.as_deref(), *local, in_tx)
             }
             Stmt::SetVar { name, value, local } => {
                 // (chronos.explain by any case, `SET "Chronos.Explain"`, is the one setting, as Postgres's names are)
@@ -42116,7 +42422,7 @@ impl Session {
             Stmt::Begin => {
                 if !in_tx {
                     let branch = format!("{TX_PREFIX}{}", new_id());
-                    db.fork_info(&self.branch, &branch, crate::Info::new())?; // _tx_ names are only made here
+                    db.fork_info(&self.branch, &branch, crate::Info::new())?; // _tx_ names are only made here and in `set_world`
                     if let Some(d) = &self.temp {
                         let _private = crate::acting_as(""); // its own database: see `temp_db`
                         d.fork(crate::MAIN, "tx")?;
@@ -42549,38 +42855,7 @@ impl Session {
                 if in_tx {
                     return no_tx();
                 }
-                // a name, or a world's ID; or a world as it was (`name@when`, read only), as a
-                // connection to that database name gets (see pg.rs's `startup`)
-                let (world, to) = match b.split_once('@').filter(|_| db.world(b).is_err()) {
-                    Some((w, when)) => {
-                        let w = db.world(w)?.name;
-                        let past = format!("{w}@{when}");
-                        db.view(&past)?; // a time in the history window, or why not
-                        (w, past)
-                    }
-                    None => {
-                        let w = db.world(b)?.name;
-                        (w.clone(), w)
-                    }
-                };
-                // (a session's transaction world is that session's own)
-                if db.private_world(&world) {
-                    return Err(crate::Error::NoBranch(b.clone()).into());
-                }
-                // CONNECT on the world it switches to, as a login there would need
-                if db.core.has_privileges() {
-                    let (who, _) = self.who(db)?;
-                    if !who.superuser && !acl::database(&db.view_tx(&to)?, &world)?.has(&who, acl::CONNECT) {
-                        return Err(SqlError {
-                            code: "42501",
-                            message: format!("permission denied for database \"{to}\""),
-                            info: Some(Box::new(Violation {
-                                detail: Some("User does not have CONNECT privilege.".into()),
-                                ..Violation::default()
-                            })),
-                        });
-                    }
-                }
+                let (_, to) = self.world_to(db, b)?;
                 self.branch = to;
                 tag(if *noun == "WORLD" { "SWITCH WORLD" } else { "USE BRANCH" })
             }
@@ -43951,10 +44226,12 @@ impl Statement {
             Stmt::ShowShipping => return fixed(&[("wal_shipping", Type::Text)]),
             Stmt::ShowShippingDelay => return fixed(&[("wal_shipping_delay", Type::Text)]),
             Stmt::ShowSystem(crate::Setting::WorldIdleTtl) => return fixed(&[("world_idle_ttl", Type::Interval)]),
+            Stmt::ShowSystem(crate::Setting::AuditRetention) => return fixed(&[("audit_retention", Type::Interval)]),
             Stmt::ShowSystem(
                 k @ (crate::Setting::ProtectMain
                 | crate::Setting::OutboxKeepPayloads
-                | crate::Setting::AgentDefaultRead),
+                | crate::Setting::AgentDefaultRead
+                | crate::Setting::DurableWorlds),
             ) => {
                 return fixed(&[(k.name(), Type::Text)]);
             }
@@ -44293,6 +44570,8 @@ impl Statement {
                     ("actor", Type::Text),
                     ("action", Type::Text),
                     ("target", Type::Text),
+                    ("addr", Type::Text),
+                    ("outcome", Type::Text),
                 ]);
             }
             Stmt::MergeBranch { dry: true, .. } => {
@@ -44793,12 +45072,28 @@ impl Statement {
                         days: (v / 86_400_000) as i32,
                         micros: (v % 86_400_000) as i64 * 1000,
                     }),
+                    crate::Setting::AuditRetention => {
+                        let v = db.audit_retention_ms();
+                        Value::Interval(time::Interval {
+                            months: 0,
+                            days: (v / 86_400_000) as i32,
+                            micros: (v % 86_400_000) as i64 * 1000,
+                        })
+                    }
                     crate::Setting::ProtectMain | crate::Setting::OutboxKeepPayloads => {
                         Value::Text(if v == 0 { "off" } else { "on" }.into())
                     }
                     crate::Setting::AgentDefaultRead => {
                         Value::Text(if v == 0 { "read_own,read_main" } else { "read" }.into())
                     }
+                    crate::Setting::DurableWorlds => Value::Text(
+                        match v {
+                            crate::durable::OFF => "off",
+                            crate::durable::ALL => "all",
+                            _ => "held",
+                        }
+                        .into(),
+                    ),
                     _ => Value::Int(v as i64),
                 };
                 let columns = self.columns(db, branch, &[])?;
@@ -45881,6 +46176,7 @@ impl Statement {
                                 o.check_refusals,
                                 o.holds,
                                 o.effects_discarded,
+                                o.refusals_capped,
                             ]
                             .map(|n| Value::Int(n as i64)),
                         );
@@ -45909,9 +46205,17 @@ impl Statement {
                 let columns = self.columns(db, branch, &[])?;
                 Ok(Output { typmods: vec![], tag: format!("SELECT {}", rows.len()), columns, rows })
             }
-            Stmt::ShowSecurityAudit { limit } => {
+            Stmt::ShowSecurityAudit { since, limit } => {
+                let since = match since {
+                    None => 0,
+                    Some(t) => moment(t).ok_or_else(|| SqlError {
+                        code: BAD_INPUT,
+                        message: format!("'{t}' is not a time or a time ago"),
+                        info: None,
+                    })?,
+                };
                 let rows: Vec<Vec<Value>> = db
-                    .security_events(limit.unwrap_or(100))
+                    .security_events_since(since, limit.unwrap_or(100))
                     .into_iter()
                     .map(|e| {
                         vec![
@@ -45919,6 +46223,8 @@ impl Statement {
                             Value::Text(if e.actor.is_empty() { "owner".into() } else { e.actor }),
                             Value::Text(e.action),
                             Value::Text(e.target),
+                            if e.addr.is_empty() { Value::Null } else { Value::Text(e.addr) },
+                            Value::Text(e.outcome),
                         ]
                     })
                     .collect();
@@ -46509,6 +46815,9 @@ impl Statement {
                         }
                     }
                 }
+                if *tag == "CREATE SUBSCRIPTION" {
+                    catalog_only("a subscription", SUBSCRIBES_NOTHING)?;
+                }
                 db.batch_with(branch, |v| {
                     if *tag == "CREATE EVENT TRIGGER" {
                         userdefs::event_function(v, json.as_deref())?;
@@ -46532,6 +46841,9 @@ impl Statement {
                                 .into(),
                         ),
                     );
+                }
+                if *tag == "CREATE SUBSCRIPTION" {
+                    catalog_only_said("subscription", "created", SUBSCRIBES_NOTHING);
                 }
                 Ok(Output::tag(*tag))
             }
@@ -60815,7 +61127,13 @@ impl Exec<'_> {
             let links = self.hier_link(v, &mut t, &parents)?;
             // CREATE FOREIGN TABLE: its server and options (see `foreign`), and its server's row says so
             let on_server = match &hier.foreign {
-                Some(f) => Some(foreign::made(v, &mut t, f)?),
+                Some(f) => {
+                    let object = format!("foreign table \"{}\"", t.name);
+                    catalog_only(&object, foreign::READS_NOTHING)?;
+                    let made = foreign::made(v, &mut t, f)?;
+                    catalog_only_said(&object, "created", foreign::READS_NOTHING);
+                    Some(made)
+                }
                 None => None,
             };
             // OF type: the table depends on its type (which must still be there), as pg_class.reloftype says
@@ -61032,11 +61350,15 @@ impl Exec<'_> {
         // tablespace are checked first, in turn, then that there is only one; whether the relation may go there (not
         // to pg_global) is checked as it moves, after the other changes, as ATExecSetTableSpace checks it.
         if let [Alter::SetTablespace(space)] = changes {
-            return self.set_tablespace(table, space);
+            tablespace::moved_check(table, space)?;
+            let out = self.set_tablespace(table, space)?;
+            tablespace::moved_said(table, space);
+            return Ok(out);
         }
         let mut space = None;
         for c in changes {
             if let Alter::SetTablespace(s) = c {
+                tablespace::moved_check(table, s)?;
                 tablespace::set_prep(&self.view()?, table, s)?;
                 if space.replace(s.as_str()).is_some() {
                     return err(SYNTAX, "cannot have multiple SET TABLESPACE subcommands");
@@ -62639,6 +62961,8 @@ impl Exec<'_> {
         let mut layout = false; // rows must be read through a new layout
         let mut extra: Vec<(String, Option<String>)> = vec![]; // sequences made or dropped along the way
         let mut backfill = false; // a generated column was added: every row is written again with its value
+        // columns added with a default that differs by row, by id: every row gets a value of its own (see `Fill`)
+        let mut fills: Vec<(u32, rewrite::Fill)> = vec![];
         let mut rekeyed: Option<Vec<(String, String, Val)>> = None; // ADD PRIMARY KEY, a key's new type: (key, new id, row)
         // the rows are left for `alter_big` to write again, in parts (see `rewrite`): no row or index row here
         let mut streamed = false;
@@ -62798,43 +63122,59 @@ impl Exec<'_> {
                             },
                         );
                     }
-                    // (DEFAULT current_user: the rows there get the role adding it, as in Postgres; so do now() and
-                    // current_date, which don't change within the statement: one value, as Postgres works it out
-                    // once, for a default that is stable)
-                    let user = matches!(d.auto, Some(Auto::User | Auto::SessionUser | Auto::Now | Auto::Today));
-                    if d.auto.is_some() && !user && has_rows {
-                        return err(
-                            UNSUPPORTED,
-                            "adding a SERIAL or gen_random_uuid() column to a table with rows isn't supported yet",
-                        );
-                    }
+                    // gen_random_uuid(), uuid_generate_v1(), clock_timestamp(): each row there gets its own, as in
+                    // Postgres (see `fill` below)
+                    let mut fill = match d.auto {
+                        Some(a @ (Auto::Uuid | Auto::UuidV1 | Auto::Clock)) if has_rows => Some(rewrite::Fill::Auto(a)),
+                        _ => None,
+                    };
                     let ty = resolve_type(v, d.ty)?;
+                    if d.auto == Some(Auto::Serial) && has_rows {
+                        match (&d.seq, d.identity) {
+                            // DEFAULT nextval('s') (read as a serial of sequence s): each row there takes the next
+                            // number, as in Postgres
+                            (Some(s), None) => {
+                                let next = Expr::Func(Func::Ctx(CtxFn::NextVal), vec![Expr::Lit(Value::Text(s.clone()))]);
+                                fill = Some(rewrite::Fill::Expr(next, ty));
+                            }
+                            _ => {
+                                return err(
+                                    UNSUPPORTED,
+                                    "adding a SERIAL or identity column to a table with rows isn't supported yet: add a \
+                                     bigint column with DEFAULT nextval('a_sequence'), which numbers the rows there",
+                                );
+                            }
+                        }
+                    }
                     let (default, default_sql) =
                         d.default.as_ref().map(|e| self.default_kept(e, &d.name, ty)).transpose()?.unwrap_or_default();
                     let missing = match (d.auto, &d.default, &default_sql) {
+                        // (DEFAULT current_user: the rows there get the role adding it, as in Postgres; so do now()
+                        // and current_date, which don't change within the statement: one value, as Postgres works it
+                        // out once, for a default that is stable)
                         (Some(a @ (Auto::User | Auto::SessionUser | Auto::Now | Auto::Today)), ..) => {
                             Some(coerce(a.value(), ty)?)
                         }
                         // the rows there take what it gives now: one value, which is right for the clock
                         // and the date (a statement's rows all see the same), and wrong for anything else
-                        (_, Some((e, text)), Some(_)) if has_rows => {
+                        (_, Some((e, _)), Some(_)) if has_rows => {
                             if each_row_differs(e) {
-                                return err(
-                                    UNSUPPORTED,
-                                    format!(
-                                        "adding column \"{}\" with DEFAULT {text} to a table with rows isn't supported \
-                                         yet: each row would get a value of its own. Add the column, UPDATE it, then \
-                                         ALTER COLUMN ... SET DEFAULT",
-                                        d.name
-                                    ),
-                                );
+                                // each row there gets a value of its own, worked out for it (see `fill` below)
+                                fill = Some(rewrite::Fill::Expr(e.clone(), ty));
+                                None
+                            } else {
+                                Some(coerce(self.constant(e)?, ty)?)
                             }
-                            Some(coerce(self.constant(e)?, ty)?)
                         }
                         _ => default.clone(),
                     };
                     // a column of a domain: what the rows there take (its default, else NULL) must be the domain's
-                    if has_rows && let Some(dn) = &d.domain {
+                    // (a column filled row by row has no one value to check here: its rows' values aren't checked against
+                    // the domain)
+                    if has_rows
+                        && fill.is_none()
+                        && let Some(dn) = &d.domain
+                    {
                         domain::check(v, dn, missing.as_ref().unwrap_or(&Value::Null), Some(self as &dyn Runner))?;
                     }
                     if d.not_null && default.is_none() && default_sql.is_none() && d.auto.is_none() && has_rows {
@@ -62892,6 +63232,22 @@ impl Exec<'_> {
                                     rel_part(table)
                                 ),
                             );
+                        }
+                    }
+                    // the rows there: each written again with its own value (a big table's in parts: see `rewrite`)
+                    if let Some(how) = fill {
+                        if self.big_alter(table) {
+                            let mut redo = self.nest.redo.borrow_mut();
+                            if redo.is_some() {
+                                return err(
+                                    UNSUPPORTED,
+                                    "this ALTER TABLE rewrites a big table's rows two ways: run its changes one at a time",
+                                );
+                            }
+                            *redo = Some(rewrite::Redo::Fill { id: t.next_id, how });
+                            streamed = true;
+                        } else {
+                            fills.push((t.next_id, how));
                         }
                     }
                     t.next_id += 1;
@@ -64861,7 +65217,7 @@ impl Exec<'_> {
                 writes.extend(opt::stats::renamed(v, table, to)?);
             }
         }
-        if (backfill || !rewritten.is_empty()) && has_rows {
+        if (backfill || !rewritten.is_empty() || !fills.is_empty()) && has_rows {
             // (read through the table's new layout, so the new column is null; each row written whole, before the
             // indexes are rebuilt from the rows as they now are)
             let mut rows: Vec<(String, Vec<Value>)> = vec![];
@@ -64879,8 +65235,15 @@ impl Exec<'_> {
                         vals[i] = n.clone();
                     }
                 }
-                if backfill {
-                    generate(&t, &mut vals)?;
+                for (c, how) in &fills {
+                    if let Some(i) = t.cols.iter().position(|x| x.id == *c) {
+                        vals[i] = self.fill(how)?;
+                    }
+                }
+                // (each row's new values held to the column as an insert's are: its type's range and modifiers, NOT
+                // NULL; `check_not_null` makes the generated columns first)
+                if backfill || !fills.is_empty() {
+                    check_not_null(&t, &mut vals)?;
                 }
                 writes.push((row_key(to, &id), Some(pack(&vals, t.layout()))));
             }
@@ -64896,10 +65259,11 @@ impl Exec<'_> {
                 || !t.indexes.is_empty()
                 || !t.checks.is_empty())
         {
-            let delta = match rekeyed.is_none() && !backfill && rewritten.is_empty() && !whole_entries {
-                true => entry_delta(&before, &t, &moved, &retyped, &fresh, renamed.is_some()),
-                false => None,
-            };
+            let delta =
+                match rekeyed.is_none() && !backfill && rewritten.is_empty() && fills.is_empty() && !whole_entries {
+                    true => entry_delta(&before, &t, &moved, &retyped, &fresh, renamed.is_some()),
+                    false => None,
+                };
             if let Some(delta) = delta {
                 writes.extend(delta_writes(v, &t, renamed.as_deref(), &delta)?);
             } else {
@@ -65640,6 +66004,9 @@ impl Exec<'_> {
                         if col.ty == Type::Json && using != Using::Gin {
                             return err(UNSUPPORTED, format!("column \"{c}\" is jsonb, which can't be indexed; index an expression on it, like ((doc ->> 'k'))"));
                         }
+                        if col.ty == Type::Json {
+                            gin_jsonb_notice(name, &format!("column \"{c}\""));
+                        }
                         // (json has no operator classes: it has no equality)
                         if col.ty == Type::JsonText {
                             let am = match using {
@@ -65665,8 +66032,11 @@ impl Exec<'_> {
                         if !ok {
                             return err("42P17", "an index expression can't use subqueries, aggregates or functions that change (now, random)");
                         }
-                        if ty_in(&e, &t.cols, &[], &[])? == Type::Json && using != Using::Gin {
-                            return err(UNSUPPORTED, "an index expression can't be jsonb; index its text, like ((doc ->> 'k'))");
+                        if ty_in(&e, &t.cols, &[], &[])? == Type::Json {
+                            if using != Using::Gin {
+                                return err(UNSUPPORTED, "an index expression can't be jsonb; index its text, like ((doc ->> 'k'))");
+                            }
+                            gin_jsonb_notice(name, "expression");
                         }
                         ids.push(btree::EXPR);
                         exprs.push(text.clone());
@@ -68407,11 +68777,12 @@ impl<'a> Binder<'a> {
     fn char_width(&self, e: &Expr) -> Option<u32> {
         match e {
             Expr::Idx(i) => match self.cols.get(*i) {
-                Some(Col { chars: Some((n, true)), ty, .. }) if !matches!(ty, Type::Array(_)) => Some(*n),
+                Some(Col { chars: Some((n, true)), ty, .. }) if *n != VARLEN && !matches!(ty, Type::Array(_)) => Some(*n),
                 _ => None,
             },
             Expr::Func(Func::Scalar(funcs::Scalar::Left), a) => match &a[..] {
-                [_, Expr::Lit(Value::Int(n)), Expr::Lit(Value::Bool(true))] => u32::try_from(*n).ok(),
+                // (a bpchar of no length pads nothing: see `VARLEN`)
+                [_, Expr::Lit(Value::Int(n)), Expr::Lit(Value::Bool(true))] => u32::try_from(*n).ok().filter(|n| *n != VARLEN),
                 _ => None,
             },
             // (a COALESCE, GREATEST or LEAST of char(n)s is one, and NULLIF is its first argument's)
@@ -69195,7 +69566,7 @@ impl<'a> Binder<'a> {
         let digits = |i: usize, c: &Col| {
             let x = Expr::Idx(i);
             match c.chars {
-                Some((n, true)) if !matches!(c.ty, Type::Array(_)) => {
+                Some((n, true)) if n != VARLEN && !matches!(c.ty, Type::Array(_)) => {
                     Expr::Func(Func::Scalar(funcs::Scalar::Rpad), vec![x, Expr::Lit(Value::Int(i64::from(n)))])
                 }
                 _ if c.ty == Type::Float4 => Expr::Func(Func::Scalar(funcs::Scalar::Float4Digits), vec![x]),
@@ -73965,6 +74336,10 @@ fn sources(v: &View, s: &Select, params: Option<&[Value]>) -> Result<Vec<Table>>
         };
         if let Some(past) = past {
             let mut t = need_src(&past, src)?;
+            // (AS OF a moment, not AT WORLD: the table then may be one that isn't the table of its name now)
+            if src.at.as_ref().is_some_and(|e| at_world_of(e).is_none()) {
+                acl::past_source(&past, v, &t.name)?;
+            }
             populated(&t)?;
             for c in &mut t.cols {
                 c.table = src.alias.clone();

@@ -749,3 +749,43 @@ fn simulated_world_checks_reads() {
     assert!(e.message.contains("accounts/5"), "{}", e.message);
     assert_eq!(db.reviews().len(), 1);
 }
+
+/// Audit C (2026-11-17): a world SIMULATE keeps for an agent is checked as the agent's fork is. Its script read a row
+/// that main then changed, so its merge is held for review, not let through by the side door.
+#[test]
+fn a_simulated_world_is_held_for_its_reads_as_a_forked_one_is() {
+    let db = Db::new();
+    bank(&db);
+    run(&db, MAIN, "create merge policy careful with (check_reads = true)", &[]).unwrap();
+    let can = "read,fork,write_own,write_main,merge_own";
+    run(&db, MAIN, &format!("create agent bot with (can = '{can}', policy = 'careful')"), &[]).unwrap();
+    let mut bot = Session::new(MAIN);
+    bot.agent = Some("bot".into());
+    bot.run(
+        &db,
+        "simulate 1 worlds as sim run $$select balance from accounts where id = 4; insert into payouts values (4, 4, 100)$$ \
+         score $$select 1$$ keep 1",
+        &[],
+    )
+    .unwrap();
+    assert!(db.world("sim_0").is_ok(), "kept");
+    run(&db, MAIN, "update accounts set balance = 0 where id = 4", &[]).unwrap(); // spent meanwhile
+    let e = bot.run(&db, "merge world sim_0", &[]).unwrap_err();
+    assert_eq!(e.code, "42501", "{}", e.message);
+    assert!(e.message.contains("read rows that changed since it forked: accounts/4"), "{}", e.message);
+    assert_eq!(
+        run(&db, MAIN, "select count(*) from payouts where id = 4", &[]).unwrap()[0].rows[0][0].to_text(),
+        "0",
+        "nothing was merged"
+    );
+    // a row it didn't read may change: one that read only account 5 merges after account 6 changes
+    bot.run(
+        &db,
+        "simulate 1 worlds as ok run $$select balance from accounts where id = 5; insert into payouts values (5, 5, 10)$$ \
+         score $$select 1$$ keep 1",
+        &[],
+    )
+    .unwrap();
+    run(&db, MAIN, "update accounts set balance = 1 where id = 6", &[]).unwrap();
+    bot.run(&db, "merge world ok_0", &[]).unwrap();
+}

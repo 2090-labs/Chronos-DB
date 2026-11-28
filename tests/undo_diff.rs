@@ -112,3 +112,30 @@ fn undo_merge_skip_changed_keeps_parent() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// H4, a unique key: a merge moved a unique value off a row, and main gave that value to a new row since. Putting the
+/// merge back would make two rows hold it, so UNDO MERGE is refused as a merge would be, and nothing changes; with no
+/// such clash it is undone and the unique index finds the rows by their values again (index rows rebuilt).
+#[test]
+fn undo_merge_checks_unique_keys_and_rebuilds_their_index() {
+    let dir = tmp("unique");
+    let db = Db::open(&dir).unwrap();
+    q(&db, MAIN, "create table u (id int primary key, v text unique)");
+    q(&db, MAIN, "insert into u values (1, 'x')");
+    db.fork(MAIN, "w").unwrap();
+    q(&db, "w", "update u set v = 'y' where id = 1");
+    q(&db, MAIN, "merge world w");
+    q(&db, MAIN, "insert into u values (2, 'x')");
+    let e = chronos::sql::run(&db, MAIN, "undo merge of world w", &[]).unwrap_err();
+    assert_eq!(e.code, "23505", "{e}");
+    assert_eq!(rows(&q(&db, MAIN, "select id, v from u order by id")), ["1|y", "2|x"], "nothing undone");
+    // the clash gone, the undo goes through, and the index has the values the rows now hold
+    q(&db, MAIN, "delete from u where id = 2");
+    q(&db, MAIN, "undo merge of world w");
+    assert_eq!(rows(&q(&db, MAIN, "select id from u where v = 'x'")), ["1"]);
+    assert!(q(&db, MAIN, "select id from u where v = 'y'").rows.is_empty(), "no index row left for 'y'");
+    let e = chronos::sql::run(&db, MAIN, "insert into u values (3, 'x')", &[]).unwrap_err();
+    assert_eq!(e.code, "23505", "the put-back value is unique again: {e}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

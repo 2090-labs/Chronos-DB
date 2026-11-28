@@ -1404,6 +1404,77 @@ fn refresh_brings_main_up_to_postgres() {
     drop_db(&name);
 }
 
+/// CHRONOS-291: a refresh on the timer doesn't read the rows of a table Postgres's statistics show unwritten since
+/// the last refresh; one with a write (a truncate too) it reads; an asked-for refresh reads every table.
+#[test]
+fn a_timer_refresh_skips_tables_postgres_shows_unwritten() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("unwritten") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    pg.batch_execute(
+        "create table a (id int primary key, v text);
+         create table b (id int primary key, v text);
+         insert into a select g, 'a' || g from generate_series(1, 100) g;
+         insert into b select g, 'b' || g from generate_series(1, 100) g;",
+    )
+    .unwrap();
+    let dir = folder("unwritten");
+    let (ok, out) = attach(&dir, &["--tables", "a,b"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+    // the first refresh reads every table (none seen yet); Postgres's counts of the inserts above arrive about a
+    // second after they commit, so the next refreshes may still read them, until the counts stop moving
+    let r = chronos::attach::refresh_on_timer(&db).unwrap();
+    assert!(r.unread.is_empty(), "{r:?}");
+    let mut quiet = false;
+    for _ in 0..40 {
+        let r = chronos::attach::refresh_on_timer(&db).unwrap();
+        assert_eq!(r.changed(), 0, "{r:?}");
+        if r.unread == ["a", "b"] {
+            quiet = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(quiet, "no write, yet the timer refresh kept reading the tables");
+    // asked for: every table read
+    let r = chronos::attach::refresh(&db).unwrap();
+    assert!(r.unread.is_empty(), "{r:?}");
+
+    // a write to a: the timer refresh reads it once Postgres counts it
+    pg.batch_execute("update a set v = 'changed' where id = 7").unwrap();
+    let took = (0..40).any(|_| {
+        let r = chronos::attach::refresh_on_timer(&db).unwrap();
+        if r.changed() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            return false;
+        }
+        assert_eq!(r.tables.iter().find(|t| t.0 == "a").map(|t| t.2), Some(1), "{r:?}");
+        assert!(!r.unread.contains(&"a".to_string()), "{r:?}");
+        true
+    });
+    assert!(took, "the update never came over");
+    assert_eq!(cell(&db, MAIN, "select v from a where id = 7"), "changed");
+
+    // a truncate counts no deleted rows, but gives the table a new file: read too
+    pg.batch_execute("truncate b").unwrap();
+    let took = (0..40).any(|_| {
+        let gone = chronos::attach::refresh_on_timer(&db).unwrap().changed() > 0;
+        if !gone {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        gone
+    });
+    assert!(took, "the truncate never came over");
+    assert_eq!(cell(&db, MAIN, "select count(*) from b"), "0");
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
 #[test]
 fn columns_added_in_postgres_come_over_at_refresh() {
     let Some((mut pg, name, _url, _turn)) = throwaway("widen") else {
@@ -3310,6 +3381,64 @@ fn a_log_mixing_055_and_this_release_replays_beside_postgres() {
             assert_eq!(all_main(&db), want, "after the checkpoint");
         }
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
+/// Audit E (2026-11-17): a tenant agent's read is checked in Postgres by its tenant's condition, sent as an escape
+/// string. Against a database with `standard_conforming_strings = off` and a tenant value holding a backslash, a
+/// plain literal would read as another value (or end early): the check would match none of the tenant's rows and let
+/// a merge through that read a row Postgres changed since.
+#[test]
+fn a_tenant_value_with_a_backslash_is_checked_with_standard_strings_off() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("tenantesc") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    // more rows than a read is checked by reading the table whole, so the tenant's condition is sent to Postgres
+    pg.batch_execute(&format!(
+        "alter database {name} set standard_conforming_strings = off;
+         create table leads (id int primary key, org text not null, status text not null, name text);
+         create index on leads (org);
+         insert into leads select g, case when g % 1000 = 42 then E'a\\\\b' else (g % 1000)::text end, 'open',
+             'lead ' || g from generate_series(1, 110000) g;"
+    ))
+    .unwrap();
+    let dir = folder("tenantesc");
+    let (ok, out) = attach(&dir, &["--tables", "leads", "--yes"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+    run(&db, MAIN, "create merge policy p with (check_reads = true)", &[]).unwrap();
+    run(
+        &db,
+        MAIN,
+        r"create agent esc with (can = 'read,fork,write_own,merge_own', tenant = 'org = ''a\b''', policy = 'p')",
+        &[],
+    )
+    .unwrap();
+    let mut agent = Session::new(MAIN);
+    agent.agent = Some("esc".into());
+    let read = "select count(*) from leads where status = 'open'";
+
+    // another tenant's row changes in Postgres: the read is the tenant's alone, so no hold
+    agent.run(&db, "create world w; use world w", &[]).unwrap();
+    assert_eq!(agent.run(&db, read, &[]).unwrap()[0].rows[0][0].to_text(), "110");
+    agent.run(&db, "update leads set name = 'called' where id = 1042", &[]).unwrap();
+    pg.batch_execute("update leads set name = 'app' where id = 3043").unwrap();
+    agent.run(&db, "use world main; merge world w", &[]).unwrap();
+    assert_eq!(pg_cell(&mut pg, "select name from leads where id = 1042"), "called");
+
+    // one of its rows changes in Postgres: held, nothing written
+    agent.run(&db, "create world again; use world again", &[]).unwrap();
+    assert_eq!(agent.run(&db, read, &[]).unwrap()[0].rows[0][0].to_text(), "110");
+    agent.run(&db, "update leads set name = 'twice' where id = 1042", &[]).unwrap();
+    pg.batch_execute("update leads set status = 'won' where id = 2042").unwrap();
+    let e = agent.run(&db, "use world main; merge world again", &[]).unwrap_err();
+    assert!(e.message.contains("changed in Postgres since it forked"), "{}: {}", e.code, e.message);
+    assert_eq!(pg_cell(&mut pg, "select name from leads where id = 1042"), "called", "nothing written");
+
+    drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
     drop(pg);
     drop_db(&name);

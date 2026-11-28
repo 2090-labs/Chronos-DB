@@ -761,3 +761,37 @@ fn text_key_ranges_read_a_slice_of_the_table() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_gin_index_on_jsonb_says_it_is_not_used() {
+    let said = |db: &Db, q: &str| -> Vec<String> {
+        chronos::sql::take_notices();
+        sql(db, q);
+        chronos::sql::take_notices().into_iter().map(|n| n.message).collect()
+    };
+    let db = Db::new();
+    sql(&db, "create table j (id int primary key, doc jsonb, h hstore, p ltree, name text)");
+    for q in ["create index j_doc on j using gin (doc)", "create index j_doc_path on j using gin (doc jsonb_path_ops)"]
+    {
+        let n = said(&db, q);
+        assert!(
+            n.iter().any(|m| m.contains("on jsonb column \"doc\" is kept for compatibility but isn't used")
+                && m.contains("@>, ?, ?| and ?& scan the table")),
+            "{q}: {n:?}"
+        );
+    }
+    let n = said(&db, "create index on j using gin ((doc -> 'tags'))");
+    assert!(n.iter().any(|m| m.starts_with("a gin index on jsonb expression")), "{n:?}");
+    // other gin indexes answer, so say nothing
+    for q in [
+        "create index on j using gin (h)",
+        "create index on j using gist (p)",
+        "create index on j using gin (name gin_trgm_ops)",
+        "create index on j (((doc ->> 'k')))",
+    ] {
+        let n = said(&db, q);
+        assert!(!n.iter().any(|m| m.contains("jsonb")), "{q}: {n:?}");
+    }
+    // still made, so a dump restores
+    assert_eq!(sql(&db, "select count(*) from pg_indexes where indexname = 'j_doc'").rows[0][0].to_text(), "1");
+}

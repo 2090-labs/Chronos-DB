@@ -406,6 +406,9 @@ impl Core {
                 p["id"].as_str().unwrap_or_default()
             )));
         }
+        // (frozen once proposed, it may wait days for its approvals: on disk first, see `durable_worlds`; before the
+        // certificate, which its metadata may count in)
+        self.hold_durable(&world.name)?;
         let actor = disk::actor();
         let merge_as = self.merge_as(&world);
         let reads = self.reads_of(&world.name);

@@ -8,10 +8,10 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 
-# a release for every target: a stand-in `chronos` that prints its target
+# a release for every target: a stand-in `chronos` that prints its target (and, asked its version, 9.9.9's)
 mkdir -p "$t/rel" "$t/pkg"
 for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-    printf '#!/bin/sh\necho %s\n' "$target" >"$t/pkg/chronos"
+    printf '#!/bin/sh\n[ "${1:-}" = --version ] && echo "chronos 9.9.9" && exit\necho %s\n' "$target" >"$t/pkg/chronos"
     tar -czf "$t/rel/chronos-$target.tar.gz" -C "$t/pkg" chronos
     echo '{}' >"$t/rel/chronos-$target.tar.gz.sigstore.json" # the fake cosign below only checks it's there
 done
@@ -63,12 +63,12 @@ rm -rf "$t/bin"
     fail "with cosign on PATH, a signed build installs: $(cat "$t/out")"
 grep -q "signature checked" "$t/out" || fail "it says the signature was checked: $(cat "$t/out")"
 rm -rf "$t/bin"
-# (and one signed by the GitHub release workflow, as releases up to v0.4.1 are)
-(COSIGN_WANT='--certificate-identity-regexp=^https://github\.com/__SIGNER__/\.github/workflows/release\.yml@refs/tags/v' \
+# (and one signed by the GitHub release workflow, as releases up to v0.4.1 are, for one of those tags only)
+(COSIGN_WANT='--certificate-identity-regexp=^https://github\.com/__SIGNER__/\.github/workflows/release\.yml@refs/tags/v0\.([0-3]\.[0-9]+|4\.[01])$' \
     PATH="$t/cosign:$PATH" CHRONOS_VERIFY=1 run) >"$t/out" 2>&1 || fail "a signed build installs: $(cat "$t/out")"
 if (COSIGN_WANT=other PATH="$t/cosign:$PATH" CHRONOS_VERIFY=1 run) >"$t/out" 2>&1; then fail "cosign refusing other arguments must fail"; fi
-# a tagged copy names the account that signs, and pins an older signature to its tag's workflow; it leaves only
-# chronos in the install dir
+# a tagged copy names the account that signs; it takes the GitHub workflow's signature only for a tag up to v0.4.1
+# (so not v9.9.9's), checks the build is the asked release, and leaves only chronos in the install dir
 sed -e "s|__REPO__|o/r|g" -e "s|__SIGNER_ACCOUNT__|rel@p.iam.gserviceaccount.com|g" -e "s|__SIGNER__|s/e|g" \
     -e "s|__VERSION__|v9.9.9|g" "$root/install.sh" >"$t/tagged.sh"
 rm -rf "$t/bin"
@@ -76,11 +76,16 @@ COSIGN_ACCOUNT=rel@p.iam.gserviceaccount.com PATH="$t/cosign:$PATH" CHRONOS_VERI
     CHRONOS_INSTALL_DIR="$t/bin" sh "$t/tagged.sh" >"$t/out" 2>&1 || fail "a tagged build signed by the account installs: $(cat "$t/out")"
 if (COSIGN_ACCOUNT=other@p.iam.gserviceaccount.com PATH="$t/cosign:$PATH" CHRONOS_VERIFY=1 CHRONOS_BASE_URL="file://$t/rel" \
     CHRONOS_INSTALL_DIR="$t/bin2" sh "$t/tagged.sh") >"$t/out" 2>&1; then fail "another account's signature must fail"; fi
-rm -rf "$t/bin"
-COSIGN_WANT='--certificate-identity=https://github.com/s/e/.github/workflows/release.yml@refs/tags/v9.9.9' \
-    PATH="$t/cosign:$PATH" CHRONOS_VERIFY=1 CHRONOS_BASE_URL="file://$t/rel" CHRONOS_INSTALL_DIR="$t/bin" sh "$t/tagged.sh" >"$t/out" 2>&1 ||
-    fail "a tagged signed build installs: $(cat "$t/out")"
 [ "$(ls -A "$t/bin")" = chronos ] || fail "only chronos is left in the install dir: $(ls -A "$t/bin")"
+if (COSIGN_WANT='--certificate-identity=https://github.com/s/e/.github/workflows/release.yml@refs/tags/v9.9.9' \
+    PATH="$t/cosign:$PATH" CHRONOS_VERIFY=1 CHRONOS_BASE_URL="file://$t/rel" CHRONOS_INSTALL_DIR="$t/bin3" sh "$t/tagged.sh") >"$t/out" 2>&1; then
+    fail "the GitHub workflow's signature for a tag past v0.4.1 must fail"
+fi
+grep -q "no valid signature" "$t/out" || fail "the error says no valid signature: $(cat "$t/out")"
+if (COSIGN_ACCOUNT=rel@p.iam.gserviceaccount.com PATH="$t/cosign:$PATH" CHRONOS_VERSION=v1.0.0 CHRONOS_BASE_URL="file://$t/rel" \
+    CHRONOS_INSTALL_DIR="$t/bin3" sh "$t/tagged.sh") >"$t/out" 2>&1; then fail "another release's build for v1.0.0 must fail"; fi
+grep -q "asked for v1.0.0 but the build says 'chronos 9.9.9'" "$t/out" || fail "the error names both versions: $(cat "$t/out")"
+[ ! -e "$t/bin3/chronos" ] || fail "a build of another release installs nothing"
 printf '#!/bin/sh\nexit 1\n' >"$t/cosign/cosign"
 rm -rf "$t/bin"
 if (PATH="$t/cosign:$PATH" CHRONOS_VERIFY=1 run) >"$t/out" 2>&1; then fail "an unsigned build must fail"; fi

@@ -12,6 +12,8 @@
 //!   chronos mydb backup /backups/mydb-1   copy the database into a new folder (while it runs: BACKUP
 //!                                DATABASE TO '...' over SQL, or the `backup` HTTP op, on the server)
 //!   chronos restore /backups/mydb-1 mydb2   start a database from a backup, and verify it
+//!   chronos audit export mydb [--since '-30 days']   the security audit (logins, privileged actions) as JSON
+//!                                lines, oldest first (see chronos::secaudit)
 //!   chronos init                   in a project folder: its Chronos Cloud database, and .mcp.json, .env and
 //!                                the CLAUDE.md block written (chronos cloud login|logout|list|usage|production:
 //!                                see src/cloud.rs, docs/cloud.md)
@@ -20,6 +22,8 @@
 //!   chronos serve mydb [--listen 127.0.0.1:7070] [--pg 127.0.0.1:5433|off] [--token T]
 //!                [--tls-cert cert.pem --tls-key key.pem]   HTTPS, and TLS on the Postgres port (needed
 //!                                to listen on any address but loopback, unless --insecure-no-tls)
+//!                [--tls-client-ca ca.pem [--tls-client-cert optional|require]]   client certificates: on the
+//!                                Postgres port one whose CN is the user logs it in with no password (see src/tls.rs)
 //!                [--admin-token A] [--safe | --unsafe] [--studio-api] [--refresh-every 5m] [--follow]   a server token is the guest's: clients
 //!                                with it get MCP's safe mode; the admin token is the database's own user
 //!                                (--unsafe: the server token is, as before 0.4)
@@ -38,12 +42,15 @@
 mod api;
 mod backoff;
 mod cloud;
+mod eval;
 mod http;
 mod import;
 mod local;
 mod mcp;
 mod pg;
 mod pgimport;
+mod rate;
+mod rehearse;
 use chronos::pgclient;
 mod studio;
 mod studio_import;
@@ -187,6 +194,14 @@ fn main() {
     let listen = listen_given.clone().unwrap_or_else(|| "127.0.0.1:7070".into());
     let pg_listen = flag(&["--pg"]).unwrap_or_else(|| "127.0.0.1:5433".into());
     let schema = flag(&["--schema"]);
+    let mask = flag(&["--mask"]);
+    let since = flag(&["--since"]);
+    let salvage = flag(&["--salvage"]);
+    // chronos <folder> eval <runs.json>'s (see eval)
+    let gold = flag(&["--gold"]);
+    let jobs = flag(&["--jobs"]);
+    // chronos <folder> rehearse <migration.sql>'s (see rehearse)
+    let checks = flag(&["--checks"]);
     let attach_tables = flag(&["--tables"]);
     let lazy_tenant = flag(&["--lazy-tenant"]);
     #[cfg_attr(not(feature = "mongo"), allow(unused_variables))]
@@ -203,6 +218,12 @@ fn main() {
     let tls_given = tls_cert.is_some() || tls_key.is_some();
     let tls_cert = tls_cert.or_else(|| std::env::var("CHRONOS_TLS_CERT").ok()).filter(|t| !t.is_empty());
     let tls_key = tls_key.or_else(|| std::env::var("CHRONOS_TLS_KEY").ok()).filter(|t| !t.is_empty());
+    // client certificates (see `tls`): a CA to verify them against, and whether they are asked for or required
+    let tls_client_ca =
+        flag(&["--tls-client-ca"]).or_else(|| std::env::var("CHRONOS_TLS_CLIENT_CA").ok()).filter(|t| !t.is_empty());
+    let tls_client_cert = flag(&["--tls-client-cert"])
+        .or_else(|| std::env::var("CHRONOS_TLS_CLIENT_CERT").ok())
+        .filter(|t| !t.is_empty());
     let token = flag(&["--token"]).or_else(|| std::env::var("CHRONOS_TOKEN").ok()).filter(|t| !t.is_empty());
     let admin =
         flag(&["--admin-token"]).or_else(|| std::env::var("CHRONOS_ADMIN_TOKEN").ok()).filter(|t| !t.is_empty());
@@ -223,7 +244,15 @@ fn main() {
     let no_open = args.iter().position(|a| a == "--no-open").map(|i| args.remove(i)).is_some();
     let login = args.iter().position(|a| a == "--login").map(|i| args.remove(i)).is_some();
     let dry_run = args.iter().position(|a| a == "--dry-run").map(|i| args.remove(i)).is_some();
+    // chronos import's: what comes over besides the schema and rows (see `pgimport::Carry`)
+    let no_roles = args.iter().position(|a| a == "--no-roles").map(|i| args.remove(i)).is_some();
+    let no_privileges = args.iter().position(|a| a == "--no-privileges").map(|i| args.remove(i)).is_some();
+    let no_policies = args.iter().position(|a| a == "--no-policies").map(|i| args.remove(i)).is_some();
+    let with_passwords = args.iter().position(|a| a == "--with-passwords").map(|i| args.remove(i)).is_some();
+    let allow_open = args.iter().position(|a| a == "--allow-open-tables").map(|i| args.remove(i)).is_some();
     let yes = args.iter().position(|a| a == "--yes").map(|i| args.remove(i)).is_some();
+    let keep = args.iter().position(|a| a == "--keep").map(|i| args.remove(i)).is_some();
+    let json_out = args.iter().position(|a| a == "--json").map(|i| args.remove(i)).is_some();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
     }
@@ -254,6 +283,89 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // chronos audit export <folder> [--since t]: the security audit as JSON lines, oldest first (see
+    // chronos::secaudit); the files are only read, so a server may have the folder open
+    if since.is_some() && args[0] != "audit" {
+        eprintln!("chronos: --since is for chronos audit export");
+        std::process::exit(2);
+    }
+    // chronos verify <folder> [--salvage <new folder>]: check every page and log record; with --salvage, copy what
+    // can still be read of a damaged folder into a new one (see chronos::salvage). The folder is only read.
+    if salvage.is_some() && args[0] != "verify" {
+        eprintln!("chronos: --salvage is for chronos verify <folder> --salvage <new folder>");
+        std::process::exit(2);
+    }
+    if args[0] == "verify"
+        && args.len() == 2
+        && (salvage.is_some() || std::path::Path::new(&args[1]).join("manifest").exists())
+    {
+        let dir = std::path::Path::new(&args[1]);
+        match salvage {
+            Some(to) => match chronos::salvage::salvage(dir, std::path::Path::new(&to), key) {
+                Ok(s) => {
+                    println!("{}", chronos::salvage::report(&s, std::path::Path::new(&to)));
+                    if !s.whole() {
+                        std::process::exit(1); // (what could be read is there; something wasn't)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("chronos verify --salvage: {e}");
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                let checked = Db::open_with(dir, &chronos::Open { key, ..Default::default() })
+                    .and_then(|db| db.verify().map(|v| (v, db)));
+                match checked {
+                    Ok((v, _)) => println!(
+                        "ok: {} pages ({:.1} MB) and {} log records read and checked",
+                        v.pages,
+                        v.bytes as f64 / 1e6,
+                        v.log_records
+                    ),
+                    Err(e) => {
+                        eprintln!(
+                            "chronos verify: {e}\n(chronos verify {} --salvage <new folder> copies what can still be \
+                             read)",
+                            dir.display()
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if args[0] == "audit" {
+        if args.len() != 3 || args[1] != "export" {
+            eprintln!("usage: chronos audit export <folder> [--since '2026-11-01' | '-7 days']");
+            std::process::exit(2);
+        }
+        let from = match since.as_deref().map(chronos::sql::moment) {
+            None => 0,
+            Some(Some(t)) => t,
+            Some(None) => {
+                eprintln!("chronos: --since takes a time or a time ago, like '2026-11-01' or '-7 days'");
+                std::process::exit(2);
+            }
+        };
+        match chronos::secaudit::export(std::path::Path::new(&args[2]), key.as_ref(), from) {
+            Ok(lines) => {
+                use std::io::Write as _;
+                let mut out = std::io::stdout().lock();
+                for l in lines {
+                    if writeln!(out, "{l}").is_err() {
+                        return; // (a closed pipe: `| head`)
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("chronos audit export: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // the Postgres an attached folder is a copy of: from a file only its owner reads (see chronos::attach::source_url)
     if let Some(f) = &source_file {
         // (before any thread starts: nothing reads the environment at the same time)
@@ -479,11 +591,33 @@ fn main() {
                 }
             },
         };
-        if let Err(e) = pgimport::run(db.as_ref(), &args[2], &branch, dry_run, plain_password) {
+        let carry = pgimport::Carry {
+            roles: !no_roles,
+            privileges: !no_privileges,
+            policies: !no_policies,
+            passwords: with_passwords,
+        };
+        if with_passwords && no_roles {
+            eprintln!("chronos import: --with-passwords is the roles' passwords, and --no-roles leaves the roles out");
+            std::process::exit(2);
+        }
+        let (url, mask) = (&args[2], mask.as_deref());
+        if let Err(e) = pgimport::run(db.as_ref(), url, &branch, dry_run, plain_password, mask, carry, allow_open) {
             eprintln!("chronos import: {e}");
             std::process::exit(1);
         }
         return;
+    }
+    if mask.is_some() && args[0] != "import" {
+        eprintln!("chronos: --mask is for chronos import");
+        std::process::exit(2);
+    }
+    if no_roles || no_privileges || no_policies || with_passwords || allow_open {
+        eprintln!(
+            "chronos: --no-roles, --no-privileges, --no-policies, --with-passwords and --allow-open-tables are for \
+             chronos import <folder> postgres://..."
+        );
+        std::process::exit(2);
     }
     if dry_run || plain_password {
         let flag = if dry_run { "--dry-run" } else { "--allow-plaintext-password" };
@@ -609,7 +743,7 @@ fn main() {
         let file = |i: usize| local::absolute(&args[i]);
         let schema = local::absolute(schema.as_deref().unwrap_or_default());
         Some(
-            serde_json::json!({"mode": "import", "branch": branch.clone(), "table": args[0], "data": file(1), "schema": schema}),
+            serde_json::json!({"mode": "import", "branch": branch.clone(), "table": args[0], "data": file(1), "schema": schema, "mask": mask}),
         )
     } else {
         Some(serde_json::json!({"mode": "shell", "branch": branch.clone()}))
@@ -715,7 +849,8 @@ fn main() {
         finish(db, served);
     }
     if import {
-        let r = import::run(&sh.db, &sh.branch, &args[0], &args[1], schema.as_deref().unwrap_or_default());
+        let schema = schema.as_deref().unwrap_or_default();
+        let r = import::run(&sh.db, &sh.branch, &args[0], &args[1], schema, mask.as_deref());
         drop(sh); // close the database before exit, which skips destructors
         match r {
             Ok(out) => println!("{out}"),
@@ -769,11 +904,23 @@ fn main() {
             .and_then(
                 |_| if pg_on { check_listen(&pg_listen, token.as_deref(), tls_on, insecure_no_tls) } else { Ok(()) },
             );
-        let tls = match (&tls_cert, &tls_key) {
-            (Some(c), Some(k)) => tls::config(c, k).map(Some),
+        // a client CA alone asks for certificates (optional); a mode other than off needs the CA, and TLS
+        let client = match (tls_client_ca.as_deref(), tls_client_cert.as_deref().map(tls::ClientCerts::parse)) {
+            (_, Some(None)) => Err(std::io::Error::other("--tls-client-cert is off, optional or require")),
+            (None, Some(Some(tls::ClientCerts::Off)) | None) => Ok(None),
+            (None, Some(Some(_))) => Err(std::io::Error::other(
+                "--tls-client-cert optional or require needs --tls-client-ca (the CA that signs clients' certificates)",
+            )),
+            (Some(ca), mode) => Ok(Some((ca, mode.flatten().unwrap_or(tls::ClientCerts::Optional)))),
+        };
+        let tls = client.and_then(|client| match (&tls_cert, &tls_key) {
+            (Some(c), Some(k)) => tls::config_with_clients(c, k, client).map(Some),
+            (None, None) if client.is_some() => {
+                Err(std::io::Error::other("client certificates (--tls-client-ca) need --tls-cert and --tls-key"))
+            }
             (None, None) => Ok(None),
             _ => Err(std::io::Error::other("TLS needs both --tls-cert and --tls-key")),
-        };
+        });
         let db = &sh.db;
         // the limits a server shared by agents wants, still off: said once, as it starts
         let off = db.limits_off();
@@ -791,7 +938,8 @@ fn main() {
                 Err(e) => eprintln!("chronos: warning: {e}; worlds work, merges into main are refused until it does"),
             }
         }
-        // --refresh-every: main takes Postgres's rows on a timer (see chronos::attach::refresh)
+        // --refresh-every: main takes Postgres's rows on a timer (see chronos::attach::refresh_on_timer, which skips
+        // the rows of tables Postgres's statistics show unwritten)
         if let Some(every) = &refresh_every {
             let Some(every) = every_of(every) else {
                 eprintln!("chronos: --refresh-every takes a time such as 60s, 5m or 1h, not {every}");
@@ -806,7 +954,7 @@ fn main() {
             std::thread::spawn(move || {
                 loop {
                     std::thread::sleep(every);
-                    match chronos::attach::refresh(&db) {
+                    match chronos::attach::refresh_on_timer(&db) {
                         Ok(r) => said(&r, from),
                         Err(e) => eprintln!("chronos: refresh from {from} failed (tried again in {every:?}): {e}"),
                     }
@@ -920,6 +1068,106 @@ fn main() {
         }
         return;
     }
+    let evaluating = args.first().is_some_and(|a| a == "eval");
+    let rehearsing = args.first().is_some_and(|a| a == "rehearse");
+    if !evaluating && (gold.is_some() || jobs.is_some() || keep || (json_out && !rehearsing)) {
+        eprintln!("chronos: --gold, --jobs, --keep and --json are for chronos <folder> eval <runs.json>");
+        std::process::exit(2);
+    }
+    if !rehearsing && checks.is_some() {
+        eprintln!("chronos: --checks is for chronos <folder> rehearse <migration.sql>");
+        std::process::exit(2);
+    }
+    // chronos <folder> rehearse <migration.sql> [--checks checks.sql] [--json]: the migration tried on a copy of
+    // main, timed and checked, then dropped (see rehearse); exit 1 when it fails or leaves something broken
+    if rehearsing {
+        if args.len() != 2 {
+            eprintln!("usage: chronos <folder> rehearse <migration.sql> [--checks checks.sql] [--json]");
+            std::process::exit(2);
+        }
+        let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+        let code = match (read(&args[1]), checks.as_deref().map(read).transpose()) {
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("chronos rehearse: {e}");
+                2
+            }
+            (Ok(migration), Ok(checks)) => match rehearse::run(&sh.db, &migration, checks.as_deref()) {
+                Ok(r) => {
+                    println!("{}", if json_out { rehearse::json(&r) } else { rehearse::table(&r) });
+                    if r.ok() { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("chronos rehearse: {e}");
+                    1
+                }
+            },
+        };
+        if let Err(e) = sh.db.close() {
+            eprintln!("chronos: closing failed: {e}; the next open recovers from the log");
+        }
+        std::process::exit(code);
+    }
+    // chronos <folder> eval <runs.json> [--gold gold.sql] [--jobs N] [--keep] [--json]: each run in a world of its
+    // own, compared (see eval)
+    if evaluating {
+        if args.len() != 2 {
+            eprintln!("usage: chronos <folder> eval <runs.json> [--gold gold.sql] [--jobs N] [--keep] [--json]");
+            std::process::exit(2);
+        }
+        let jobs = match jobs.as_deref().map(str::parse::<usize>) {
+            None => 4,
+            Some(Ok(n)) if n > 0 => n,
+            _ => {
+                eprintln!("chronos eval: --jobs is a number of runs at once, at least 1");
+                std::process::exit(2);
+            }
+        };
+        let o = eval::Opts { runs: args[1].clone().into(), gold: gold.map(Into::into), jobs, keep, json: json_out };
+        let code = match eval::read(&o) {
+            Err(e) => {
+                eprintln!("chronos eval: {e}");
+                2
+            }
+            Ok(plan) => {
+                // shell commands connect over Postgres's protocol: served on a free loopback port, as the
+                // database's own user (no token: loopback only)
+                let port = match plan.has_commands() {
+                    false => None,
+                    true => match eval_pg(&sh.db) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            eprintln!("chronos eval: couldn't serve Postgres for the commands: {e}");
+                            std::process::exit(1);
+                        }
+                    },
+                };
+                match eval::run(&sh.db, &plan, o.jobs, o.keep, port) {
+                    Ok(out) => {
+                        println!(
+                            "{}",
+                            match o.json {
+                                true => eval::json(&out, o.keep),
+                                false => eval::table(&out, plan.gold.is_some()),
+                            }
+                        );
+                        if o.keep && !o.json {
+                            eprintln!("chronos eval: kept the worlds (DROP WORLD each when done)");
+                        }
+                        // a run that didn't run to the end fails the eval; what it broke is the report's
+                        if out.iter().any(|r| r.error.is_some()) { 1 } else { 0 }
+                    }
+                    Err(e) => {
+                        eprintln!("chronos eval: {e}");
+                        1
+                    }
+                }
+            }
+        };
+        if let Err(e) = sh.db.close() {
+            eprintln!("chronos: closing failed: {e}; the next open recovers from the log");
+        }
+        std::process::exit(code);
+    }
     if !args.is_empty() {
         let ok = sh.run(&args.join(" "));
         drop(sh); // exit skips destructors: close the database first, or unflushed writes (a fork) are lost
@@ -964,6 +1212,28 @@ fn main() {
     let db = sh.db.clone();
     drop(sh);
     finish(db, served);
+}
+
+/// Serves `db` over Postgres's protocol on a free loopback port for `chronos eval`'s commands, as the database's own
+/// user (no token, loopback only), until the process ends: the port, once it takes connections.
+fn eval_pg(db: &Arc<Db>) -> Result<u16, String> {
+    let port =
+        std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+    let addr = format!("127.0.0.1:{port}");
+    let (d, a) = (db.clone(), addr.clone());
+    std::thread::spawn(move || {
+        let auth = Auth { token: None, admin: None, mode: Mode::Default, studio_api: false };
+        if let Err(e) = pg::serve(&d, &a, &auth, None) {
+            eprintln!("chronos eval: the Postgres port: {e}");
+        }
+    });
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(&addr).is_ok() {
+            return Ok(port);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(format!("{addr} didn't take connections"))
 }
 
 /// Ends a process that served the folder: waits for other processes' sessions, then closes the
@@ -1099,7 +1369,7 @@ fn db_key() -> std::io::Result<Option<[u8; 32]>> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: chronos [-b branch] [--remote s3://bucket/prefix [--takeover]] [--anchor FILE [--anchor-reset]] <folder> [command]\n       chronos mcp <folder> [--allow-merge | --agent NAME] [--unmask]   (MCP server for AI agents, over stdio; without --allow-merge, agents can't merge; --agent acts as that agent; masked columns read masked unless --unmask)\n       chronos import <folder> <table> <data.csv> --schema <schema.csv>   (a copy of one Postgres table)\n       chronos attach <new folder> --tables a,b | --schema s [--lazy-tenant column] [--yes]   (work beside a Postgres, MySQL, MariaDB or MongoDB you run: merges into main are written there; CHRONOS_SOURCE_URL or CHRONOS_SOURCE_FILE; chronos attach alone says more)\n       chronos refresh <attached folder> [--unfollow | --tenant value | --check]   (main takes the database's rows as they are now; --check only compares, exit 1 if they differ; chronos serve --refresh-every 5m does it on a timer, serve --follow as they change, beside Postgres and MongoDB; --unfollow drops --follow's replication slot, or forgets its place in MongoDB's change stream)\n       chronos restore <backup> <new folder>   (start a database from a backup, and verify it)\n       chronos init [--no-open]   (in a project folder: its Chronos Cloud database, wired up for agents; chronos cloud help)\n       chronos keygen   (a new encryption key: CHRONOS_KEY=<key> chronos <new folder> makes an encrypted database)\n       chronos studio <folder> [--port N] [--no-open]   (a web UI for the database, on 127.0.0.1; works beside a running serve)\n       chronos studio <folder> --login [--port N | --listen ADDR:PORT] [--host NAME[:PORT]]... [--tls-cert cert.pem --tls-key key.pem | --insecure-no-tls] [--no-open]\n                                  (the web UI, signed in with a database role and its password, acting with its privileges;\n                                   make one with: create role admin login superuser password '...'; any address but loopback needs TLS)\n       chronos serve <folder> [--listen 127.0.0.1:7070] [--pg 127.0.0.1:5433|off] [--token T] [--admin-token A] [--tls-cert cert.pem --tls-key key.pem | --insecure-no-tls] [--safe | --unsafe] [--studio-api] [--refresh-every 5m] [--follow]
+        "usage: chronos [-b branch] [--remote s3://bucket/prefix [--takeover]] [--anchor FILE [--anchor-reset]] <folder> [command]\n       chronos mcp <folder> [--allow-merge | --agent NAME] [--unmask]   (MCP server for AI agents, over stdio; without --allow-merge, agents can't merge; --agent acts as that agent; masked columns read masked unless --unmask)\n       chronos import <folder> <table> <data.csv> --schema <schema.csv> [--mask col=hash|format|partial|null,...]   (a copy of one Postgres table; --mask keeps those values out of the folder)\n       chronos attach <new folder> --tables a,b | --schema s [--lazy-tenant column] [--yes]   (work beside a Postgres, MySQL, MariaDB or MongoDB you run: merges into main are written there; CHRONOS_SOURCE_URL or CHRONOS_SOURCE_FILE; chronos attach alone says more)\n       chronos refresh <attached folder> [--unfollow | --tenant value | --check]   (main takes the database's rows as they are now; --check only compares, exit 1 if they differ; chronos serve --refresh-every 5m does it on a timer, serve --follow as they change, beside Postgres and MongoDB; --unfollow drops --follow's replication slot, or forgets its place in MongoDB's change stream)\n       chronos restore <backup> <new folder>   (start a database from a backup, and verify it)\n       chronos verify <folder> [--salvage <new folder>]   (check every page and log record; --salvage copies what can still be read of a damaged folder into a new one, and says what was lost)\n       chronos <folder> rehearse <migration.sql> [--checks checks.sql] [--json]   (a migration tried on a copy of main: each statement timed, rows rewritten per table, constraints and checks (queries that return no rows) after it, whether it would merge; the copy is dropped, main untouched; exit 1 if it fails)\n       chronos <folder> eval <runs.json> [--gold gold.sql] [--jobs N] [--keep] [--json]   (agent tests on copies: each run, a SQL file or a shell command, in a world of its own forked from main; a table of what each changed, the policy rules and merge checks it broke, and with --gold the rows it differs by; nothing merged)\n       chronos audit export <folder> [--since t]   (the security audit, as JSON lines; works beside a running serve)\n       chronos init [--no-open]   (in a project folder: its Chronos Cloud database, wired up for agents; chronos cloud help)\n       chronos keygen   (a new encryption key: CHRONOS_KEY=<key> chronos <new folder> makes an encrypted database)\n       chronos studio <folder> [--port N] [--no-open]   (a web UI for the database, on 127.0.0.1; works beside a running serve)\n       chronos studio <folder> --login [--port N | --listen ADDR:PORT] [--host NAME[:PORT]]... [--tls-cert cert.pem --tls-key key.pem | --insecure-no-tls] [--no-open]\n                                  (the web UI, signed in with a database role and its password, acting with its privileges;\n                                   make one with: create role admin login superuser password '...'; any address but loopback needs TLS)\n       chronos serve <folder> [--listen 127.0.0.1:7070] [--pg 127.0.0.1:5433|off] [--token T] [--admin-token A] [--tls-cert cert.pem --tls-key key.pem [--tls-client-ca ca.pem [--tls-client-cert optional|require]] | --insecure-no-tls] [--safe | --unsafe] [--studio-api] [--refresh-every 5m] [--follow]
                                   (HTTP JSON API, and Postgres protocol: psql postgres://127.0.0.1:5433/main; the server token T
                                    lets a client in as the guest, which only forks and changes its own worlds; the admin token A
                                    is the database's own user; --unsafe makes T the database's own user, as before 0.4, and --safe

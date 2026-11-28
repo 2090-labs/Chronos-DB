@@ -49,21 +49,75 @@ fn a_tables_toast_table_is_a_row_of_pg_class() {
 #[test]
 fn the_extension_types_functions_are_rows_of_pg_proc() {
     let (db, mut s) = (Db::new(), Session::new(MAIN));
+    let typed = "SELECT count(*) FROM pg_type t WHERE t.typname IN ('hstore', 'ltree', 'lquery')
+         AND EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = t.typinput)
+         AND EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = t.typoutput)
+         AND EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = t.typreceive)
+         AND EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = t.typsend)";
+    // as in Postgres, none before CREATE EXTENSION (the values work all the same), and nothing in pg_catalog
+    assert_eq!(
+        run(&db, &mut s, "SELECT count(*) FROM pg_type WHERE typname IN ('hstore', 'ltree', 'lquery')"),
+        [["0"]]
+    );
+    assert_eq!(run(&db, &mut s, "SELECT count(*) FROM pg_proc WHERE proname IN ('hstore_in', 'hnswhandler')"), [["0"]]);
+    assert_eq!(run(&db, &mut s, "SELECT 'a=>1'::hstore -> 'a', 'a.b'::ltree"), [["1", "a.b"]]);
+
+    // made: in the extension's schema, its members, so pg_dump writes CREATE EXTENSION and nothing of its own
+    run(&db, &mut s, "CREATE EXTENSION hstore; CREATE EXTENSION ltree");
+    assert_eq!(run(&db, &mut s, typed), [["3"]]);
+    assert_eq!(
+        run(&db, &mut s, "SELECT prorettype::regtype, proargtypes::text FROM pg_proc WHERE proname = 'hstore_out'"),
+        [["cstring", "16002"]]
+    );
     assert_eq!(
         run(
             &db,
             &mut s,
-            "SELECT count(*) FROM pg_type t WHERE t.typname IN ('hstore', 'ltree', 'lquery')
-             AND EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = t.typinput)
-             AND EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = t.typoutput)
-             AND EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = t.typreceive)
-             AND EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = t.typsend)"
+            "SELECT DISTINCT pronamespace::regnamespace::text, probin FROM pg_proc WHERE proname LIKE 'hstore\\_%'"
         ),
-        [["3"]]
+        [["public", "$libdir/hstore"]]
     );
     assert_eq!(
-        run(&db, &mut s, "SELECT prorettype::regtype, proargtypes::text FROM pg_proc WHERE proname = 'hstore_out'"),
-        [["cstring", "16002"]]
+        run(&db, &mut s, "SELECT typnamespace::regnamespace::text FROM pg_type WHERE typname = 'ltree'"),
+        [["public"]]
+    );
+    assert_eq!(
+        run(
+            &db,
+            &mut s,
+            "SELECT e.extname, d.classid::regclass::text, count(*) FROM pg_depend d
+             JOIN pg_extension e ON e.oid = d.refobjid WHERE d.deptype = 'e' AND e.extname IN ('hstore', 'ltree')
+             GROUP BY 1, 2 ORDER BY 1, 2"
+        ),
+        [["hstore", "pg_proc", "4"], ["hstore", "pg_type", "1"], ["ltree", "pg_proc", "8"], ["ltree", "pg_type", "2"]]
+    );
+
+    // dropped: gone again; a column of hstore keeps its type a row of pg_type, in pg_catalog, of no extension
+    run(&db, &mut s, "DROP EXTENSION hstore, ltree; CREATE TABLE kv (h hstore)");
+    assert_eq!(
+        run(&db, &mut s, "SELECT typnamespace::regnamespace::text FROM pg_type WHERE typname = 'hstore'"),
+        [["pg_catalog"]]
+    );
+    assert_eq!(run(&db, &mut s, "SELECT count(*) FROM pg_proc WHERE proname LIKE 'hstore\\_%'"), [["4"]]);
+    assert_eq!(
+        run(&db, &mut s, "SELECT count(*) FROM pg_depend WHERE deptype = 'e' AND objid IN (16002, 16320)"),
+        [["0"]]
+    );
+
+    // an array column uses its element type too: ltree[] and lquery[] keep ltree's rows, and their own
+    run(&db, &mut s, "CREATE TABLE paths (p ltree[], q lquery[])");
+    assert_eq!(
+        run(
+            &db,
+            &mut s,
+            "SELECT count(*) FROM pg_attribute a WHERE a.attrelid = 'paths'::regclass AND a.attnum > 0
+             AND NOT EXISTS (SELECT 1 FROM pg_type t WHERE t.oid = a.atttypid)"
+        ),
+        [["0"]]
+    );
+    assert_eq!(
+        run(&db, &mut s, "SELECT count(*) FROM pg_type WHERE typname IN ('ltree', '_ltree', 'lquery', '_lquery')"),
+        [["4"]]
     );
 }
 

@@ -612,10 +612,7 @@ pub(crate) fn run(log: &Log, ship: &Ship) {
             }
         }
         match ship_once(log, ship) {
-            Ok(()) => {
-                backoff = Duration::from_millis(100);
-                ship.st.lock().unwrap().failing = None;
-            }
+            Ok(()) => backoff = Duration::from_millis(100), // (`ship_once` cleared `failing`)
             Err(Failed::Fenced(why)) => {
                 crate::obs::log_line("ERROR", "wal_ship_stopped", &[("detail", why.to_string())]);
                 ship.st.lock().unwrap().fenced = Some(why);
@@ -671,6 +668,9 @@ fn ship_once(log: &Log, ship: &Ship) -> Result<(), Failed> {
     let mut st = ship.st.lock().unwrap();
     st.shipped = st.shipped.max(upto);
     st.since = None;
+    // the remote answered: cleared with `shipped`, under one lock, so a commit this wakes (and any write after it)
+    // never sees the old failure and is refused as if the remote were still down
+    st.failing = None;
     ship.cv.notify_all();
     Ok(())
 }

@@ -5,8 +5,10 @@
 //!                       identity, keys, UNIQUE, CHECK, exclusion constraints, partitions and
 //!                       inheritance), then the rows of each table (COPY ... TO STDOUT, text), then
 //!                       foreign keys, indexes, views, sequences set to where they were, triggers,
-//!                       rules and comments
-//!   anything Chronos can't take (an extension, row-level security, a type it doesn't have, a
+//!                       rules and comments; roles (before everything, passwords only with
+//!                       `--with-passwords`), tables' owners, row-level security and its policies, and
+//!                       grants (after everything), unless `--no-roles`, `--no-privileges`, `--no-policies`
+//!   anything Chronos can't take (an extension, a type it doesn't have, a
 //!   statement it refuses) goes in a report instead of stopping the rest, and so does anything it
 //!   takes in part (an index method it has no use for, a sort order)
 //!
@@ -57,6 +59,24 @@ fn lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// The names in a Postgres `name[]` as text: `{public}`, `{anon,"Some Role"}`.
+fn array_names(a: &str) -> Vec<String> {
+    let inner = a.trim().trim_start_matches('{').trim_end_matches('}');
+    let (mut out, mut cur, mut quoted, mut chars) = (vec![], String::new(), false, inner.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' if quoted => cur.extend(chars.next()),
+            ',' if !quoted => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() || !out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// A sequence's name as `nextval` and `setval` take it: `orders_id_seq`, `app.orders_id_seq`.
 fn seq_name(schema: &str, name: &str) -> String {
     match schema {
@@ -78,6 +98,8 @@ struct Table {
     rows: i64,    // Postgres's estimate
     /// columns COPY sends (not generated ones)
     copied: Vec<String>,
+    /// their types, as `format_type` writes them (for `--mask`, which puts text only in a text column)
+    types: Vec<String>,
     create: String,
     /// what makes it after it: its partitions (and their own constraints), as (what, SQL)
     parts: Vec<(String, String)>,
@@ -89,6 +111,26 @@ struct Table {
     /// of a table that doesn't FORCE it): Postgres would hand over only the rows its policies show that role, so none
     /// are copied (see `Report::hidden`)
     hidden: bool,
+}
+
+/// What an import brings over besides the schema and rows, as pg_dump's `--no-owner`, `--no-privileges` and
+/// `--no-policies` choose: all three by default; passwords only when asked (they need a superuser to read).
+#[derive(Clone, Copy)]
+pub struct Carry {
+    /// Postgres's roles (not its own `pg_*` ones), their memberships, and who owns each table
+    pub roles: bool,
+    /// GRANTs on tables, views, sequences, columns, schemas and functions, and ALTER DEFAULT PRIVILEGES
+    pub privileges: bool,
+    /// ENABLE and FORCE ROW LEVEL SECURITY, and CREATE POLICY
+    pub policies: bool,
+    /// the roles' password verifiers (SCRAM or md5, from pg_authid), never the passwords
+    pub passwords: bool,
+}
+
+impl Default for Carry {
+    fn default() -> Carry {
+        Carry { roles: true, privileges: true, policies: true, passwords: false }
+    }
 }
 
 /// What an import did, or would do.
@@ -108,6 +150,9 @@ pub struct Report {
     pub hidden: Vec<String>,
     /// tables Chronos refused to make (a type it doesn't have, say): they and their rows aren't here
     pub missing: Vec<String>,
+    /// tables row-level security protected in Postgres that are open here: its ENABLE, FORCE or a policy of theirs
+    /// was refused, or `--no-policies` left them out, so a role reads rows its policies kept from it there
+    pub open: Vec<String>,
     /// how many tables came over, of how many were read, and their rows
     pub imported: usize,
     pub total: usize,
@@ -197,6 +242,12 @@ struct Import<'a> {
     /// `vector(64)` (see `unqualify`)
     ext_schemas: Vec<String>,
     ext_names: std::collections::HashSet<String>,
+    /// `--mask`'s rules, by table (as `Table::name` writes it): each the place of a column in `Table::copied`
+    masks: BTreeMap<String, Vec<(usize, chronos::sql::ImportMask)>>,
+    /// what comes over besides the schema and rows (see `Carry`)
+    carry: Carry,
+    /// the roles made here, by Postgres's names
+    roles: BTreeSet<String>,
 }
 
 impl Report {
@@ -396,6 +447,17 @@ impl Import<'_> {
             Ok(()) => true,
             Err(e) => {
                 self.report.skipped.push(format!("{what}: {e}"));
+                false
+            }
+        }
+    }
+
+    /// `run`, its statement in the report when refused: a role, a policy or a grant left out is made by hand.
+    fn run_said(&mut self, what: &str, sql: &str) -> bool {
+        match self.attempt(sql) {
+            Ok(()) => true,
+            Err(e) => {
+                self.report.skipped.push(format!("{what}: {e} (the statement: {sql})"));
                 false
             }
         }
@@ -643,6 +705,9 @@ impl Import<'_> {
             .first()
             .and_then(|r| r[0].clone())
             .is_some_and(|b| b == "t");
+        if self.carry.roles && !self.attach {
+            self.roles()?;
+        }
         for r in
             self.pg(&format!("select n.nspname from pg_namespace n where {user} and n.nspname <> 'public' order by 1"))?
         {
@@ -757,6 +822,7 @@ impl Import<'_> {
         type Col = (String, String, bool, Option<String>, bool);
         let mut cols: BTreeMap<String, Vec<Col>> = BTreeMap::new();
         let mut copied: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut copied_types: BTreeMap<String, Vec<String>> = BTreeMap::new();
         // defaults Chronos refuses (see `chronos::sql::default_refused`): column and default, by table
         let mut dropped: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let col_sql = format!(
@@ -786,6 +852,7 @@ impl Import<'_> {
             };
             if v(6).is_empty() {
                 copied.entry(rel.clone()).or_default().push(q(&name));
+                copied_types.entry(rel.clone()).or_default().push(ty.clone());
             }
             let own = v(8) == "t" || v(9) == "0";
             cols.entry(rel).or_default().push((name, ty, v(3) == "t", default, own));
@@ -848,11 +915,15 @@ impl Import<'_> {
         for r in &tables {
             let v = |i: usize| r[i].clone().unwrap_or_default();
             let (rel, name) = (v(0), qualified(&v(1), &v(2)));
-            if v(3) == "t" {
+            // (with --no-policies, or attach: said here; else made after the rows, in `policies`)
+            if v(3) == "t" && (self.attach || !self.carry.policies) {
                 self.report.skipped.push(format!(
                     "row-level security on {name}: not carried over (Chronos has it: make the policies again with \
                      CREATE POLICY, and ALTER TABLE ... ENABLE ROW LEVEL SECURITY)"
                 ));
+                if !self.attach {
+                    self.report.open.push(name.clone());
+                }
             }
             // its owner reads past its own policies unless the table FORCEs them
             // attach reads with row-level security on, so a policy showing the role every row will do too (see
@@ -903,6 +974,7 @@ impl Import<'_> {
                     name,
                     rows: v(4).parse().unwrap_or(0),
                     copied: copied.remove(&rel).unwrap_or_default(),
+                    types: copied_types.remove(&rel).unwrap_or_default(),
                     oid: rel,
                     parts: vec![],
                     flat: None,
@@ -940,6 +1012,7 @@ impl Import<'_> {
                 name,
                 rows: v(4).parse().unwrap_or(0),
                 copied: copied.remove(&rel).unwrap_or_default(),
+                types: copied_types.remove(&rel).unwrap_or_default(),
                 oid: rel,
                 parts: parts_of,
                 flat,
@@ -1153,9 +1226,21 @@ impl Import<'_> {
                 self.report.carried.push(what);
             }
         }
-        let policies = self.pg(&format!(
-            "select schemaname || '.' || tablename, policyname from pg_policies where true{of_tables} order by 1, 2"
-        ))?;
+        if !self.attach && self.carry.roles {
+            self.owners(within)?;
+        }
+        if !self.attach && self.carry.policies {
+            self.policies(within, &of_tables)?;
+        }
+        if !self.attach && self.carry.privileges {
+            self.grants(within)?;
+        }
+        let policies = match self.attach || !self.carry.policies {
+            true => self.pg(&format!(
+                "select schemaname || '.' || tablename, policyname from pg_policies where true{of_tables} order by 1, 2"
+            ))?,
+            false => vec![],
+        };
         for r in policies {
             let v = |i: usize| r[i].clone().unwrap_or_default();
             self.report.skipped.push(format!(
@@ -1183,6 +1268,289 @@ impl Import<'_> {
             }
         }
         self.comments()?;
+        Ok(())
+    }
+
+    /// Postgres's roles (not its own `pg_*` ones, nor the bootstrap superuser), then who is a member of whom.
+    /// SUPERUSER and REPLICATION aren't given: said, for a person to give. Passwords only with `Carry::passwords`.
+    fn roles(&mut self) -> Result<(), String> {
+        let sql = |pw: &str| {
+            format!(
+                "select r.rolname, r.rolsuper, r.rolinherit, r.rolcreaterole, r.rolcreatedb, r.rolcanlogin, \
+                 r.rolreplication, r.rolbypassrls, r.rolconnlimit, r.rolvaliduntil::text, {pw} from pg_roles r \
+                 where r.rolname !~ '^pg_' and r.oid >= 16384 order by 1"
+            )
+        };
+        let rows = match self.carry.passwords {
+            false => self.pg(&sql("null"))?,
+            true => match self.pg(&sql("(select a.rolpassword from pg_authid a where a.oid = r.oid)")) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    self.report.skipped.push(format!(
+                        "passwords: {e} (pg_authid is a superuser's to read: import as one, or set them with ALTER \
+                         ROLE ... PASSWORD)"
+                    ));
+                    self.pg(&sql("null"))?
+                }
+            },
+        };
+        let mut no_password = vec![];
+        for r in rows {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            let on = |i: usize, yes: &str, no: &str| if v(i) == "t" { yes.to_string() } else { no.to_string() };
+            let name = v(0);
+            let mut sql = format!(
+                "create role {} with {} {} {} {} {} connection limit {}",
+                q(&name),
+                on(2, "inherit", "noinherit"),
+                on(5, "login", "nologin"),
+                on(3, "createrole", "nocreaterole"),
+                on(4, "createdb", "nocreatedb"),
+                on(7, "bypassrls", "nobypassrls"),
+                v(8)
+            );
+            if let Some(until) = &r[9] {
+                sql.push_str(&format!(" valid until {}", lit(until)));
+            }
+            match &r[10] {
+                Some(verifier) => sql.push_str(&format!(" password {}", lit(verifier))),
+                None if v(5) == "t" => no_password.push(name.clone()),
+                None => {}
+            }
+            // (the statement said in the report without the verifier)
+            let shown = match &r[10] {
+                Some(verifier) => sql.replace(&lit(verifier), "'...'"),
+                None => sql.clone(),
+            };
+            match self.attempt(&sql) {
+                Ok(()) => {
+                    self.report.carried.push(format!("role {name}"));
+                    self.roles.insert(name.clone());
+                }
+                Err(e) => self.report.skipped.push(format!("role {name}: {e} (the statement: {shown})")),
+            }
+            for (i, what) in [(1, "SUPERUSER"), (6, "REPLICATION")] {
+                if v(i) == "t" {
+                    self.report.partial.push(format!(
+                        "role {name}: {what} not given (give it by hand, ALTER ROLE {} {what}, if it must have it)",
+                        q(&name)
+                    ));
+                }
+            }
+        }
+        if !no_password.is_empty() {
+            self.report.partial.push(format!(
+                "roles that log in came over without their passwords: {} (import with --with-passwords as a \
+                 superuser, or ALTER ROLE ... PASSWORD)",
+                no_password.join(", ")
+            ));
+        }
+        let members = self.pg_or_none(
+            "select r.rolname, m.rolname, am.admin_option from pg_auth_members am \
+             join pg_roles r on r.oid = am.roleid join pg_roles m on m.oid = am.member \
+             where m.rolname !~ '^pg_' and m.oid >= 16384 order by 1, 2",
+        );
+        for r in members {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            if !self.roles.contains(&v(1)) {
+                continue; // (a member that didn't come over)
+            }
+            let admin = if v(2) == "t" { " with admin option" } else { "" };
+            let sql = format!("grant {} to {}{admin}", q(&v(0)), q(&v(1)));
+            if self.run_said(&format!("membership of {} in {}", v(1), v(0)), &sql) {
+                self.report.carried.push(format!("membership of {} in {}", v(1), v(0)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Who owns each table of `within`, when it is a role made here: its owner reads past its own policies unless
+    /// the table FORCEs them, in Chronos as in Postgres, so the same roles see the same rows.
+    fn owners(&mut self, within: &str) -> Result<(), String> {
+        let rows = self.pg(&format!(
+            "select n.nspname, c.relname, pg_get_userbyid(c.relowner) from pg_class c \
+             join pg_namespace n on n.oid = c.relnamespace where c.oid in {within} \
+             and pg_get_userbyid(c.relowner) <> current_user order by 1, 2"
+        ))?;
+        for r in rows {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            if !self.roles.contains(&v(2)) {
+                continue;
+            }
+            let name = qualified(&v(0), &v(1));
+            let sql = format!("alter table {name} owner to {}", q(&v(2)));
+            if self.run_said(&format!("owner of {name}"), &sql) {
+                self.report.carried.push(format!("owner of {name}: {}", v(2)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Row-level security on the tables of `within` (ENABLE, FORCE), then their policies, as Postgres has them. A
+    /// table any of that was refused for is open here (`Report::open`).
+    fn policies(&mut self, within: &str, of_tables: &str) -> Result<(), String> {
+        let flags = self.pg(&format!(
+            "select n.nspname, c.relname, c.relrowsecurity, c.relforcerowsecurity from pg_class c \
+             join pg_namespace n on n.oid = c.relnamespace where c.oid in {within} \
+             and (c.relrowsecurity or c.relforcerowsecurity) order by 1, 2"
+        ))?;
+        let mut open = BTreeSet::new();
+        for r in flags {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            let name = qualified(&v(0), &v(1));
+            for (i, how) in [(2, "enable"), (3, "force")] {
+                if v(i) != "t" {
+                    continue;
+                }
+                let what = format!("{how} row level security on {name}");
+                match self.run_said(&what, &format!("alter table {name} {how} row level security")) {
+                    true => self.report.carried.push(what),
+                    false => _ = open.insert(name.clone()),
+                }
+            }
+        }
+        let policies = self.pg(&format!(
+            "select schemaname, tablename, policyname, permissive, roles::text, cmd, qual, with_check from pg_policies \
+             where true{of_tables} order by 1, 2, 3"
+        ))?;
+        for r in policies {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            let table = qualified(&v(0), &v(1));
+            let to: Vec<String> =
+                array_names(&v(4)).iter().map(|n| if n == "public" { "public".to_string() } else { q(n) }).collect();
+            let mut sql = format!(
+                "create policy {} on {table} as {} for {} to {}",
+                q(&v(2)),
+                v(3).to_lowercase(),
+                v(5).to_lowercase(),
+                if to.is_empty() { "public".to_string() } else { to.join(", ") }
+            );
+            if let Some(using) = &r[6] {
+                sql.push_str(&format!(" using ({using})"));
+            }
+            if let Some(check) = &r[7] {
+                sql.push_str(&format!(" with check ({check})"));
+            }
+            let what = format!("policy {} on {table}", v(2));
+            match self.run_said(&what, &sql) {
+                true => self.report.carried.push(what),
+                false => _ = open.insert(table),
+            }
+        }
+        self.report.open.extend(open);
+        Ok(())
+    }
+
+    /// The grants of what came over, from Postgres's ACLs (`aclexplode`): tables, views and sequences (`within`'s
+    /// columns too), schemas, functions, and default privileges. What its owner has by owning it isn't granted; a
+    /// function whose EXECUTE was taken from PUBLIC has it taken here too.
+    fn grants(&mut self, within: &str) -> Result<(), String> {
+        let user = self.user.clone();
+        let who = "case when g.grantee = 0 then 'public' else pg_get_userbyid(g.grantee) end";
+        let to = |n: &str| if n == "public" { "public".to_string() } else { q(n) };
+        // (object as SQL names it, grantee, with grant option) -> privileges
+        let mut grants: BTreeMap<(String, String, bool), Vec<String>> = BTreeMap::new();
+        let mut add = |obj: String, grantee: String, p: String, grantable: bool| {
+            grants.entry((obj, grantee, grantable)).or_default().push(p);
+        };
+        let rels = self.pg(&format!(
+            "select n.nspname, c.relname, c.relkind, {who}, g.privilege_type, g.is_grantable from pg_class c \
+             join pg_namespace n on n.oid = c.relnamespace, aclexplode(c.relacl) g \
+             where c.relacl is not null and c.relkind in ('r', 'p', 'v', 'm', 'S') and {user}{} and {} \
+             and g.grantee <> c.relowner order by 1, 2, 4, 5",
+            self.rel,
+            OWN.replace("{oid}", "c.oid")
+        ))?;
+        for r in rels {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            let kind = if v(2) == "S" { "sequence" } else { "table" };
+            add(format!("{kind} {}", qualified(&v(0), &v(1))), v(3), v(4).to_lowercase(), v(5) == "t");
+        }
+        let cols = self.pg(&format!(
+            "select n.nspname, c.relname, a.attname, {who}, g.privilege_type, g.is_grantable from pg_attribute a \
+             join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace, \
+             aclexplode(a.attacl) g where a.attacl is not null and not a.attisdropped and c.oid in {within} \
+             and g.grantee <> c.relowner order by 1, 2, 3, 4, 5"
+        ))?;
+        for r in cols {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            let obj = format!("table {}", qualified(&v(0), &v(1)));
+            add(obj, v(3), format!("{} ({})", v(4).to_lowercase(), q(&v(2))), v(5) == "t");
+        }
+        let schemas = self.pg(&format!(
+            "select n.nspname, {who}, g.privilege_type, g.is_grantable from pg_namespace n, aclexplode(n.nspacl) g \
+             where n.nspacl is not null and {user} and g.grantee <> n.nspowner \
+             and pg_get_userbyid(g.grantee) <> 'pg_database_owner' order by 1, 2, 3"
+        ))?;
+        for r in schemas {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            add(format!("schema {}", q(&v(0))), v(1), v(2).to_lowercase(), v(3) == "t");
+        }
+        let fn_rel = self.fn_rel("p");
+        let own_fn = OWN.replace("{oid}", "p.oid");
+        let fns = self.pg(&format!(
+            "select p.oid::regprocedure::text, {who}, g.privilege_type, g.is_grantable from pg_proc p \
+             join pg_namespace n on n.oid = p.pronamespace, aclexplode(p.proacl) g \
+             where p.proacl is not null and {user}{fn_rel} and {own_fn} and g.grantee <> p.proowner order by 1, 2, 3"
+        ))?;
+        for r in fns {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            let kind = "function";
+            add(format!("{kind} {}", v(0)), v(1), v(2).to_lowercase(), v(3) == "t");
+        }
+        for ((obj, grantee, grantable), privs) in grants {
+            let option = if grantable { " with grant option" } else { "" };
+            let sql = format!("grant {} on {obj} to {}{option}", privs.join(", "), to(&grantee));
+            let what = format!("grant on {obj} to {grantee}");
+            if self.run_said(&what, &sql) {
+                self.report.carried.push(what);
+            }
+        }
+        // EXECUTE taken from PUBLIC: a new function has it by default, there as here
+        let revoked = self.pg(&format!(
+            "select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace \
+             where p.proacl is not null and {user}{fn_rel} and {own_fn} \
+             and not exists (select 1 from aclexplode(p.proacl) g where g.grantee = 0) order by 1"
+        ))?;
+        for r in revoked {
+            let f = r[0].clone().unwrap_or_default();
+            let what = format!("execute on function {f} taken from public");
+            if self.run_said(&what, &format!("revoke execute on function {f} from public")) {
+                self.report.carried.push(what);
+            }
+        }
+        // default privileges: the grants in them (what they take away from the built-in defaults isn't followed)
+        let defaults = self.pg_or_none(&format!(
+            "select pg_get_userbyid(d.defaclrole), n.nspname, d.defaclobjtype, {who}, g.privilege_type, \
+             g.is_grantable from pg_default_acl d left join pg_namespace n on n.oid = d.defaclnamespace, \
+             aclexplode(d.defaclacl) g where g.grantee <> d.defaclrole order by 1, 2, 3, 4, 5"
+        ));
+        for r in defaults {
+            let v = |i: usize| r[i].clone().unwrap_or_default();
+            if !self.roles.contains(&v(0)) {
+                continue;
+            }
+            let on = match v(2).as_str() {
+                "r" => "tables",
+                "S" => "sequences",
+                "f" => "functions",
+                "T" => "types",
+                "n" => "schemas",
+                _ => continue,
+            };
+            let schema = r[1].as_ref().map_or(String::new(), |n| format!(" in schema {}", q(n)));
+            let option = if v(5) == "t" { " with grant option" } else { "" };
+            let sql = format!(
+                "alter default privileges for role {}{schema} grant {} on {on} to {}{option}",
+                q(&v(0)),
+                v(4).to_lowercase(),
+                to(&v(3))
+            );
+            let what = format!("default privileges of {} on {on}{schema} for {}", v(0), v(3));
+            if self.run_said(&what, &sql) {
+                self.report.carried.push(what);
+            }
+        }
         Ok(())
     }
 
@@ -1320,20 +1688,32 @@ impl Import<'_> {
         };
         let from = pg.clone();
         let progress = self.progress.clone();
+        // `--mask`'s columns of this table: masked here, between Postgres and the COPY into Chronos
+        let mut masking = self.masks.get(&t.name).map(|at| MaskRows { at: at.clone(), rest: vec![] });
         let next = Box::new(move || {
-            if progress.stop.load(Ordering::Relaxed) {
-                return Err(SqlError { code: "57014", message: CANCELED.into(), info: None });
+            loop {
+                if progress.stop.load(Ordering::Relaxed) {
+                    return Err(SqlError { code: "57014", message: CANCELED.into(), info: None });
+                }
+                let chunk = from.borrow_mut().copy_chunk().map_err(|e| SqlError {
+                    code: "08006",
+                    message: format!("reading Postgres: {e}"),
+                    info: None,
+                })?;
+                // (COPY's text format ends each row with a newline, and writes one inside a value as \n)
+                if let Some(c) = &chunk {
+                    progress.rows.fetch_add(c.iter().filter(|b| **b == b'\n').count() as u64, Ordering::Relaxed);
+                }
+                let Some(m) = masking.as_mut() else { return Ok(chunk) };
+                match chunk {
+                    // (a chunk that ends no row: wait for the next)
+                    Some(c) => match m.chunk(&c) {
+                        rows if rows.is_empty() => continue,
+                        rows => return Ok(Some(rows)),
+                    },
+                    None => return Ok(m.finish()),
+                }
             }
-            let chunk = from.borrow_mut().copy_chunk().map_err(|e| SqlError {
-                code: "08006",
-                message: format!("reading Postgres: {e}"),
-                info: None,
-            })?;
-            // (COPY's text format ends each row with a newline, and writes one inside a value as \n)
-            if let Some(c) = &chunk {
-                progress.rows.fetch_add(c.iter().filter(|b| **b == b'\n').count() as u64, Ordering::Relaxed);
-            }
-            Ok(chunk)
         });
         let out = copy.run(&mut self.s, self.db, next);
         // what's left of a COPY that failed partway (not of one stopped: the import ends, and the connection with it)
@@ -1379,6 +1759,151 @@ impl Import<'_> {
             }
         }
     }
+}
+
+/// `--mask`'s rules placed: each names a table imported (`orders` in public, or `app.orders`) and a column of it COPY
+/// sends, and a mask other than NULL a text column. A rule that names none is refused, rather than its column copied.
+fn masks_of(
+    tables: &[Table],
+    masks: &[chronos::sql::ImportMask],
+) -> Result<BTreeMap<String, Vec<(usize, chronos::sql::ImportMask)>>, String> {
+    let mut out: BTreeMap<String, Vec<(usize, chronos::sql::ImportMask)>> = BTreeMap::new();
+    for m in masks {
+        let Some(named) = m.table.as_deref() else {
+            return Err(format!(
+                "--mask {}: name its table too (table.{} or schema.table.{})",
+                m.column, m.column, m.column
+            ));
+        };
+        let name = match named.split_once('.') {
+            Some((schema, t)) => qualified(schema, t),
+            None => qualified("public", named),
+        };
+        let rule = format!("{named}.{}", m.column);
+        let Some(t) = tables.iter().find(|t| t.name == name) else {
+            return Err(format!("--mask {rule}: no table {named} is imported (nothing was copied)"));
+        };
+        let Some(i) = t.copied.iter().position(|c| *c == q(&m.column)) else {
+            return Err(format!(
+                "--mask {rule}: {named} has no column {} that is copied (nothing was copied)",
+                m.column
+            ));
+        };
+        let ty = t.types.get(i).map(String::as_str).unwrap_or_default();
+        if m.needs_text() && !chronos::sql::mask_text_type(ty) {
+            return Err(format!(
+                "--mask {rule}={}: the column is {ty}, and a masked value is text; mask it with null (nothing was copied)",
+                m.mode()
+            ));
+        }
+        out.entry(t.name.clone()).or_default().push((i, m.clone()));
+    }
+    Ok(out)
+}
+
+/// COPY's text rows with `at`'s fields masked, a chunk at a time: a row cut across two chunks waits for its end. A
+/// field is unescaped, masked, and written back escaped; `\N` (NULL) stays NULL.
+struct MaskRows {
+    at: Vec<(usize, chronos::sql::ImportMask)>,
+    rest: Vec<u8>,
+}
+
+impl MaskRows {
+    /// The whole rows `chunk` ends, masked (empty while none has ended).
+    fn chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.rest.extend_from_slice(chunk);
+        let Some(end) = self.rest.iter().rposition(|b| *b == b'\n') else { return vec![] };
+        let tail = self.rest.split_off(end + 1);
+        let whole = std::mem::replace(&mut self.rest, tail);
+        self.rows(&whole)
+    }
+
+    /// What is left once COPY has sent everything (a last row with no newline), masked.
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        let rest = std::mem::take(&mut self.rest);
+        (!rest.is_empty()).then(|| self.rows(&rest))
+    }
+
+    fn rows(&self, text: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len());
+        let ends = text.last() == Some(&b'\n');
+        let body = if ends { &text[..text.len() - 1] } else { text };
+        for (n, line) in body.split(|b| *b == b'\n').enumerate() {
+            if n > 0 {
+                out.push(b'\n');
+            }
+            for (i, field) in line.split(|b| *b == b'\t').enumerate() {
+                if i > 0 {
+                    out.push(b'\t');
+                }
+                match self.at.iter().find(|(c, _)| *c == i) {
+                    Some((_, m)) if field != b"\\N" => match m.apply(&copy_unescape(field)) {
+                        Some(v) => out.extend_from_slice(copy_escape(&v).as_bytes()),
+                        None => out.extend_from_slice(b"\\N"),
+                    },
+                    _ => out.extend_from_slice(field),
+                }
+            }
+        }
+        if ends {
+            out.push(b'\n');
+        }
+        out
+    }
+}
+
+/// A field of COPY's text format as its value: `\n`, `\t`, `\r`, `\b`, `\f`, `\v`, `\\`, and octal `\NNN`.
+fn copy_unescape(field: &[u8]) -> String {
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        let b = field[i];
+        if b != b'\\' || i + 1 == field.len() {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let e = field[i + 1];
+        i += 2;
+        out.push(match e {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'0'..=b'7' => {
+                let mut v = u32::from(e - b'0');
+                for _ in 0..2 {
+                    match field.get(i) {
+                        Some(d @ b'0'..=b'7') => {
+                            v = v * 8 + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                v as u8
+            }
+            other => other,
+        });
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A value written as a field of COPY's text format.
+fn copy_escape(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// `sql` with `schema.name` (either part quoted or not) written as `name` wherever `schema` is one of `schemas` and
@@ -1429,13 +1954,18 @@ fn unqualify<'s>(
 
 pub fn help() -> &'static str {
     "usage: chronos import <folder> postgres://user:password@host:port/database [--dry-run] [-b <world>]\n\
-     \x20                                   [--allow-plaintext-password]\n\n\
+     \x20                                   [--allow-plaintext-password] [--no-roles] [--no-privileges]\n\
+     \x20                                   [--no-policies] [--with-passwords] [--allow-open-tables]\n\n\
      Moves a live Postgres database into Chronos: schemas, types (enums, domains, composite types, ranges),\n\
      sequences, functions, tables (partitioned and inheriting ones too) and their rows, keys, foreign keys, indexes,\n\
-     views, triggers, rules and comments. Anything it can't bring over, or only in part, is listed at the end instead.\n\
+     views, triggers, rules and comments; roles and their memberships, tables' owners, row-level security and its\n\
+     policies, and grants (each left out by --no-roles, --no-privileges, --no-policies). Passwords only with\n\
+     --with-passwords (read from pg_authid, so as a superuser). A table with row-level security in Postgres that is\n\
+     open here (a policy refused, or --no-policies) fails the import unless --allow-open-tables.\n\
+     Anything it can't bring over, or only in part, is listed at the end instead.\n\
      --dry-run reads Postgres and tries every definition without writing anything.\n\
      TLS follows the URL's sslmode (prefer by default; require; verify-full with sslrootcert or the system's CAs).\n\
-     The password can also come from PGPASSWORD. A server that asks for it in the clear or as MD5 is refused unless\n\
+     The password can also come from PGPASSWORD, which `ps` doesn't show (a password in the URL is warned of). A server that asks for it in the clear or as MD5 is refused unless\n\
      the connection is TLS with the certificate checked for the server's name (sslmode=verify-full) or\n\
      --allow-plaintext-password is given (SCRAM-SHA-256 never sends it).\n\
      connect_timeout=<seconds> in the URL (default 30) bounds connecting; a server silent for 10 minutes is dropped."
@@ -1443,11 +1973,29 @@ pub fn help() -> &'static str {
 
 /// Imports the Postgres database at `url` into world `branch` of `db` (with `dry`, into an empty
 /// in-memory database, rows left out). Prints the report; Err when it couldn't start. With
-/// `plain_password`, a password may go in the clear (or as MD5) over a connection that isn't TLS.
-pub fn run(db: Option<&Db>, url: &str, branch: &str, dry: bool, plain_password: bool) -> Result<(), String> {
+/// `plain_password`, a password may go in the clear (or as MD5) over a connection that isn't TLS. `carry` says what
+/// comes over besides the schema and rows; a table row-level security protected in Postgres that is open here
+/// fails the import unless `allow_open` (`--allow-open-tables`).
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    db: Option<&Db>,
+    url: &str,
+    branch: &str,
+    dry: bool,
+    plain_password: bool,
+    mask: Option<&str>,
+    carry: Carry,
+    allow_open: bool,
+) -> Result<(), String> {
+    if crate::pgclient::url_has_password(url) {
+        eprintln!(
+            "chronos import: warning: the URL's password can be seen by anyone on this machine who lists processes \
+             (ps); leave it out of the URL and set PGPASSWORD instead"
+        );
+    }
     let mut url = parse(url)?;
     url.plain_password = plain_password;
-    let report = import(db, url, branch, dry, &[], Arc::default(), true)?;
+    let mut report = import_masked(db, url, branch, dry, &[], Arc::default(), true, mask, carry)?;
     let summary = match dry {
         true => format!("would import {} of {} tables", report.imported, report.total),
         false => {
@@ -1473,9 +2021,28 @@ pub fn run(db: Option<&Db>, url: &str, branch: &str, dry: bool, plain_password: 
             println!("  - {s}");
         }
     }
-    println!(
-        "\nroles, grants and passwords aren't imported: give each program an agent (CREATE AGENT) with the rights it needs"
-    );
+    if !carry.roles || !carry.privileges {
+        println!(
+            "\nroles or grants were left out (--no-roles, --no-privileges): make them again, or give each program an agent (CREATE AGENT) with the rights it needs"
+        );
+    }
+    if !report.open.is_empty() {
+        eprintln!(
+            "\nWARNING: {} table(s) had row-level security in Postgres and are open here, so a role reads rows its \
+             policies kept from it there: {}{}",
+            report.open.len(),
+            report.open.join(", "),
+            match allow_open {
+                true => " (--allow-open-tables: imported anyway)",
+                false =>
+                    "\n  make the policies again (see \"not imported\" above for the statements), or import with \
+                          --allow-open-tables to accept it",
+            }
+        );
+        if allow_open {
+            report.open.clear();
+        }
+    }
     match unenforced(&report) {
         Some(e) => Err(e), // a rule on the data was lost, not just a convenience: not a success
         None => Ok(()),
@@ -1502,6 +2069,13 @@ pub fn unenforced(report: &Report) -> Option<String> {
             report.hidden.join(", ")
         ));
     }
+    if !report.open.is_empty() {
+        why.push(format!(
+            "{} table(s) protected by row-level security in Postgres are open here: {} (see the WARNING above)",
+            report.open.len(),
+            report.open.join(", ")
+        ));
+    }
     if !report.unenforced.is_empty() {
         why.push(format!(
             "{} unique index(es) did not come over, so those tables now accept rows Postgres refused: {} (see \"not imported\" above)",
@@ -1516,18 +2090,36 @@ pub fn unenforced(report: &Report) -> Option<String> {
 /// `schema.table`s in `include` (all when empty). The password in `url` is wiped once connected: nothing here keeps it.
 pub fn import(
     db: Option<&Db>,
-    mut url: Url,
+    url: Url,
     branch: &str,
     dry: bool,
     include: &[String],
     progress: Arc<Progress>,
     echo: bool,
 ) -> Result<Report, String> {
+    import_masked(db, url, branch, dry, include, progress, echo, None, Carry::default())
+}
+
+/// `import`, with `chronos import --mask`'s rules (see `chronos::sql::import_masks`): those columns' values replaced
+/// as they are copied, so the folder never holds them.
+#[allow(clippy::too_many_arguments)]
+fn import_masked(
+    db: Option<&Db>,
+    mut url: Url,
+    branch: &str,
+    dry: bool,
+    include: &[String],
+    progress: Arc<Progress>,
+    echo: bool,
+    mask: Option<&str>,
+    carry: Carry,
+) -> Result<Report, String> {
     progress.now("connecting to Postgres");
     let client = Client::connect(&url);
     wipe(&mut url.password);
     let client = client.map_err(|e| format!("Postgres at {}:{}: {e}", url.host, url.port))?;
-    import_with(db, client, &url.database, branch, dry, include, progress, echo, false, BTreeSet::new()).map(|(r, _)| r)
+    import_with(db, client, &url.database, branch, dry, include, progress, echo, false, BTreeSet::new(), mask, carry)
+        .map(|(r, _)| r)
 }
 
 /// `import` on a connection made already (`chronos attach` runs it inside its own transaction), which it gives back.
@@ -1544,6 +2136,8 @@ fn import_with(
     echo: bool,
     attach: bool,
     empty: BTreeSet<String>,
+    mask: Option<&str>,
+    carry: Carry,
 ) -> Result<(Report, Client), String> {
     let scratch = Db::new();
     let (db, branch) = match (dry, db) {
@@ -1570,6 +2164,9 @@ fn import_with(
         empty,
         ext_schemas: vec![],
         ext_names: Default::default(),
+        masks: BTreeMap::new(),
+        carry,
+        roles: BTreeSet::new(),
     };
     im.report.database_name(source, branch);
     // as pg_dump does: a COPY that row-level security would filter is an error, never fewer rows in silence (a
@@ -1580,6 +2177,17 @@ fn import_with(
     im.source_collation();
     progress.now("reading the catalog: schemas, types, sequences, functions and tables");
     let tables = im.catalog()?;
+    // `--mask`: every rule names a column imported here, checked before any row is copied (a typo would copy a
+    // column it meant to keep out)
+    if let Some(spec) = mask {
+        im.masks = masks_of(&tables, &chronos::sql::import_masks(db, spec)?)?;
+        for (t, ms) in &im.masks {
+            for (i, m) in ms {
+                let col = &tables.iter().find(|x| x.name == *t).expect("a table masks_of found").copied[*i];
+                im.report.carried.push(format!("{t}.{col} masked at import ({}): its values aren't stored", m.mode()));
+            }
+        }
+    }
     progress.tables.store(tables.len(), Ordering::Relaxed);
     let mut oids: Vec<&str> = tables.iter().map(|t| t.oid.as_str()).collect();
     let (mut n, mut rows) = (0, 0u64);
@@ -1632,7 +2240,7 @@ fn import_with(
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
     progress.stopped()?;
-    progress.now("foreign keys, indexes, views, sequences, triggers, rules and comments");
+    progress.now("foreign keys, indexes, views, sequences, triggers, rules, policies, grants and comments");
     let part_oids = im.part_oids.clone();
     oids.extend(part_oids.iter().map(String::as_str));
     if !oids.is_empty() {
@@ -1804,6 +2412,9 @@ pub fn attach(
             true,
             true,
             empty,
+            None, // (stored masking can't apply here: a merge writes main's rows back to the source)
+            // (attach makes no roles, policies or grants: see `Import::attach`)
+            Carry::default(),
         )?;
         pg.query("commit").map_err(|e| format!("ending the read: {e}"))?;
         let mut lost: Vec<String> =
@@ -2154,7 +2765,26 @@ fn wipe(password: &mut Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{collation_warning, index_losses, unqualify};
+    use super::{MaskRows, collation_warning, copy_escape, copy_unescape, index_losses, unqualify};
+
+    /// `--mask` between Postgres's COPY and Chronos's: the masked field of each row replaced, escapes undone before and
+    /// redone after, NULL kept, a row cut across chunks masked whole, and the other fields as they came.
+    #[test]
+    fn copy_rows_are_masked_as_they_stream() {
+        let db = chronos::Db::new();
+        let at = chronos::sql::import_masks(&db, "t.email=partial,t.note=null").unwrap();
+        let mut m = MaskRows { at: vec![(1, at[0].clone()), (2, at[1].clone())], rest: vec![] };
+        let mut out = m.chunk(b"1\tann@ex\\tample.com\tsecret\n2\t\\N\tx\n3\tcy@e");
+        assert_eq!(out, b"1\t************.com\t\\N\n2\t\\N\t\\N\n".to_vec(), "{}", String::from_utf8_lossy(&out));
+        assert!(m.chunk(b"xample.org\tno").is_empty(), "a row not ended yet waits");
+        out = m.chunk(b"te\n");
+        assert_eq!(out, b"3\t**********.org\t\\N\n".to_vec(), "{}", String::from_utf8_lossy(&out));
+        assert_eq!(m.finish(), None);
+        assert_eq!(m.chunk(b"4\tlast@x.io\tz"), Vec::<u8>::new());
+        assert_eq!(m.finish(), Some(b"4\t*****x.io\t\\N".to_vec()));
+        assert_eq!(copy_unescape(b"a\\tb\\\\c\\101"), "a\tb\\cA");
+        assert_eq!(copy_escape("a\tb\\c\nd"), "a\\tb\\\\c\\nd");
+    }
 
     #[test]
     fn a_vector_operator_class_is_kept() {

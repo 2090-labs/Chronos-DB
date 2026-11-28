@@ -2589,6 +2589,24 @@ fn power_and_bit_operators() {
     ]]);
 }
 
+/// A user's `=` on built-in types: pg_catalog's comes first, so a bare `=` stays the built-in one; named by its
+/// schema (`OPERATOR(public.=)`, as pg_dump writes it), the user's is called.
+#[test]
+fn a_user_operator_on_built_in_types_named_by_its_schema() {
+    check(&[&[
+        "create function always_eq(int, int) returns bool language sql as $$ select true $$",
+        "create operator public.= (leftarg = int, rightarg = int, function = always_eq)",
+        "select 1 = 2, 2 = 2, 1 <> 2",
+        "select 1 operator(public.=) 2, 1 operator(pg_catalog.=) 2",
+        "create table uo (n int)",
+        "insert into uo values (1), (2), (3)",
+        "select count(*) from uo where n = 5",
+        "select count(*) from uo where n operator(public.=) 5",
+        "drop operator public.= (int, int)",
+        "select 1 = 2",
+    ]]);
+}
+
 #[test]
 fn is_true_false_unknown() {
     check(&[&[

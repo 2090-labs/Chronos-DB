@@ -388,3 +388,32 @@ fn undo_a_merge() {
     assert!(mem.undo_merge("x", false).unwrap_err().to_string().contains("in-memory"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The story REBASE WORLD is for (CHRONOS-249): main moves under a world, so the world's merge is refused for a
+/// conflict; the world takes main in under its own name (settling the row by columns), and its merge then goes
+/// through, with both sides' changes.
+#[test]
+fn a_refused_merge_goes_through_after_a_rebase_under_the_same_name() {
+    let db = Db::new();
+    q(&db, MAIN, "create table acct (id int primary key, owner text, bal int)");
+    q(&db, MAIN, "insert into acct values (1, 'ann', 100), (2, 'bo', 50)");
+    db.fork(MAIN, "w").unwrap();
+    q(&db, "w", "update acct set bal = 90 where id = 1");
+    q(&db, MAIN, "update acct set owner = 'ann b.' where id = 1");
+    q(&db, MAIN, "insert into acct values (3, 'cy', 10)");
+    let e = chronos::sql::run(&db, MAIN, "merge world w", &[]).unwrap_err();
+    assert_eq!(e.code, "40001", "{}", e.message);
+    assert_eq!(
+        rows(&q(&db, MAIN, "select id, owner, bal from acct order by id")),
+        ["1|ann b.|100", "2|bo|50", "3|cy|10"]
+    );
+    q(&db, "w", "rebase world w by columns");
+    let both = ["1|ann b.|90", "2|bo|50", "3|cy|10"];
+    assert_eq!(
+        rows(&q(&db, "w", "select id, owner, bal from acct order by id")),
+        both,
+        "main's changes, the world's on top"
+    );
+    q(&db, MAIN, "merge world w");
+    assert_eq!(rows(&q(&db, MAIN, "select id, owner, bal from acct order by id")), both);
+}

@@ -153,6 +153,48 @@ diff world run_3;                      -- nothing left of the agent's changes
 
 `UNDO AGENT` works row by row in the current world, for as far back as history goes. Rows someone else changed after the agent are named and nothing changes, or with `SKIP CHANGED` they're left as they are.
 
+## The same, in one command: `chronos eval`
+
+Steps 1 to 4 for many runs at once. List the runs in a file; each is a SQL file or a shell command:
+
+```json
+{
+  "policy": "agents",
+  "runs": [
+    { "name": "model-a", "sql": "run_1.sql" },
+    { "name": "model-b", "sql": "run_2.sql" },
+    { "name": "my-agent", "command": "python agent.py --task triage-42" }
+  ]
+}
+```
+
+```bash
+chronos evaldb eval runs.json --gold expected.sql
+```
+
+```
+run                  changed policy  checks   vs gold       ms  tables
+model-a                    4     ok      ok         1        3  tickets 4
+model-b                    2     ok      ok         4        2  tickets 2
+my-agent                   4     ok      ok         0      812  tickets 4
+```
+
+Every run gets a world of its own, forked from `main` at the same moment, and `expected.sql` runs in one more, the
+answer key. **vs gold** is the grade from step 4: the rows `DIFF WORLD <answer key> TO <run>` returns, 0 a pass.
+**changed** counts the rows the run changed, per table under **tables**. **policy** says whether merging the run
+would break a rule of its merge policy (the file's `policy`, or a run's own; `"policy": null` for none), and
+**checks** whether it fails a [merge check](../sql.md). What each broke is listed under the table. Nothing is
+merged. The worlds are dropped once the report is made; `--keep` keeps them to look at (`DIFF WORLD`, then
+`DROP WORLD`). `--json` prints the report as one JSON object for a script or CI, and `--jobs N` sets how many runs go
+at once (4 by default).
+
+A command runs with `sh -c` in the folder of the runs file, **as you, with no sandbox**, with `DATABASE_URL`
+(`postgres://127.0.0.1:<port>/<its world>`), `PGHOST`, `PGPORT`, `PGDATABASE` and `CHRONOS_WORLD` set. The port is
+served by `chronos eval` itself on loopback, as the database's own user, for as long as it runs: point your agent's
+driver at `DATABASE_URL` and it works in its own world. Nothing stops a command reaching another world, so run only
+your own agents this way. A run that fails (a SQL error, or a command that exits non-zero) is reported and makes the
+eval exit 1. `chronos eval` opens the folder itself: stop a `chronos serve` on it first.
+
 ## Many evals in parallel
 
 One world per run is the whole design:

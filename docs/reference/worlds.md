@@ -176,6 +176,9 @@ alter world agent_7 set ttl '1 day';
 
 ## DROP WORLD
 
+A dropped world's sequence and `serial` numbers stay used (counters are the database's, shared by every world, so
+forks never collide at merge: see [sequences](../sql.md#sequences)); use UUIDs where numbering without gaps matters.
+
 ```
 DROP WORLD [IF EXISTS] name [CASCADE]
 DELETE WORLD [IF EXISTS] name [CASCADE]

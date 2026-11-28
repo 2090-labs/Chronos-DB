@@ -110,6 +110,8 @@ fn translate_unistr_sha224_and_case() {
             &[r"ασ|ασ σ|ᾈ|ᾩ|ῌ|Ǆa Ǆb|ßa Straße|Ασ Ασα"],
         ),
         (r"select 'abc'::bpchar, 'ab'::character varying(5)", &[r"abc|ab"]),
+        // a bpchar of no length pads nothing where a char(n) is padded (a row, an array, JSON, octet_length)
+        (r"select octet_length('x'::bpchar), to_json('ab'::bpchar), row('ab'::bpchar), array['ab'::bpchar]", &[r#"1|"ab"|(ab)|{ab}"#]),
     ]);
     refused(&[
         (r"select unistr('\z')", r"42601"),

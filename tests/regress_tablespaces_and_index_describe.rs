@@ -414,7 +414,8 @@ fn a_move_is_checked_before_anything_else_changes() {
     run(&db, &mut s, "create index k_a on k (a)");
     take_notices();
     run(&db, &mut s, "alter index if exists k_a set tablespace regress_tblspace");
-    assert!(take_notices().is_empty());
+    // (only Chronos's warning that a tablespace holds no files: see `catalog_only`)
+    assert!(take_notices().iter().all(|n| n.message.contains("keeps no files in a tablespace")));
     assert_eq!(in_space(&db, &mut s, "regress_tblspace"), ["k_a"]);
     run(&db, &mut s, "alter index if exists k_a set tablespace pg_default");
     // an index made a constraint's stays where it is kept

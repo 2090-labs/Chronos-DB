@@ -2,7 +2,8 @@
 //! server where it may create a database (CI runs one; skipped without it). Tables, rows (tabs,
 //! newlines, backslashes, NULLs included), keys, foreign keys, an enum, sequences continued past
 //! the rows, an expression index, a view, a second schema and a default worked out for each row come
-//! over; a function and row-level security are reported, not imported; a dry run writes nothing.
+//! over; a function is reported, not imported; roles, row-level security, policies and grants come over; a dry run
+//! writes nothing.
 
 use crate::common;
 
@@ -118,7 +119,7 @@ fn moves_a_postgres_database() {
     let (ok, out) = chronos(&["import", d, &url, "--dry-run"]);
     assert!(ok, "{out}");
     assert!(out.contains("would import 4 of 4 tables"), "{out}");
-    assert!(out.contains("function public.f") && out.contains("row-level security on \"secured\""), "{out}");
+    assert!(out.contains("function public.f") && out.contains("enable row level security on \"secured\""), "{out}");
     // a default Postgres works out for each row comes over as it is (it was left out, and reported)
     assert!(!out.contains("of \"leads\".\"due\""), "{out}");
     assert!(!dir.exists(), "a dry run writes nothing");
@@ -636,4 +637,99 @@ fn a_table_that_did_not_come_over_fails_the_import() {
     assert!(out.contains("\"fine\": 1 rows"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
     admin.batch_execute(&format!("drop database {name} with (force)")).unwrap();
+}
+
+/// Roles (without their passwords), their memberships, tables' owners, row-level security with its policies, and
+/// grants come over: a role sees the same rows in Chronos as in Postgres. `--no-policies` leaves a protected table
+/// open, which fails the import (a WARNING naming it) unless `--allow-open-tables`.
+#[test]
+fn moves_roles_policies_and_grants() {
+    let Some((mut admin, name, url)) = throwaway("grants") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    let pid = std::process::id();
+    let (ada, team, owner) = (format!("imp_ada_{pid}"), format!("imp_team_{pid}"), format!("imp_owner_{pid}"));
+    for r in [&ada, &team, &owner] {
+        admin.batch_execute(&format!("drop role if exists {r}")).unwrap();
+    }
+    admin.batch_execute(&format!("create role {team} nologin")).unwrap();
+    admin.batch_execute(&format!("create role {ada} login password 'ada-pw' in role {team}")).unwrap();
+    admin.batch_execute(&format!("create role {owner} nologin")).unwrap();
+    let mut pg = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    pg.batch_execute(&format!(
+        "create table notes (id int primary key, author text, body text);
+         insert into notes values (1, '{ada}', 'x'), (2, 'bob', 'y'), (3, '{ada}', 'z');
+         alter table notes enable row level security;
+         create policy mine on notes for select to {ada} using (author = current_user);
+         create policy add_mine on notes for insert to {ada} with check (author = current_user);
+         grant select, insert on notes to {ada};
+         create table shared (id int, secret text);
+         insert into shared values (1, 's');
+         grant select (id) on shared to {team};
+         alter table shared owner to {owner};"
+    ))
+    .unwrap();
+    drop(pg);
+    let dir = std::env::temp_dir().join(format!("chronos-pg-import-grants-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (ok, out) = import(&url, &dir);
+    assert!(ok, "{out}");
+    assert!(out.contains(&format!("role {ada}")) && out.contains(&format!("membership of {ada} in {team}")), "{out}");
+    assert!(out.contains("without their passwords") && out.contains(&ada), "{out}");
+    assert!(out.contains("policy mine on \"notes\"") && out.contains("policy add_mine on \"notes\""), "{out}");
+    let db = Db::open(&dir).unwrap();
+    let roles = format!("select count(*) from pg_roles where rolname in ('{ada}', '{team}', '{owner}')");
+    assert_eq!(cell(&db, &roles), "3");
+    assert_eq!(cell(&db, &format!("select count(*) from pg_roles where rolname = '{ada}' and rolcanlogin")), "1");
+    assert_eq!(
+        cell(&db, &format!("select count(*) from pg_roles where rolname = '{ada}' and rolpassword is null")),
+        "1"
+    );
+    assert_eq!(cell(&db, &format!("select count(*) where pg_has_role('{ada}', '{team}', 'member')")), "1");
+    assert_eq!(cell(&db, "select count(*) from pg_policies where tablename = 'notes'"), "2");
+    assert_eq!(cell(&db, "select count(*) from pg_class where relname = 'notes' and relrowsecurity"), "1");
+    assert_eq!(cell(&db, "select pg_get_userbyid(relowner) from pg_class where relname = 'shared'"), owner);
+    // the role sees its rows only, as in Postgres, and writes only its own
+    let as_ada = |sql: &str| run(&db, MAIN, &format!("set role {ada}; {sql}"), &[]);
+    assert_eq!(as_ada("select count(*) from notes").unwrap().pop().unwrap().rows[0][0].to_text(), "2");
+    as_ada(&format!("insert into notes values (4, '{ada}', 'w')")).unwrap();
+    assert!(as_ada("insert into notes values (5, 'bob', 'w')").is_err(), "the policy's WITH CHECK");
+    // grants: the table's, a column's through a membership, nothing else
+    assert!(as_ada("delete from notes").is_err(), "no DELETE granted");
+    assert_eq!(as_ada("select id from shared").unwrap().pop().unwrap().rows[0][0].to_text(), "1");
+    assert!(as_ada("select secret from shared").is_err(), "only id was granted");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // --no-policies: the table that was protected is open here, and the import says so and fails
+    let run_import = |extra: &[&str]| {
+        let mut args = vec!["import", dir.to_str().unwrap(), url.as_str()];
+        args.extend(extra);
+        let out = Command::new(env!("CARGO_BIN_EXE_chronos")).args(&args).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let (ok, out) = run_import(&["--no-policies"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("WARNING") && out.contains("\"notes\""), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (ok, out) = run_import(&["--no-policies", "--allow-open-tables"]);
+    assert!(ok, "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    // --no-roles --no-privileges: neither the roles nor the grants
+    let (ok, out) = run_import(&["--no-roles", "--no-privileges", "--no-policies", "--allow-open-tables"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+    assert_eq!(cell(&db, &roles), "0");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    admin.batch_execute(&format!("drop database {name} with (force)")).unwrap();
+    for r in [&ada, &owner, &team] {
+        admin.batch_execute(&format!("drop role {r}")).unwrap();
+    }
 }

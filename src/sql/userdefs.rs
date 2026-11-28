@@ -770,21 +770,75 @@ pub(super) fn operator(sym: &str, binary: bool) -> Option<OpDef> {
 
 /// Placeholder call name for an operator symbol several definitions share: the binder picks one by argument types.
 const OP_CALL: &str = "\u{1}op:";
+/// The same, for a call that named the operator's schema (`OPERATOR(public.=)`): a user's definition is wanted
+/// even where a built-in takes the operands.
+const OP_NAMED: &str = "\u{1}opn:";
+
+/// A placeholder call's symbol, whether it is binary, and whether it named a schema.
+fn op_placeholder(name: &str) -> Option<(&str, bool, bool)> {
+    let (rest, named) = match name.strip_prefix(OP_NAMED) {
+        Some(r) => (r, true),
+        None => (name.strip_prefix(OP_CALL)?, false),
+    };
+    let (sym, bin) = rest.rsplit_once(':')?;
+    Some((sym, bin == "1", named))
+}
 
 /// The comparison operators Chronos has of its own, which a user's operator of the symbol shares.
 const COMPARISONS: [(&str, Op); 7] =
     [("=", Op::Eq), ("<>", Op::Ne), ("!=", Op::Ne), ("<", Op::Lt), (">", Op::Gt), ("<=", Op::Le), (">=", Op::Ge)];
 
+/// Built-in types with built-in comparisons of their own (pg_catalog's `=`, `<`, ... between two of a kind).
+fn compares_builtin(l: Type, r: Type) -> bool {
+    use Type::*;
+    let num = |t: Type| matches!(t, SmallInt | Int | BigInt | Oid | Float | Float4 | Numeric);
+    let text = |t: Type| matches!(t, Text | Name | Letter);
+    let own = |t: Type| {
+        matches!(
+            t,
+            Bool | Json
+                | Date
+                | Timestamp
+                | TimestampTz
+                | Interval
+                | Time
+                | TimeTz
+                | Uuid
+                | Bytea
+                | Money
+                | Inet
+                | Cidr
+                | MacAddr
+                | MacAddr8
+                | PgLsn
+                | Xid8
+                | Bit
+                | VarBit
+        )
+    };
+    (num(l) && num(r)) || (text(l) && text(r)) || (own(l) && l == r)
+}
+
 /// For a placeholder call of a user's comparison operator (`=`, `<`, ...) with operands of these types: the
-/// built-in comparison when no definition of it takes them. Postgres picks a user's `=` only for operands of its
-/// types, so `oid = oid` stays the built-in one after `CREATE OPERATOR alter1.= (leftarg = alter1.ctype, ...)`.
-/// An operand whose type can't be told (a null, a quoted literal) fits any definition.
+/// built-in comparison when the call didn't name a schema and the operands are built-in types the built-in takes
+/// (pg_catalog comes first in Postgres's implicit search path, so a role's `public.=` on `int, int` doesn't replace
+/// `1 = 1` for every other role), or when no definition of it takes them. Postgres picks a user's `=` only for
+/// operands of its types, so `oid = oid` stays the built-in one after `CREATE OPERATOR alter1.= (leftarg =
+/// alter1.ctype, ...)`. An operand whose type can't be told (a null, a quoted literal) fits any definition.
 pub(super) fn builtin_comparison(name: &str, tys: &[Option<Type>]) -> Option<Op> {
-    let (sym, bin) = name.strip_prefix(OP_CALL)?.rsplit_once(':')?;
-    if bin != "1" || tys.len() != 2 {
+    let (sym, binary, named) = op_placeholder(name)?;
+    if !binary || tys.len() != 2 {
         return None;
     }
     let op = COMPARISONS.iter().find(|(s, _)| *s == sym)?.1;
+    if named {
+        return None;
+    }
+    if let (Some(l), Some(r)) = (tys[0], tys[1])
+        && compares_builtin(l, r)
+    {
+        return Some(op);
+    }
     let d = DEFS.lock().unwrap();
     let fits = |want: &Option<Type>, got: &Option<Type>| got.is_none() || want == got;
     let takes = d
@@ -797,10 +851,11 @@ pub(super) fn builtin_comparison(name: &str, tys: &[Option<Type>]) -> Option<Op>
 
 /// The call of operator `sym` with these arguments: its function's name, or the placeholder when several
 /// definitions of the symbol and arity differ in their functions (or the symbol is a built-in comparison's
-/// too: see `builtin_comparison`).
-fn op_call_name(sym: &str, binary: bool, def: &OpDef) -> String {
+/// too: see `builtin_comparison`). `named`: the call named the operator's schema.
+fn op_call_name(sym: &str, binary: bool, named: bool, def: &OpDef) -> String {
     if binary && COMPARISONS.iter().any(|(s, _)| *s == sym) {
-        return format!("{OP_CALL}{sym}:1");
+        let pre = if named { OP_NAMED } else { OP_CALL };
+        return format!("{pre}{sym}:1");
     }
     let d = DEFS.lock().unwrap();
     let mut same = d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary);
@@ -814,17 +869,15 @@ fn op_call_name(sym: &str, binary: bool, def: &OpDef) -> String {
 /// The functions a placeholder call may stand for, every one of the operators sharing its symbol; None for a call
 /// that isn't one.
 pub(super) fn op_funcs(name: &str) -> Option<Vec<String>> {
-    let (sym, bin) = name.strip_prefix(OP_CALL)?.rsplit_once(':')?;
+    let (sym, binary, _) = op_placeholder(name)?;
     let d = DEFS.lock().unwrap();
-    Some(d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == (bin == "1")).map(|o| o.func.clone()).collect())
+    Some(d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary).map(|o| o.func.clone()).collect())
 }
 
 /// The function a placeholder call stands for, given its arguments' types: the operator whose declared types match
 /// (a null or unknown argument matches any), else the first.
 pub(super) fn resolve_op_call(name: &str, tys: &[Option<Type>]) -> Option<String> {
-    let rest = name.strip_prefix(OP_CALL)?;
-    let (sym, bin) = rest.rsplit_once(':')?;
-    let binary = bin == "1";
+    let (sym, binary, _) = op_placeholder(name)?;
     let d = DEFS.lock().unwrap();
     let cands: Vec<&OpDef> = d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary).collect();
     let fits = |want: &Option<Type>, got: Option<&Option<Type>>| match (want, got) {
@@ -1044,7 +1097,17 @@ pub(super) fn forget(key: &str) {
 impl Parser {
     /// The operator symbol after CREATE/DROP OPERATOR: the symbol tokens up to the `(`.
     fn operator_symbol(&mut self) -> Result<String> {
+        Ok(self.operator_name()?.1)
+    }
+
+    /// The operator's name after CREATE/DROP OPERATOR: the schema written before it (`schema.sym`), if any, and its
+    /// symbol.
+    fn operator_name(&mut self) -> Result<(Option<String>, String)> {
+        let mut schema = None;
         if matches!(self.peek(), Some(Tok::Word(_) | Tok::Ident(_))) && self.t.get(self.i + 1) == Some(&Tok::Sym(".")) {
+            if let Some(Tok::Word(w) | Tok::Ident(w)) = self.peek() {
+                schema = Some(w.to_string());
+            }
             self.i += 2;
         }
         // (a name that isn't `schema.op` is a syntax error at what follows it, as Postgres's any_operator has it)
@@ -1067,7 +1130,7 @@ impl Parser {
         if s.contains(['(', ')', ',', ';']) {
             return err("42602", format!("operator name \"{s}\" is not valid"));
         }
-        Ok(s)
+        Ok((schema, s))
     }
 
     /// `(left, right)` for DROP OPERATOR, NONE for a missing side.
@@ -1096,7 +1159,7 @@ impl Parser {
 
     /// After CREATE OPERATOR.
     pub(super) fn create_operator(&mut self) -> Result<Stmt> {
-        let sym = self.operator_symbol()?;
+        let (schema, sym) = self.operator_name()?;
         self.expect_sym("(")?;
         let (mut left, mut right, mut func) = (None, None, None);
         loop {
@@ -1182,7 +1245,8 @@ impl Parser {
             }
             _ => None,
         });
-        let json = serde_json::json!({ "sym": sym, "left": left.map(|t| t.name()), "right": right.map(|t| t.name()), "func": func });
+        // (the schema named, if any: the statement's run fills in current_schema() otherwise, and the owner)
+        let json = serde_json::json!({ "sym": sym, "left": left.map(|t| t.name()), "right": right.map(|t| t.name()), "func": func, "schema": schema });
         Ok(Stmt::UserDef {
             needs,
             key,
@@ -1720,29 +1784,34 @@ impl Parser {
     }
 
     /// `OPERATOR(schema.sym)` next, as pg_dump writes an operator that isn't in pg_catalog: the symbol, and how
-    /// many tokens it takes. The schema isn't looked at (operators are kept by their symbol and types).
-    fn qualified_user_op(&self) -> Option<(&'static str, usize)> {
+    /// many tokens it takes, and whether it named a schema other than pg_catalog (operators are kept by their symbol
+    /// and types, so which one isn't looked at).
+    fn qualified_user_op(&self) -> Option<(&'static str, usize, bool)> {
         if !matches!(self.peek(), Some(Tok::Word(w)) if w == "operator")
             || self.t.get(self.i + 1) != Some(&Tok::Sym("("))
         {
             return None;
         }
         let mut at = self.i + 2;
-        if matches!(self.t.get(at), Some(Tok::Word(_) | Tok::Ident(_))) && self.t.get(at + 1) == Some(&Tok::Sym(".")) {
+        let mut named = false;
+        if let Some(Tok::Word(w) | Tok::Ident(w)) = self.t.get(at)
+            && self.t.get(at + 1) == Some(&Tok::Sym("."))
+        {
+            named = !w.eq_ignore_ascii_case("pg_catalog");
             at += 2;
         }
         let Some(Tok::Sym(s)) = self.t.get(at) else { return None };
         if self.t.get(at + 1) != Some(&Tok::Sym(")")) {
             return None;
         }
-        Some((*s, at + 2 - self.i))
+        Some((*s, at + 2 - self.i, named))
     }
 
     /// A registered operator's call, for the infix operator now next (taken), with `l` its left side.
     #[inline(never)]
     pub(super) fn user_infix(&mut self, l: &mut Option<Expr>) -> Result<bool> {
-        let (s, width) = match self.peek() {
-            Some(Tok::Sym(s)) => (*s, 1),
+        let (s, width, named) = match self.peek() {
+            Some(Tok::Sym(s)) => (*s, 1, false),
             _ => match self.qualified_user_op() {
                 Some(found) => found,
                 None => return Ok(false),
@@ -1755,7 +1824,7 @@ impl Parser {
         self.calls = true;
         let args = vec![l.take().unwrap(), r];
         *l = Some(Expr::Call(Box::new(Call {
-            name: op_call_name(s, true, &def),
+            name: op_call_name(s, true, named, &def),
             args,
             names: vec![],
             def: None,
@@ -1769,8 +1838,8 @@ impl Parser {
     /// A registered prefix operator's call.
     #[inline(never)]
     pub(super) fn user_prefix(&mut self) -> Result<Option<Expr>> {
-        let (s, width) = match self.peek() {
-            Some(Tok::Sym(s)) => (*s, 1),
+        let (s, width, named) = match self.peek() {
+            Some(Tok::Sym(s)) => (*s, 1, false),
             _ => match self.qualified_user_op() {
                 Some(found) => found,
                 None => return Ok(None),
@@ -1781,7 +1850,7 @@ impl Parser {
         self.calls = true;
         let r = self.nest(1, |p| p.add())?;
         Ok(Some(Expr::Call(Box::new(Call {
-            name: op_call_name(s, false, &def),
+            name: op_call_name(s, false, named, &def),
             args: vec![r],
             names: vec![],
             def: None,
@@ -1817,6 +1886,23 @@ impl Exec<'_> {
         if tag.ends_with(" AGGREGATE") {
             return agg_stmt(v, key, json, missing, tag, there);
         }
+        // a new operator's row keeps its owner (the role that makes it) and its schema (the one named, else
+        // current_schema()): DROP and ALTER OPERATOR ask of them (see `acl::ddl`)
+        let made;
+        let json = match (tag, json) {
+            ("CREATE OPERATOR", Some(j)) if !there => {
+                let mut row: Json = serde_json::from_str(j).unwrap_or_default();
+                if row["schema"].is_null() {
+                    row["schema"] = Json::from(current_schema().unwrap_or_else(|| "public".into()));
+                }
+                if let Some(w) = roles::current().filter(|_| v.core.has_privileges()) {
+                    row["owner"] = Json::from(w.oid);
+                }
+                made = Some(row.to_string());
+                &made
+            }
+            _ => json,
+        };
         // DROP RULE: the relation is looked for first
         if tag == "DROP RULE"
             && !there
@@ -1914,8 +2000,15 @@ fn run(name: &str, vals: Vec<Value>, state: Option<Type>, env: &Env) -> Result<V
             _ => Ok(Expr::Lit(v)),
         })
         .collect::<Result<Vec<_>>>()?;
-    let call =
-        Expr::Call(Box::new(Call { name, args, names: vec![], def: Some(def), via_call: false, builtin: false, qualified: false }));
+    let call = Expr::Call(Box::new(Call {
+        name,
+        args,
+        names: vec![],
+        def: Some(def),
+        via_call: false,
+        builtin: false,
+        qualified: false,
+    }));
     eval(&call, env)
 }
 

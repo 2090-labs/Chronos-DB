@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (beta), 2026-11-29
+
+**TLS on by default in the container, a round of security fixes, and a supply-chain gate.** A Docker container started
+without a certificate now exits instead of serving passwords, tokens and rows in plain text; plain HTTP stays
+available, said out loud, with the ports bound to `127.0.0.1`. No agent decides the review of its own world, a role
+that isn't a superuser no longer changes WAL shipping or reads the database's state, a database's files and a world's
+transforms and operators are their owner's alone, a table read AS OF a moment is checked as it was then, and the
+Postgres and HTTP ports take request and connection rate limits. The release gains a Linux gate and a supply-chain
+step: `tools/supply-chain.sh` fails the build on a vulnerability advisory, an off-list licence or a crate from outside
+crates.io, and writes a CycloneDX SBOM; the gate reaches every crash point for the first time, and most test files now
+build as one binary. Client certificates authenticate on the Postgres port, and `chronos rehearse` tries a migration
+on a copy first. Nothing changes in how rows are stored: 0.7.0 opens and writes data format 8 as 0.6.0 does. Built and
+signed on the maintainer's Mac as 0.6.2 was.
 
 - **Tests: crash points in release test builds.** The crash points and fault hooks (`CHRONOS_CRASH_AT`,
   `CHRONOS_ATTACH_CRASH`, `CHRONOS_FAIL_PAGE_WRITES`, the sequence stall) are behind a `test-hooks` feature that every
@@ -156,6 +168,159 @@
   error names the part, never its text. Login failures from IPv6 are counted per /64. A tenant condition sent to an
   attached Postgres is an escape string, read the same whatever `standard_conforming_strings` is. The Studio's
   Postgres import refuses control characters in host, user and database.
+- **Remotes: a write right after the remote comes back isn't refused.** In `wal_shipping = sync`, the upload that
+  let a waiting commit through cleared the "object storage unreachable" state a moment later, under another lock, so
+  a write in that gap was refused (58030) as if the remote were still down; a busy machine widened the gap
+  (`remote::sync_shipping_pauses_writes_while_the_remote_is_down` failed under load on Linux). The failure is now
+  cleared in the same step that records the upload (CHRONOS-346).
+- **Security: operators are their owners'.** Any role could make an operator in a schema it had no CREATE on, or
+  drop or change another role's; and a role's `=` (or `<`, ...) on built-in types replaced the built-in comparison
+  for every role and every query, so `CREATE OPERATOR = (leftarg = int, rightarg = int, function = always_true)`
+  made every `where id = 5` true. Making one now needs CREATE on its schema and EXECUTE on its function; dropping
+  it, its owner or its schema's owner; changing it, its owner. As in Postgres, pg_catalog's operators come first: a
+  bare `=` between built-in types stays the built-in, and a user's is called where its schema is named
+  (`1 OPERATOR(public.=) 2`) or its operand types are its own (CHRONOS-357).
+- **Security: a table read AS OF a moment is checked as it was then.** `FROM t AS OF '-1 second'` was checked
+  against the catalog now only, so any role read a table dropped within `history_retention`, and a role that made
+  a table again under the old name read the old one's rows as their new owner. Now a table that isn't the table of
+  its name now (dropped, or made again by another owner) needs SELECT on it as it was then, or the read is refused
+  (42501), as `USE main@...` already refuses it (CHRONOS-358).
+- **Security: request and connection rates.** HTTP requests are limited per token (100 a second, or per client
+  address for a request with no token; `CHRONOS_RATE_LIMIT`, 0 for none): past it, 429 with `Retry-After`. New
+  connections are limited per client address, both ports together (20 a second, `CHRONOS_CONN_RATE`): past it, 503
+  or Postgres's 53300. Clients on loopback aren't limited. Four connections past `CHRONOS_MAX_CONNECTIONS` are kept
+  for the admin token over HTTP, so a flood from many addresses can't lock the owner out. `/v1/health` and
+  `/metrics` refuse a body over 64 KB from its header (413) instead of reading up to 32 MB before any token
+  (CHRONOS-305).
+- **Postgres: several statements in one simple Query are one transaction.** **Behaviour change.** As in Postgres,
+  `insert ...; insert ...; insert ...` sent in one Query (psql `-c`, a driver's `batch_execute`, a migration tool)
+  now runs as one implicit transaction: a failure in the third undoes the first two, and the rest don't run. Before,
+  each statement committed as it ran, so a failure left the earlier ones applied with no error about them. One
+  statement alone, a string with its own `BEGIN`/`COMMIT`, one with a world's statements (`CREATE WORLD x; USE WORLD
+  x; ...`) or a `COPY`, and statements sent inside a block the client began run as before (CHRONOS-304).
+- **Docs: upgrading and going back.** docs/operations.md has a section on it: which releases write which data
+  format (7 up to 0.5.5, 8 from 0.6.0), backing up before an upgrade, restoring that backup on the old release (there
+  is no in-place downgrade; an older release refuses a newer folder without changing it), and keeping writes made
+  since. RELEASING.md says how a bad release is yanked. A test checks that a copy from before the upgrade opens and
+  that a newer format is refused with the message the docs quote (CHRONOS-298).
+- **Worlds held for review are durable.** A world proposed for merge or waiting for a reviewer is now made a durable
+  world first, so a crash while it waits loses none of its writes and doesn't flag it. New setting
+  `ALTER SYSTEM SET durable_worlds = held | all | off` (`SHOW durable_worlds`): `held`, the default, does this; `all`
+  makes every new world durable when it's made, at an fsync per write (grouped); `off` keeps the old behaviour, where
+  only worlds made durable by hand were (CHRONOS-262).
+- **A GIN index on `jsonb` says it isn't used.** `CREATE INDEX ... USING gin` on a `jsonb` column or expression still
+  succeeds (dumps restore, ORM migrations run) but now sends a NOTICE that containment queries (`@>`, `?`, `?|`,
+  `?&`) scan the table, and suggests indexing an expression such as `((c ->> 'k'))`. GIN indexes on hstore, ltree,
+  tsvector and pg_trgm, which are used, say nothing (CHRONOS-330).
+- **Objects that do nothing here say so.** `CREATE PUBLICATION`, `ALTER PUBLICATION ... ADD`/`SET`, `CREATE
+  SUBSCRIPTION`, `CREATE FOREIGN TABLE`, `CREATE TABLESPACE` and `ALTER TABLE ... SET TABLESPACE` (to a tablespace
+  other than `pg_default`/`pg_global`) still succeed with their usual tag, and now send a WARNING (01000): Chronos has
+  no logical replication, reaches no other server, and keeps no files in a tablespace. New session setting
+  `chronos.catalog_only_objects = warn | error` (default `warn`); `error` refuses them with 0A000 before anything is
+  made (CHRONOS-324).
+- **Fuzz targets.** `fuzz/` (cargo-fuzz, nightly, its own workspace) has two coverage-guided targets: `sql_parse`,
+  any bytes into the SQL parser, and `sql_run`, parsed SQL run against a small fresh database, each with a seed
+  corpus. RELEASING.md runs each for 10 minutes before a tag; CONTRIBUTING.md says how. A wire-protocol target waits
+  on the framing moving into the library (CHRONOS-232).
+- **Soak test and Studio smoke test.** `tests/soak.rs` (its own test binary, `#[ignore]`d): mixed forks, writes,
+  merges, undone merges, checkpoints and restarts for `CHRONOS_SOAK_SECS`, every world checked against a model, then
+  `VERIFY DATABASE`, memory and open files bounded; run before a release (RELEASING.md). `tests/studio_api.rs` now
+  calls every read the Studio makes on load and checks each answer's shape. An upgrade test from each older data
+  format still waits on fixtures made with those releases (CHRONOS-332).
+- **Login backoff counts logins as they begin, and per role.** Before, 20 connections opened at once with wrong
+  passwords each got a try before any failure was counted; now a login counts from its start, and past the free
+  tries the others wait their turn (up to 10 s), so no more than the free tries reach the check. Failures are also
+  counted per role or agent name (Postgres port, Studio sign-in), so many addresses guessing one password share its
+  count. The refusal now says `too many failed logins from this address or for this role` (CHRONOS-359).
+- **Studio sign-in lists only the worlds a role may connect to.** In `chronos studio --login`, a role that isn't a
+  superuser was shown every world (names, owners, sizes) though SQL would not let it connect to them; now the list
+  holds only those it has CONNECT on (CHRONOS-360).
+- Security leftovers (CHRONOS-361): cancel requests are rate-limited per client address (10 a second, 100 from all
+  together; `CHRONOS_CANCEL_RATE`), so the 32-bit cancel secret can't be guessed by flooding; `GET /v1/health` gives
+  the exact version only to the server's or the admin token (Gateway sends its admin token for it);
+  `CHRONOS_CLOUD_API` may be plain `http://` only for localhost, since the API key would go in clear;
+  `chronos import postgres://user:password@...` warns that `ps` shows the password and points to `PGPASSWORD`;
+  `install.sh` takes the old GitHub-workflow signature only for tags up to v0.4.1, and checks the installed
+  `chronos --version` is the release asked for.
+- Audit items confirmed (CHRONOS-264), with tests: `UNDO MERGE` refuses a put-back that would break a unique key
+  main took since (23505) and rebuilds the index rows it puts back; the merge ledger names the policy, its hash and
+  `approved` with the hold's reasons for a reviewed merge, and `REVIEW WORLD ... APPROVE` of a world written to since
+  its hold is refused (40001).
+- **Masking at import** (CHRONOS-251): `chronos import ... --mask email=hash,phone=partial` (a CSV import or a whole
+  Postgres database, `table.col` there) replaces those columns' values before they are stored, so the folder never
+  holds them. Modes are `SET MASKED`'s own (hash, format, partial, null), keyed by `CHRONOS_MASK_KEY` or else the
+  database's mask key, so hashed columns still join, across tables and with columns masked on read. A rule naming a
+  column the import doesn't have, or a hash into a non-text column, is refused before anything is copied. `chronos
+  attach` doesn't mask at import (merges would write masks back over real data): `docs/designs/masking-attached.md`.
+- **A refused merge retried in a loop is bounded** (CHRONOS-246): it counts as one of its agent's writes toward
+  `writes_per_minute` (past it, 53400, neither counted nor logged), and a world logs at most 1,000 refusals of each
+  kind; `SHOW MERGE OUTCOMES` (and the `merge_outcomes` op) gain `refusals_capped`, the worlds whose counts stopped
+  there.
+- **The security audit is kept on disk, with logins** (CHRONOS-237): a database in a folder appends it to
+  `audit/YYYY-MM.jsonl` (sealed when encrypted), so it survives restarts and goes into backups. It now records every
+  Postgres login, let in or refused, and over HTTP wrong tokens and the admin token's use, each with the client's
+  address; `SHOW SECURITY AUDIT` gains `SINCE` and the `addr` and `outcome` columns. Its own `audit_retention`
+  (default 365 days, apart from `history_retention`) only the database's own user may shorten.
+  `chronos audit export <folder> [--since t]` prints it as JSON lines.
+- **Shared sequence counters, pinned and said plainly** (CHRONOS-312): a test pins that worlds share the database's
+  counters through fork, discard, merge and `setval`; the worlds docs now say a discarded world's numbers stay used
+  (use UUIDs for numbering without gaps). Behaviour unchanged.
+- **`ADD COLUMN` with a per-row default fills the rows there** (CHRONOS-314, part A): `DEFAULT gen_random_uuid()`,
+  `nextval('s')`, `random()`, `clock_timestamp()` or a function of your own on a table with rows was refused (0A000);
+  each row now gets its own value, as in Postgres, a big table's in parts (`Redo::Fill`). `ADD COLUMN ... serial` there
+  is still refused, now saying to use `bigint DEFAULT nextval(...)`. `RENAME TO` still rewrites every row (part B).
+- `SET LOCAL chronos.world = 'w'`, as a transaction's first statement, runs that transaction in world w and puts the connection back in its own world at COMMIT or ROLLBACK, so a pooler in transaction mode (PgBouncer, Supavisor, RDS Proxy) never hands the next client someone else's world. `SET chronos.world` is `SWITCH WORLD`; `DISCARD ALL` puts the login world back. See operations' "Behind a connection pooler". (CHRONOS-310)
+- `chronos import` brings Postgres's roles (and memberships), tables' owners, row-level security with its policies, and grants (tables, views, sequences, columns, schemas, functions, default privileges). Passwords only with `--with-passwords`; `--no-roles`, `--no-privileges`, `--no-policies` leave each out, as in pg_dump. Anything refused is listed with its statement, and a table protected there but open here prints a WARNING and fails the import unless `--allow-open-tables`. (CHRONOS-303)
+- A world statement refused inside a transaction (25001) has a HINT naming each driver's autocommit setting (psycopg, JDBC, SQLAlchemy) and `SET LOCAL chronos.world`. Tests pin that arrays compare element by element and that `ROLLBACK TO SAVEPOINT` takes back temporary tables; the compatibility page no longer says otherwise, and says the Docker image has tzdata. (CHRONOS-290, in part: enum columns still reach clients typed `text`, and `ANALYZE` still keeps no statistics)
+- `chronos verify <folder>` checks a closed folder, and `--salvage <new folder>` copies every row that can still be read of a damaged one into a new folder, world by world, past pages that are missing or fail their hash, and prints the key ranges lost (exit 1 if any). The damaged folder is only read. Operations has a "When a page is corrupt" runbook. (CHRONOS-271, in part: the background scrub isn't built)
+- **A refresh on the timer skips the rows of tables Postgres shows unwritten** (CHRONOS-291). `serve
+  --refresh-every` read every attached table whole each time. It now asks `pg_stat_user_tables` first (rows
+  inserted, updated, deleted, live and dead, and the table's file, which a truncate replaces; partitions summed),
+  read before the refresh's snapshot, and leaves the rows of tables whose counts haven't moved since the last refresh
+  unread (`unread` in the answer); their columns are still checked. Every table is still read at least hourly, after a
+  restart, while a column waits for values, and with `track_counts` off. Postgres counts a write about a second after
+  its commit, so `chronos refresh` and `/v1/refresh` (asked for, usually right after a change) still read every
+  table. Postgres only; MySQL, MariaDB and MongoDB unchanged.
+- **`chronos eval`: agent tests on copies (CHRONOS-263).** `chronos <folder> eval <runs.json> [--gold gold.sql]
+  [--jobs N] [--keep] [--json]` gives each run its own world forked from main at one moment. A run is a SQL file, or
+  a shell command that gets its world's `DATABASE_URL` (Postgres served on a free loopback port, as the database's
+  own user; no sandbox). Up to `--jobs` runs go at once (4 by default). The report has a row per run: rows changed
+  per table, the rules of its merge policy it breaks, the merge checks it fails, conflicts with main, and with
+  `--gold` the rows `DIFF WORLD gold TO run` returns. Nothing is merged, and the worlds are dropped unless `--keep`.
+  A run that fails (SQL error, non-zero exit) fails the eval. The agent evaluation guide uses the command.
+- **`chronos rehearse`: a migration tried on a copy first (CHRONOS-261).** `chronos <folder> rehearse
+  <migration.sql> [--checks checks.sql] [--json]` forks main and runs the migration there a statement at a time, each
+  timed, stopping at the first that fails. The report has the rows it rewrote per table, the rows left breaking a
+  constraint (first 5), the checks of `--checks` that return rows (a check is a query that should return none), and
+  whether it would merge. A NOT NULL that fails says how many rows hold the null. The copy is dropped and main is
+  never written; exit 1 when it fails. See docs/guides/migration-rehearsal.md.
+- **Docs: data deletion, residency and keys (CHRONOS-339).** The security guide's new section says what a `DELETE`
+  removes, and when: queries at once; history and the log at the first checkpoint after `history_retention`;
+  backups only when you delete them. Pages on disk are not scrubbed: a deleted row's bytes stay in a pack file
+  until the cleanup rewrites that pack, with no time limit. It also says how to purge sooner, that the data is
+  wherever you run the server and its bucket, and that the encryption key is yours. A new test checks that a
+  deleted row leaves `AS OF` once the window has passed and a checkpoint has run.
+- **Client certificates on the Postgres port (CHRONOS-308).** `chronos serve` takes `--tls-client-ca ca.pem`
+  (`CHRONOS_TLS_CLIENT_CA`) and `--tls-client-cert off|optional|require` (`CHRONOS_TLS_CLIENT_CERT`; off by default, a
+  CA alone means optional). A certificate signed by that CA whose CN is the user name logs that role or agent in with
+  no password, as Postgres's `cert` login does. With `require`, a connection without one fails the handshake, and
+  one naming another user is refused (28000). Without a certificate under `optional`, logins work as before,
+  channel binding included. The HTTP port verifies the same certificates but still identifies requests by token.
+  Not yet: CRL/OCSP, LDAP, GSSAPI.
+- **Docs: two-phase commit is refused (CHRONOS-331).** The Postgres compatibility page now names it beside
+  `SERIALIZABLE`. `max_prepared_transactions` is 0, `PREPARE TRANSACTION` rolls back (55000 inside a transaction),
+  and `COMMIT PREPARED` / `ROLLBACK PREPARED` find no such transaction (42704). A test reads
+  `max_prepared_transactions` too.
+
+- **Postgres compatibility: four catalog and output differences closed.** pg_settings no longer lists
+  `extension_destdir`, a setting only Debian's Postgres packages add (#451). `xpath` returns a namespace node as libxml
+  writes it, ` xmlns:foo="uri"`, not its URI alone (#454). `'x'::bpchar` is a bpchar, not text: a view comparing a
+  char(n) column with a literal is written back as `c = 'x'::bpchar`, as Postgres writes it, where it read
+  `(c)::text = 'x'::text` (#453). hstore's and ltree's types and functions, and pgvector's and bloom's index handlers,
+  are rows of pg_type and pg_proc once CREATE EXTENSION made their extension, in its schema and its members in
+  pg_depend, as Postgres has them, so pg_dump writes the CREATE EXTENSION and no CREATE TYPE; before, they were in
+  pg_catalog whether it was made or not (#450). A column of hstore or ltree in a world that never made the extension
+  still finds its type, in pg_catalog. The values work either way, as before.
 
 ## 0.6.2 (beta), 2026-11-19
 

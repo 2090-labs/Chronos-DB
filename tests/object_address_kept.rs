@@ -114,7 +114,13 @@ fn a_subscription_has_an_address_and_warns_when_not_connected() {
         "CREATE SUBSCRIPTION regress_addr_sub CONNECTION '' PUBLICATION bar WITH (connect = false, slot_name = NONE)",
     );
     let warned: Vec<String> = take_notices().into_iter().map(|n| format!("{}: {}", n.level, n.message)).collect();
-    assert_eq!(warned, ["WARNING: subscription was created, but is not connected"]);
+    assert_eq!(
+        warned,
+        [
+            "WARNING: subscription was created, but is not connected",
+            "WARNING: subscription was created, but Chronos has no logical replication: nothing is received"
+        ]
+    );
     let t = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     assert_eq!(
         identified(&db, &mut s, "subscription", "{regress_addr_sub}", "{}"),

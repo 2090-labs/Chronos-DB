@@ -63,17 +63,18 @@ else
     command -v cosign >/dev/null || fail "CHRONOS_VERIFY=1 needs cosign: https://docs.sigstore.dev/cosign/system_config/installation/"
     curl -fsSL "$BASE/$file.sigstore.json" -o "$tmp/$file.sigstore.json" || fail "could not download $BASE/$file.sigstore.json"
     # signed only by the release builds' service account, through Google's OIDC issuer; or, for the releases made
-    # before those (up to v0.4.1), by the GitHub release workflow, through GitHub's, for this tag (latest: a v tag)
+    # before those (up to v0.4.1 only), by the GitHub release workflow, through GitHub's: for this tag when it is one
+    # of those, for one of those tags when none is asked (latest), and never for a later tag
     wf="https://github.com/$SIGNER/.github/workflows/release.yml"
-    if [ -n "$ref" ]; then
-        id="--certificate-identity=$wf@$ref"
-    else
-        id="--certificate-identity-regexp=^$(printf %s "$wf" | sed 's/\./\\./g')@refs/tags/v"
-    fi
+    case "$ref" in
+    "") id="--certificate-identity-regexp=^$(printf %s "$wf" | sed 's/\./\\./g')@refs/tags/v0\.([0-3]\.[0-9]+|4\.[01])\$" ;;
+    refs/tags/v0.[0-3].* | refs/tags/v0.4.0 | refs/tags/v0.4.1) id="--certificate-identity=$wf@$ref" ;;
+    *) id= ;;
+    esac
     cosign verify-blob --bundle "$tmp/$file.sigstore.json" --certificate-identity "$SIGNER_ACCOUNT" \
         --certificate-oidc-issuer https://accounts.google.com "$tmp/$file" >/dev/null 2>&1 ||
-        cosign verify-blob --bundle "$tmp/$file.sigstore.json" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$id" "$tmp/$file" >/dev/null 2>&1 ||
+        { [ -n "$id" ] && cosign verify-blob --bundle "$tmp/$file.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$id" "$tmp/$file" >/dev/null 2>&1; } ||
         fail "$file has no valid signature from Chronos DB's release builds; nothing was installed"
     echo "chronos install: signature checked: built and signed by Chronos DB's release builds" >&2
 fi
@@ -83,6 +84,10 @@ tar -xzf "$tmp/$file" -C "$tmp"
 chmod +x "$tmp/chronos"
 # it runs here (x86-64 builds need an x86-64-v2 CPU: POPCNT, SSE4.2) before anything is put in place
 version=$("$tmp/chronos" --version 2>/dev/null) || fail "the $target build doesn't run on this machine; nothing was installed"
+# and it is the release asked for (a tag's files that are another release's, though signed, install nothing)
+if [ -n "$ref" ] && [ "$version" != "chronos ${VERSION#v}" ]; then
+    fail "asked for $VERSION but the build says '$version'; nothing was installed"
+fi
 # nothing here runs as root: a folder you can't write is yours to choose (sudo, or another folder)
 mkdir -p "$DIR" 2>/dev/null && [ -w "$DIR" ] ||
     fail "can't write to $DIR; set CHRONOS_INSTALL_DIR to a folder you can write (to use $DIR, run this script with sudo yourself)"

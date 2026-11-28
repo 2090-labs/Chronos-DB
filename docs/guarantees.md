@@ -20,6 +20,8 @@ on one machine, not a published result; the losses are listed beside the wins.
 | Write | On a `kill -9` or power loss |
 |---|---|
 | `main` writes and merges into `main` | **Durable** once acknowledged (`synchronous_commit = full`, the default; `normal` on macOS stops at the drive cache, `off` syncs nothing) |
+| Writes to a world held for review (proposed, or waiting for a reviewer) | **Durable**: holding it makes it a durable world (`durable_worlds = held`, the default) |
+| Writes to a durable world (`with (durable)`, or every world under `durable_worlds = all`) | **Durable** once acknowledged, as on `main` |
 | Writes to other worlds (branches) | **Can be lost**, never silently — the world is flagged on reopen and its merge needs the version its last write returned ([concepts](concepts.md#versions-and-crashes)) |
 
 Chronos's crash, disk-full and kill tests re-open the folder with every acknowledged write and pass
@@ -57,15 +59,15 @@ measured score (and how it is counted — the headline line-match number is infl
 statements, so the per-statement figure is the one to use) and the full matrix. The differences
 most likely to surprise you ([Differences that bite](postgres-compatibility.md#differences-that-bite)):
 
-- a multi-statement simple `Query` is **not** one implicit transaction;
+- a multi-statement simple `Query` that contains a world statement (`CREATE WORLD x; USE WORLD x; ...`) is **not** one implicit transaction: each statement commits as it runs (without one, it is, as in Postgres);
 - some unique/foreign-key conflicts surface at **COMMIT**, not at the statement;
 - `LOCK TABLE` serializes other `LOCK TABLE`s but does **not** block ordinary writers (it warns);
 - a `GIN` index on `jsonb` is **accepted but finds nothing** — every query scans (index an
-  expression instead);
+  expression instead); `CREATE INDEX` says so in a NOTICE;
 - an equality filter on a column with no B-tree index builds an in-memory index ~85× the table;
 - `SERIALIZABLE` and two-phase commit are refused; there is no replication, `pg_hba.conf`, or
   tablespaces;
-- the world is connection state (a hazard behind a pooler without a reset query).
+- the world is connection state: behind a pooler in transaction mode name it per transaction with `SET LOCAL chronos.world` (see [operations](operations.md#behind-a-connection-pooler)), or reset it with `DISCARD ALL` in session mode.
 
 ## Security — the data inside, not the world outside
 

@@ -800,6 +800,34 @@ fn login_failures_wait_after_the_free_tries() {
     assert_eq!(b.sign_in("admin", ADMIN_PW).0, 200);
 }
 
+/// A role that isn't a superuser sees, in the Studio's list of worlds, only those it may connect to, as SQL lets it
+/// connect: the names, owners and sizes of the others aren't its to see (L-11 of the 2026-11-10 assessment).
+#[test]
+fn a_signed_in_role_lists_only_the_worlds_it_may_connect_to() {
+    let db = with_admin("login-worlds");
+    let s = studio_login(&db, &[], 1_000_000);
+    let mut admin = Browser::new(s.port);
+    assert_eq!(admin.sign_in("admin", ADMIN_PW).0, 200);
+    admin.sql("create role carol login password 'carol-pw'");
+    admin.ok("fork", json!({ "from": "main", "name": "open_w" }));
+    admin.ok("fork", json!({ "from": "main", "name": "shut_w" }));
+    // (a world is a database: its CONNECT is kept in it)
+    admin.ok("sql", json!({ "sql": "revoke connect on database shut_w from public", "branch": "shut_w" }));
+    let names = |v: Value| -> Vec<String> {
+        v["branches"].as_array().unwrap().iter().map(|w| w["name"].as_str().unwrap().to_string()).collect()
+    };
+    let all = names(admin.ok("worlds", json!({})));
+    assert!(all.contains(&"shut_w".to_string()) && all.contains(&"open_w".to_string()), "{all:?}");
+    let mut carol = Browser::new(s.port);
+    assert_eq!(carol.sign_in("carol", "carol-pw").0, 200);
+    let seen = names(carol.ok("worlds", json!({})));
+    assert!(seen.contains(&"main".to_string()) && seen.contains(&"open_w".to_string()), "{seen:?}");
+    assert!(!seen.contains(&"shut_w".to_string()), "a world carol may not connect to: {seen:?}");
+    // granted, it shows
+    admin.ok("sql", json!({ "sql": "grant connect on database shut_w to carol", "branch": "shut_w" }));
+    assert!(names(carol.ok("worlds", json!({}))).contains(&"shut_w".to_string()));
+}
+
 /// A signed-in role gets an HttpOnly, SameSite=Strict cookie; calls without it, or with one nobody was given, are
 /// refused (401). Its SQL runs as the role: GRANTs and row-level security apply; `tables` counts rows as it. Beyond
 /// status, worlds, tables and SQL it needs a superuser role (403), which may do all the owner may; a superuser made

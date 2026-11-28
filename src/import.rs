@@ -11,9 +11,12 @@
 //!            ──> each field: empty = NULL, "" = empty text, else coerced to its column's type
 //!                bad row or value ─> ROLLBACK, error naming line and column
 //!            ──> INSERT per row ─> COMMIT ─> "imported N rows"
+//!
+//! `--mask email=hash[,col=mode]`: those columns' values are replaced before they are stored (see
+//! `chronos::sql::ImportMask`), so the folder never holds them.
 
 use chronos::Db;
-use chronos::sql::{Session, Type, Value, coerce};
+use chronos::sql::{ImportMask, Session, Type, Value, coerce};
 
 /// The query that makes schema.csv, with the table's name in place of `{table}` (docs/sql.md).
 pub const SCHEMA_QUERY: &str = "select c.column_name, c.data_type, c.is_nullable, \
@@ -26,8 +29,11 @@ from information_schema.columns c where c.table_name = '{table}' and c.table_sch
 /// How to use `chronos import`, with the two psql commands that make its files.
 pub fn help() -> String {
     format!(
-        "usage: chronos import <folder> <table> <data.csv> --schema <schema.csv>\n   \
-         or: chronos import <folder> postgres://user:password@host:port/database [--dry-run] (a whole database)\n\n\
+        "usage: chronos import <folder> <table> <data.csv> --schema <schema.csv> [--mask col=hash|format|partial|null,...]\n   \
+         or: chronos import <folder> postgres://user:password@host:port/database [--dry-run] [--mask table.col=hash,...] (a whole database)\n\n\
+         --mask replaces a column's values before they are stored, so the folder never holds them: hash (a keyed hash,\n\
+         equal values alike, so joins still match), format (same shape), partial (last four characters) or null.\n\
+         Keyed by CHRONOS_MASK_KEY (64 hex digits) if set, else by the database's own mask key.\n\n\
          Make the two files from Postgres (put your table's name in place of TABLE):\n  \
          psql -c \"\\copy TABLE to 'data.csv' csv header\"\n  \
          psql --csv -t -c \"{}\" > schema.csv",
@@ -45,9 +51,14 @@ struct Column {
 
 /// Imports `data` into a new table `table` on `branch`. Returns what to print (the row count,
 /// and a warning per column imported as text), or an error naming the file, line and column.
-pub fn run(db: &Db, branch: &str, table: &str, data: &str, schema: &str) -> Result<String, String> {
+pub fn run(db: &Db, branch: &str, table: &str, data: &str, schema: &str, mask: Option<&str>) -> Result<String, String> {
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
-    let (cols, warnings) = columns(&read(schema)?).map_err(|e| format!("{schema}: {e}"))?;
+    let (cols, mut warnings) = columns(&read(schema)?).map_err(|e| format!("{schema}: {e}"))?;
+    let masks = match mask {
+        Some(spec) => chronos::sql::import_masks(db, spec)?,
+        None => vec![],
+    };
+    let masked = masked_columns(&cols, table, &masks)?;
     let text = read(data)?;
 
     let mut s = Session::new(branch);
@@ -70,7 +81,7 @@ pub fn run(db: &Db, branch: &str, table: &str, data: &str, schema: &str) -> Resu
     sql("begin", &[])?;
     let loaded = (|| {
         sql(&format!("create table {} ({})", ident(table), defs.join(", ")), &[])?;
-        load(&text, &cols, table, &mut sql).map_err(|e| format!("{data}: {e}"))
+        load(&text, &cols, &masked, table, &mut sql).map_err(|e| format!("{data}: {e}"))
     })();
     let n = match loaded {
         Ok(n) => n,
@@ -80,9 +91,47 @@ pub fn run(db: &Db, branch: &str, table: &str, data: &str, schema: &str) -> Resu
         }
     };
     sql("commit", &[])?;
+    for (i, m) in masked.iter().enumerate() {
+        if let Some(m) = m {
+            warnings.push(format!("column {} masked at import ({}): its values aren't stored", cols[i].name, m.mode()));
+        }
+    }
     let mut out = warnings;
     out.push(format!("imported {n} row{} into {table}", if n == 1 { "" } else { "s" }));
     Ok(out.join("\n"))
+}
+
+/// Each column's mask (by `cols`' order), checked: a rule names a column of this table, a mask other than NULL goes
+/// into a text column only (see `ImportMask::needs_text`), and NULL not into a NOT NULL or key column.
+fn masked_columns(cols: &[Column], table: &str, masks: &[ImportMask]) -> Result<Vec<Option<ImportMask>>, String> {
+    let mut out = vec![None; cols.len()];
+    for m in masks {
+        if m.table.as_deref().is_some_and(|t| t != table) {
+            return Err(format!(
+                "--mask {}.{}: this import is of table {table}",
+                m.table.as_deref().unwrap_or(""),
+                m.column
+            ));
+        }
+        let Some(i) = cols.iter().position(|c| c.name == m.column) else {
+            return Err(format!("--mask {}: the schema has no column {}", m.column, m.column));
+        };
+        let c = &cols[i];
+        if m.needs_text() && c.ty != Type::Text {
+            return Err(format!(
+                "--mask {}={}: column {} is {}, and a masked value is text; mask it with null, or import it as text",
+                c.name,
+                m.mode(),
+                c.name,
+                c.ty.name()
+            ));
+        }
+        if !m.needs_text() && (c.not_null || c.key) {
+            return Err(format!("--mask {}=null: column {} is NOT NULL", c.name, c.name));
+        }
+        out[i] = Some(m.clone());
+    }
+    Ok(out)
 }
 
 /// Inserts every record after the header. Returns the row count.
@@ -91,22 +140,27 @@ pub fn run(db: &Db, branch: &str, table: &str, data: &str, schema: &str) -> Resu
 fn load(
     text: &str,
     cols: &[Column],
+    masked: &[Option<ImportMask>],
     table: &str,
     sql: &mut impl FnMut(&str, &[Value]) -> Result<(), String>,
 ) -> Result<usize, String> {
     let mut records = Records::new(text);
     let Some((_, header)) = records.next().transpose()? else { return Err("empty file: expected a header row".into()) };
     let header: Vec<String> = header.into_iter().map(Option::unwrap_or_default).collect();
-    let order: Vec<&Column> = header
+    let order: Vec<(&Column, Option<&ImportMask>)> = header
         .iter()
         .map(|h| {
-            cols.iter().find(|c| c.name == *h).ok_or_else(|| format!("line 1: column \"{h}\" isn't in the schema"))
+            let i = cols
+                .iter()
+                .position(|c| c.name == *h)
+                .ok_or_else(|| format!("line 1: column \"{h}\" isn't in the schema"))?;
+            Ok::<_, String>((&cols[i], masked.get(i).and_then(Option::as_ref)))
         })
         .collect::<Result<_, _>>()?;
     if let Some(c) = cols.iter().find(|c| !header.contains(&c.name)) {
         return Err(format!("line 1: the header has no column \"{}\"", c.name));
     }
-    let names: Vec<String> = order.iter().map(|c| ident(&c.name)).collect();
+    let names: Vec<String> = order.iter().map(|(c, _)| ident(&c.name)).collect();
     let marks: Vec<String> = (1..=order.len()).map(|i| format!("${i}")).collect();
     let insert = format!("insert into {} ({}) values ({})", ident(table), names.join(", "), marks.join(", "));
 
@@ -117,7 +171,12 @@ fn load(
             return Err(format!("line {line}: {} fields, but the header has {}", fields.len(), order.len()));
         }
         let mut params = Vec::with_capacity(fields.len());
-        for (f, c) in fields.into_iter().zip(&order) {
+        for (f, (c, mask)) in fields.into_iter().zip(&order) {
+            // (masked before it's coerced or stored: the value itself goes no further than here)
+            let f = match mask {
+                Some(m) => f.and_then(|s| m.apply(&s)),
+                None => f,
+            };
             let v = match f {
                 None if c.not_null || c.key => {
                     return Err(format!("line {line}, column {}: empty, but the column is NOT NULL", c.name));
@@ -302,5 +361,69 @@ mod tests {
         assert!(columns("a,integer\n").unwrap_err().contains("expected 4 fields"));
         let (cols, warn) = columns("id,integer,NO,t\nprice,numeric,YES,f\n").unwrap();
         assert!(cols[1].ty == Type::Numeric && warn.is_empty(), "numeric stays exact: {warn:?}");
+    }
+
+    /// `--mask`: the folder holds no plaintext of a masked column (CHRONOS_KEY unset, so the files aren't
+    /// encrypted and a value would show), hashed values equal across two tables so they still join, PARTIAL and
+    /// NULL; a rule for a missing column, or a hash into a number column, is refused before anything is made.
+    #[test]
+    fn masked_columns_never_reach_the_folder() {
+        if std::env::var_os("CHRONOS_KEY").is_some() || std::env::var_os("CHRONOS_MASK_KEY").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("chronos-import-mask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p.display().to_string()
+        };
+        let schema = file("schema.csv", "id,integer,NO,t\nemail,text,YES,f\nphone,text,YES,f\nnote,text,YES,f\n");
+        let people = file(
+            "people.csv",
+            "id,email,phone,note\n1,ann.secret@example.com,555-0199,keep out\n2,bob.secret@example.com,555-0142,x\n",
+        );
+        let leads_schema = file("lschema.csv", "id,integer,NO,t\nemail,text,YES,f\n");
+        let leads = file("leads.csv", "id,email\n10,bob.secret@example.com\n");
+        let folder = dir.join("db");
+        let db = Db::open(&folder).unwrap();
+        let out = run(&db, "main", "people", &people, &schema, Some("email=hash,phone=partial,note=null")).unwrap();
+        assert!(out.contains("column email masked at import (hash)"), "{out}");
+        run(&db, "main", "leads", &leads, &leads_schema, Some("leads.email=hash")).unwrap();
+        let q = |sql: &str| -> Vec<Vec<String>> {
+            let out = chronos::sql::run(&db, "main", sql, &[]).unwrap();
+            out.last().unwrap().rows.iter().map(|r| r.iter().map(|v| v.to_text()).collect()).collect()
+        };
+        let r = q("select email, phone, note from people order by id");
+        assert!(r[0][0].starts_with("m_"), "{r:?}");
+        assert_eq!((r[0][1].as_str(), r[0][2].as_str()), ("****0199", ""));
+        assert_eq!(q("select p.id from people p join leads l on l.email = p.email"), [["2"]], "the hashes join");
+        // refused before a table is made
+        let e = run(&db, "main", "other", &people, &schema, Some("mail=hash")).unwrap_err();
+        assert!(e.contains("no column mail"), "{e}");
+        let e = run(&db, "main", "other", &people, &schema, Some("id=hash")).unwrap_err();
+        assert!(e.contains("a masked value is text"), "{e}");
+        let e = run(&db, "main", "other", &people, &schema, Some("people.email=hash")).unwrap_err();
+        assert!(e.contains("this import is of table other"), "{e}");
+        assert!(chronos::sql::tables(&db, "main").unwrap().iter().all(|t| t.name != "other"));
+        drop(db);
+        // no file of the folder holds a masked value as it was
+        fn files(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() { files(&p, out) } else { out.push(p) }
+            }
+        }
+        let mut all = vec![];
+        files(&folder, &mut all);
+        assert!(!all.is_empty());
+        for p in all {
+            let bytes = std::fs::read(&p).unwrap();
+            for secret in ["ann.secret", "bob.secret", "555-0142", "keep out"] {
+                assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret} in {}", p.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -34,6 +34,7 @@ mod prolly;
 mod proposals;
 mod reads;
 mod remote;
+pub mod salvage;
 mod scope;
 pub mod search;
 pub mod secaudit;
@@ -669,8 +670,8 @@ pub struct Core {
     /// bumped, and waiters woken, whenever intents are let go (std's, not shuttle's: nothing in the simulations waits)
     intent_wake: (std::sync::Mutex<u64>, std::sync::Condvar),
     metrics: Metrics,
-    settings: Mutex<[u64; 8]>, // by `Setting`: loaded from the folder after replay, so replay never applies them
-    replay_clock: AtomicU64,   // while replaying the log: the time it has reached (0 otherwise)
+    settings: Mutex<[u64; 10]>, // by `Setting`: loaded from the folder after replay, so replay never applies them
+    replay_clock: AtomicU64,    // while replaying the log: the time it has reached (0 otherwise)
     running: Mutex<HashMap<String, u64>>, // agents' statements in flight (see `slot`)
     dropped: (AtomicU64, AtomicU64), // worlds discarded since the last cleanup, and the rows they changed
     /// sequence -> (highest value reserved, origin): the database's, in no world (see `next_values`)
@@ -741,10 +742,16 @@ pub enum Setting {
     /// What a new agent may read when its rights aren't given: 0, its own worlds and main (`read_own,read_main`, the
     /// default since the security release); 1, any world (`read`, as before).
     AgentDefaultRead = 7,
+    /// Which worlds the database makes durable without being asked (see `durable`): 0, those held for a person's
+    /// review or proposed (`held`, the default); 1, none (`off`, as before); 2, every world at its fork (`all`).
+    DurableWorlds = 8,
+    /// How long the security audit keeps its months, in ms (0: the default, 365 days). Apart from
+    /// `history_retention`; only the database's own user may lower it. See `secaudit`.
+    AuditRetention = 9,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 8] = [
+    pub const ALL: [Setting; 10] = [
         Setting::StatementTimeout,
         Setting::MaxWorlds,
         Setting::WorldIdleTtl,
@@ -753,6 +760,8 @@ impl Setting {
         Setting::MaxDepth,
         Setting::MaxChildren,
         Setting::AgentDefaultRead,
+        Setting::DurableWorlds,
+        Setting::AuditRetention,
     ];
 
     pub fn name(self) -> &'static str {
@@ -765,6 +774,8 @@ impl Setting {
             Setting::MaxDepth => "max_depth",
             Setting::MaxChildren => "max_children",
             Setting::AgentDefaultRead => "agent_default_read",
+            Setting::DurableWorlds => "durable_worlds",
+            Setting::AuditRetention => "audit_retention",
         }
     }
 
@@ -1442,7 +1453,7 @@ impl Core {
             intents: Mutex::new(Intents::default()),
             intent_wake: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
             metrics: Metrics::default(),
-            settings: Mutex::new([0; 8]),
+            settings: Mutex::new([0; 10]),
             replay_clock: AtomicU64::new(0),
             running: Mutex::new(HashMap::new()),
             dropped: (AtomicU64::new(0), AtomicU64::new(0)),
@@ -1632,6 +1643,8 @@ impl Core {
             disk::set_retention(dir, ceilings.history_retention_ms)?;
         }
         db.ceilings = ceilings;
+        // the security audit's files, kept apart from the log and history (see `secaudit`)
+        db.secaudit.open(dir, crypt.clone(), db.audit_retention_ms())?;
         db.folder.limit = limit;
         db.mem_limit.store(mem_limit, Ordering::Relaxed);
         db.folder.spills = spills_inside(dir);
@@ -1723,6 +1736,13 @@ impl Core {
             out.extend(found.into_iter().map(|p| (w.clone(), p)));
         }
         Ok(out)
+    }
+
+    /// The rows of world `w` alone that break a constraint of their table (`constraint_violations`, one world): what
+    /// `chronos rehearse` checks a migration left behind.
+    pub fn world_violations(&self, w: &str) -> Result<Vec<String>> {
+        let v = self.view(w)?;
+        sql::violations(&v).map_err(|e| Error::Constraint { code: e.code, message: e.message })
     }
 
     /// Whether world `w` is `from` or was forked from it, or from a world forked from it, and so on.
@@ -2187,7 +2207,17 @@ impl Core {
             | Setting::OutboxKeepPayloads
             | Setting::MaxDepth
             | Setting::MaxChildren
-            | Setting::AgentDefaultRead => 0,
+            | Setting::AgentDefaultRead
+            | Setting::DurableWorlds
+            | Setting::AuditRetention => 0,
+        }
+    }
+
+    /// How long the security audit keeps its months, in ms (`audit_retention`; see `secaudit`).
+    pub fn audit_retention_ms(&self) -> u64 {
+        match self.setting(Setting::AuditRetention) {
+            0 => secaudit::DEFAULT_RETENTION_MS,
+            v => v,
         }
     }
 
@@ -2198,6 +2228,14 @@ impl Core {
             let unit =
                 if matches!(s, Setting::MaxWorlds | Setting::MaxDepth | Setting::MaxChildren) { "" } else { " ms" };
             return Err(over_ceiling(s.name(), &format!("{v}{unit}"), &format!("{most}{unit}")));
+        }
+        // a shorter audit is an admin agent's way to hide what it did: only the database's own user shortens it
+        let effective = |v: u64| if v == 0 { secaudit::DEFAULT_RETENTION_MS } else { v };
+        if s == Setting::AuditRetention && effective(v) < self.audit_retention_ms() && !disk::actor().is_empty() {
+            return Err(Error::Constraint {
+                code: "42501",
+                message: "only the database's own user may shorten audit_retention".into(),
+            });
         }
         let mut all = self.settings.lock().unwrap(); // held while the file is written: one writer at a time
         let mut next = *all;
@@ -2213,6 +2251,10 @@ impl Core {
         *all = next;
         drop(all);
         self.record_security("alter system", &format!("{} = {v}", s.name()));
+        if s == Setting::AuditRetention {
+            // (after its own line: lowering it is recorded in the trail it shortens)
+            self.secaudit.set_retention(effective(v));
+        }
         Ok(())
     }
 
@@ -2849,7 +2891,18 @@ impl Core {
 
     /// The most recent `limit` security-audit events, newest first (see `secaudit`).
     pub fn security_events(&self, limit: usize) -> Vec<secaudit::Event> {
-        self.secaudit.recent(limit)
+        self.secaudit.recent(0, limit)
+    }
+
+    /// The most recent `limit` security-audit events at or after `since` (ms), newest first.
+    pub fn security_events_since(&self, since: u64, limit: usize) -> Vec<secaudit::Event> {
+        self.secaudit.recent(since, limit)
+    }
+
+    /// Records a login, or a token's use, in the security audit: by the name it gave, how (`postgres scram`, `http
+    /// admin token`), from `addr`, whether it was let in. Never the password or token. See `secaudit`.
+    pub fn record_login(&self, user: &str, how: &str, addr: Option<std::net::IpAddr>, ok: bool) {
+        self.secaudit.login(user, how, addr, ok);
     }
 
     /// The process-wide resident-memory cap in bytes (CHRONOS_MAX_MEMORY_BYTES, or the `Open`
@@ -5465,6 +5518,17 @@ impl Core {
         self.world(name)
     }
 
+    /// A world as `salvage` puts it back into a new folder: forked from `from` with its old metadata as it was,
+    /// keys only the database sets included (`_sonos_durable`, its owner, its review, ...), which `fork_with` refuses
+    /// from a caller and works out again; here they are the world's own, so they are kept.
+    pub(crate) fn restore_fork(&self, from: &str, name: &str, meta: serde_json::Value) -> Result<World> {
+        check_name(name)?;
+        let info = Info { meta: meta_object(meta)?, ..Info::new() };
+        self.fork_info(from, name, info)?;
+        self.durable_born(name);
+        self.world(name)
+    }
+
     /// Before a fork from main declared for one tenant, in a folder attached a tenant at a time (`chronos attach
     /// --lazy-tenant`): main takes that tenant's rows from Postgres, if it hasn't yet, so the world starts with them
     /// (see `attach::load_tenant`). Other folders and forks: nothing.
@@ -5577,7 +5641,17 @@ impl Core {
             let mut pos = 0;
             for ((name, info), rec) in worlds.into_iter().zip(recs) {
                 let born = self.forks.fetch_add(1, Ordering::Relaxed);
-                m.add(name, Some(from.into()), Branch::new(born, data.clone(), data.clone(), info));
+                // a world that checks its reads keeps them from its fork, as `fork_info`'s does: without a read set of
+                // its own, the first read would make one that knows nothing of before (as after a restart), and its
+                // merge would be held whatever it read
+                let reads = ((info.meta.contains_key(stale::CHECK_READS) || info.meta.contains_key(stale::WATCH_READS))
+                    && !self.replaying())
+                .then(|| Arc::new(Mutex::new(stale::ReadSet::of(&info.meta, true))));
+                let br = Branch::new(born, data.clone(), data.clone(), info);
+                br.synced_rows.store(src.changed.load(Ordering::Relaxed), Ordering::Relaxed);
+                *br.reads.write().unwrap() = reads;
+                br.start.store(self.lock_clock.load(Ordering::SeqCst), Ordering::SeqCst);
+                m.add(name, Some(from.into()), br);
                 pos = self.append_in(&mut g, rec);
             }
             (pos, data.clone())
@@ -5605,6 +5679,10 @@ impl Core {
             self.guard_disk(WORLD_BYTES)?; // a transaction's own world is no new world: a full database still BEGINs
             // not from a world whose time is up, nor to outlive it (a transaction reads one: see `check_alive`)
             self.fork_expiry(from, &mut info.meta)?;
+            // `durable_worlds = all`: every world durable from its fork
+            if self.setting(Setting::DurableWorlds) == durable::ALL {
+                info.meta.insert(durable::DURABLE.into(), serde_json::Value::Bool(true));
+            }
         }
         let rec = self.record(|| {
             let meta = serde_json::Value::Object(info.meta.clone()).to_string();
@@ -6090,9 +6168,9 @@ impl Core {
         let merged = match merged {
             Ok(m) => m,
             Err(e) => {
-                self.note_refusal(b, &e);
+                let slowed = self.note_refusal(b, &e);
                 attach::after_failed(self); // a conflict with Postgres: main takes its rows
-                return Err(e);
+                return Err(slowed.unwrap_or(e));
             }
         };
         let (n, pos, notes, kept) = match merged {

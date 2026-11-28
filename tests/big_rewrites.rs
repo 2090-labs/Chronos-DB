@@ -222,6 +222,22 @@ fn types_generated_columns_and_cluster_in_parts() {
     assert_eq!(n("select count(*) from t where twice = id * 2"), "6000");
     assert_eq!(sql(&db, "select twice from t where id = 4321"), [["8642"]]);
     db.verify().unwrap();
+    // a column whose default differs by row: each row gets its own, in parts
+    let before = spilled(&db);
+    sql(&db, "alter table t add column tag uuid default gen_random_uuid()");
+    assert!(spilled(&db) > before, "in parts");
+    assert_eq!(n("select count(distinct tag) from t"), "6000");
+    sql(&db, "create sequence t_no");
+    sql(&db, "alter table t add column no bigint default nextval('t_no')");
+    assert_eq!(n("select count(distinct no) from t"), "6000");
+    assert_eq!(n("select count(*) from t where no is null"), "0");
+    db.verify().unwrap();
+    // a value the column can't hold fails the ALTER, in parts as in one write (an insert's checks: 22003)
+    sql(&db, "create sequence t_big start 40000");
+    let (code, message, _) = fails(&db, "alter table t add column sm smallint default nextval('t_big')");
+    assert_eq!(code, "22003", "{message}");
+    assert_eq!(n("select count(*) from information_schema.columns where table_name = 't' and column_name = 'sm'"), "0");
+    db.verify().unwrap();
     // CLUSTER of a table without a key: its rows in the index's order, under new keys
     sql(&db, "create table c (id int, g int, body text)");
     sql(&db, "create index c_g on c (g, id)");

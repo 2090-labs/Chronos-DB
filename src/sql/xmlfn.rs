@@ -878,7 +878,14 @@ impl Doc {
                 Some(n) => serialize(n),
                 None => String::new(),
             },
-            // an attribute (and a namespace) is its value
+            // a namespace (an xmlns attribute: the attribute axis never selects one) as libxml dumps it,
+            // ` xmlns:foo="uri"` (xmlNsDumpOutput: the URI in double quotes, or single when it holds a double, as it is)
+            Ref::Attr(..) if self.name(r) == "xmlns" || self.name(r).starts_with("xmlns:") => {
+                let uri = self.string_value(r);
+                let q = if uri.contains('"') { '\'' } else { '"' };
+                format!(" {}={q}{uri}{q}", self.name(r))
+            }
+            // an attribute is its value
             Ref::Attr(..) => escape_text(&self.string_value(r)),
         }
     }

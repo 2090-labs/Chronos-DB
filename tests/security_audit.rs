@@ -1,6 +1,7 @@
 //! The security audit records privileged actions — agents and merge policies created, changed or
-//! dropped, tokens rotated, ALTER SYSTEM — since the server started, with who did each. It is
-//! readable only by the database's own user or an admin, through SHOW SECURITY AUDIT.
+//! dropped, tokens rotated, ALTER SYSTEM — and logins, with who did each. A database in a folder
+//! keeps it in `audit/`, across restarts, for `audit_retention`. It is readable only by the
+//! database's own user or an admin, through SHOW SECURITY AUDIT.
 
 use chronos::sql::{Session, run};
 use chronos::{AgentSpec, Can, Db, MAIN};
@@ -67,6 +68,101 @@ fn a_non_admin_agent_cannot_read_the_security_audit() {
     let mut s = Session::new(MAIN);
     s.agent = Some("bot".into());
     assert_eq!(s.run(&db, "show security audit", &[]).unwrap_err().code, "42501");
+}
+
+/// A fresh folder for a database.
+fn folder(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("chronos-secaudit-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+#[test]
+fn the_audit_survives_a_restart() {
+    let dir = folder("restart");
+    {
+        let db = Db::open(&dir).unwrap();
+        db.create_agent("bot", &AgentSpec::default()).unwrap();
+        db.record_login("bot", "postgres scram", Some("203.0.113.9".parse().unwrap()), false);
+    }
+    let db = Db::open(&dir).unwrap();
+    let t = trail(&db);
+    assert!(t.contains(&("create agent".into(), "bot".into())), "{t:?}");
+    let out = run(&db, MAIN, "show security audit", &[]).unwrap();
+    let failed = out[0].rows.iter().find(|r| r[2].to_text() == "login failed").expect("the failed login is kept");
+    assert_eq!(
+        (failed[1].to_text(), failed[4].to_text(), failed[5].to_text()),
+        ("bot".into(), "203.0.113.9".into(), "refused".into())
+    );
+    // SINCE: nothing from 2999 on; everything from a day ago
+    assert!(run(&db, MAIN, "show security audit since '2999-01-01'", &[]).unwrap()[0].rows.is_empty());
+    assert!(run(&db, MAIN, "show security audit since '-1 day' limit 1", &[]).unwrap()[0].rows.len() == 1);
+    // the files are there, one a month
+    assert!(
+        std::fs::read_dir(dir.join("audit"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".jsonl"))
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_retention_is_its_own_and_only_the_owner_shortens_it() {
+    let dir = folder("retention");
+    let db = Db::open(&dir).unwrap();
+    let shown = |db: &Db| run(db, MAIN, "show audit_retention", &[]).unwrap()[0].rows[0][0].to_text();
+    assert!(shown(&db).contains("365"), "{}", shown(&db));
+    // history_retention doesn't move it
+    run(&db, MAIN, "alter system set history_retention = '1 hour'", &[]).unwrap();
+    assert!(shown(&db).contains("365"));
+    // an admin agent may lengthen it, not shorten it
+    db.create_agent("boss", &AgentSpec { can: Some(vec![Can::Admin]), ..Default::default() }).unwrap();
+    let mut s = Session::new(MAIN);
+    s.agent = Some("boss".into());
+    s.run(&db, "alter system set audit_retention = '400 days'", &[]).unwrap();
+    assert_eq!(s.run(&db, "alter system set audit_retention = '1 day'", &[]).unwrap_err().code, "42501");
+    // the owner may, and that is recorded; a month wholly past it goes
+    std::fs::write(dir.join("audit/2000-01.jsonl"), "{\"at\":946684800000,\"action\":\"old\"}\n").unwrap();
+    run(&db, MAIN, "alter system set audit_retention = '30 days'", &[]).unwrap();
+    assert!(shown(&db).contains("30"), "{}", shown(&db));
+    assert!(!dir.join("audit/2000-01.jsonl").exists());
+    assert!(trail(&db).iter().any(|(a, t)| a == "alter system" && t.starts_with("audit_retention")));
+    // less than a day is refused; 0 is the default again
+    assert!(run(&db, MAIN, "alter system set audit_retention = '1 hour'", &[]).is_err());
+    run(&db, MAIN, "alter system set audit_retention = 0", &[]).unwrap();
+    assert!(shown(&db).contains("365"));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_audit_exports_and_goes_into_backups() {
+    let dir = folder("export");
+    let db = Db::open(&dir).unwrap();
+    db.create_agent("bot", &AgentSpec::default()).unwrap();
+    db.rotate_agent_token("bot").unwrap();
+    // read beside the open database, oldest first, as JSON lines
+    let lines = chronos::secaudit::export(&dir, None, 0).unwrap();
+    let actions: Vec<String> = lines
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["action"].as_str().unwrap().to_string())
+        .collect();
+    let (made, rotated) =
+        (actions.iter().position(|a| a == "create agent"), actions.iter().position(|a| a == "rotate token"));
+    assert!(made.is_some() && made < rotated, "{actions:?}");
+    assert!(chronos::secaudit::export(&dir, None, chronos::sql::moment("2999-01-01").unwrap()).unwrap().is_empty());
+    // a backup carries it, and the restored database reads it
+    let to = folder("export-backup");
+    db.backup(&to).unwrap();
+    let restored = folder("export-restored");
+    let again = Db::from_backup(&to, &restored, None).unwrap();
+    assert!(trail(&again).contains(&("rotate token".into(), "bot".into())));
+    drop((db, again));
+    for d in [dir, to, restored] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

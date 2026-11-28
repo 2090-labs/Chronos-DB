@@ -1149,6 +1149,34 @@ fn wrong_passwords_back_off_per_address() {
     assert!(refusal(connect(s.pg, "r3c_bo", Some("pw"))).1.contains("too many failed logins"), "the wait doubled");
 }
 
+/// Wrong passwords sent on 20 connections at once: a login counts as it begins, so no more than the free tries (and
+/// the one past them) reach the password check; the rest wait their turn, and by then the address must wait, its
+/// right password too. (That a role's count holds across addresses is backoff.rs's unit tests: here every login
+/// comes from one.)
+#[test]
+fn wrong_passwords_at_once_get_only_the_free_tries() {
+    let dir = folder("backoff_burst");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chronos"));
+    cmd.arg("serve").arg(dir.join("db")).args(["--token", "s3cret-s3cret-s3cret-s3cret", "--unsafe"]);
+    cmd.env("CHRONOS_LOGIN_FREE_TRIES", "10");
+    let s = common::serve(&mut cmd, true);
+    let s = Server { child: s.child, dir, pg: s.pg, http: s.http };
+    let token = Some("s3cret-s3cret-s3cret-s3cret");
+    connect(s.pg, "admin", token).unwrap().batch_execute("create role r3c_burst login password 'pw'").unwrap();
+    let port = s.pg;
+    let tries: Vec<_> =
+        (0..20).map(|_| std::thread::spawn(move || refusal(connect(port, "r3c_burst", Some("wrong"))))).collect();
+    let ends: Vec<(String, String)> = tries.into_iter().map(|t| t.join().unwrap()).collect();
+    let checked = ends.iter().filter(|e| **e == failed("r3c_burst")).count();
+    let waited = ends.iter().filter(|(c, m)| c == "28P01" && m.contains("too many failed logins")).count();
+    assert!(checked <= 11, "{checked} of 20 reached the password check: {ends:?}");
+    assert_eq!(checked + waited, 20, "{ends:?}");
+    // the right password waits too
+    let (code, message) = refusal(connect(s.pg, "r3c_burst", Some("pw")));
+    assert_eq!(code, "28P01");
+    assert!(message.contains("or for this role"), "{message}");
+}
+
 /// Passwords outside ASCII are kept as Postgres keeps them: after SASLprep (RFC 4013, as Postgres
 /// runs it), or as typed where SASLprep prohibits them. The verifier made here with the reference
 /// Postgres's salt is the one it made, and a role given each password logs in with libpq's SCRAM
@@ -1284,4 +1312,27 @@ fn hashing_with_many_iterations_stops_when_asked() {
     // the password, and the agents, are as they were
     connect(p, "r3c_slow", Some("x")).unwrap();
     assert!(admin.query("show agents", &[]).unwrap().is_empty());
+}
+
+/// Logins over the Postgres port go into the security audit: a failed one with its address, a good one too; the
+/// password never.
+#[test]
+fn logins_are_in_the_security_audit() {
+    let s = start(folder("audit"), &["--token", "s3cret-s3cret-s3cret-s3cret", "--unsafe"]);
+    assert!(connect(s.pg, "mallory", Some("guess-guess-guess-guess")).is_err());
+    let mut c = connect(s.pg, "owner", Some("s3cret-s3cret-s3cret-s3cret")).unwrap();
+    let rows = c.query("show security audit", &[]).unwrap();
+    let cell = |r: &postgres::Row, i: usize| r.get::<_, Option<String>>(i).unwrap_or_default();
+    let failed = rows.iter().find(|r| cell(r, 2) == "login failed" && cell(r, 1) == "mallory").expect("recorded");
+    assert_eq!(
+        (cell(failed, 3), cell(failed, 4), cell(failed, 5)),
+        ("postgres scram".into(), "127.0.0.1".into(), "refused".into())
+    );
+    assert!(rows.iter().any(|r| cell(r, 2) == "login" && cell(r, 1) == "owner" && cell(r, 5) == "ok"));
+    for r in &rows {
+        assert!(
+            (0..6).skip(1).all(|i| !cell(r, i).contains("guess") && !cell(r, i).contains("s3cret")),
+            "no secret is kept"
+        );
+    }
 }

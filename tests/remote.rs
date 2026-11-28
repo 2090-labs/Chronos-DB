@@ -443,6 +443,8 @@ fn sync_shipping_pauses_writes_while_the_remote_is_down() {
 
     fs::set_permissions(&bucket, fs::Permissions::from_mode(0o755)).unwrap();
     waiting.join().unwrap();
+    // at once, no wait: the upload that let the commit through cleared the failure with it (CHRONOS-346: it was
+    // cleared a moment later, under another lock, and a write in between was refused as if the remote were down)
     db.put("main", "after", "4").unwrap();
     drop(std::sync::Arc::into_inner(db).unwrap());
     let fresh = tmp("ship-down-fresh");

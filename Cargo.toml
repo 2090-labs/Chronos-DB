@@ -1,6 +1,6 @@
 [package]
 name = "chronos"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.90"
 description = "An embeddable database for AI agents: instant copy-on-write branches, merge, and fast search"
@@ -122,6 +122,11 @@ path = "tests/jepsen.rs"
 [[test]]
 name = "sim"
 path = "tests/sim.rs"
+
+# hours of mixed work, #[ignore]d: CHRONOS_SOAK_SECS=600 cargo test --release --test soak -- --ignored
+[[test]]
+name = "soak"
+path = "tests/soak.rs"
 
 [[test]]
 name = "fuzz"

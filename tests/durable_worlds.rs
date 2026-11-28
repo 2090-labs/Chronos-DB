@@ -340,3 +340,61 @@ fn resume_token_sees_merges_and_commits_into_the_world() {
     drop(db);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_world_held_for_review_is_made_durable() {
+    let (dir, crashed) = (tmp("held"), tmp("held-copy"));
+    let db = setup(&dir);
+    q(&db, "main", "create world w");
+    q(&db, "w", "insert into t values (3, 'three')"); // waits in w's batch
+    assert!(!db.durable("w").unwrap());
+    q(&db, "main", "propose merge world w");
+    assert!(db.durable("w").unwrap(), "a proposal may wait days: on disk while it waits");
+    copy_dir(&dir, &crashed); // kill -9 while it waits
+    drop(db);
+    let db = Db::open(&crashed).unwrap();
+    assert!(!db.world("w").unwrap().flagged, "every acknowledged write of a held world is on disk");
+    assert_eq!(text(&db, "w", "select v from t where id = 3"), ["three"]);
+    drop(db);
+    for d in [dir, crashed] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn durable_worlds_all_makes_every_new_world_durable() {
+    let (dir, crashed) = (tmp("all"), tmp("all-copy"));
+    let db = setup(&dir);
+    assert_eq!(text(&db, "main", "show durable_worlds"), ["held"], "the default");
+    q(&db, "main", "alter system set durable_worlds = all");
+    assert_eq!(text(&db, "main", "show durable_worlds"), ["all"]);
+    q(&db, "main", "create world w");
+    assert!(db.durable("w").unwrap(), "made durable when it is made");
+    q(&db, "w", "insert into t values (3, 'three')");
+    // a transaction's own fork is not a world anyone keeps: not made durable
+    q(&db, "main", "begin; insert into t values (4, 'four'); commit");
+    copy_dir(&dir, &crashed);
+    drop(db);
+    let db = Db::open(&crashed).unwrap();
+    assert_eq!(text(&db, "w", "select v from t where id = 3"), ["three"]);
+    assert!(!db.world("w").unwrap().flagged);
+    assert_eq!(text(&db, "main", "show durable_worlds"), ["all"], "kept in the folder");
+    drop(db);
+    for d in [dir, crashed] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn durable_worlds_off_keeps_a_held_world_plain() {
+    let dir = tmp("off");
+    let db = setup(&dir);
+    q(&db, "main", "alter system set durable_worlds = off");
+    q(&db, "main", "create world w");
+    q(&db, "w", "insert into t values (3, 'three')");
+    q(&db, "main", "propose merge world w");
+    assert!(!db.durable("w").unwrap(), "off: as before, only worlds made durable by hand");
+    assert!(run(&db, "main", "alter system set durable_worlds = sometimes", &[]).is_err());
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}

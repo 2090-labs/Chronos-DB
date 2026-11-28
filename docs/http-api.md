@@ -2,7 +2,7 @@
 
 `chronos serve <folder> [--listen 127.0.0.1:7070] [--token T] [--admin-token A] [--safe | --unsafe]`
 
-- **Requests:** every operation is `POST /v1/<op>` with a JSON body, and replies are JSON. `GET /v1/health` answers without auth. An agent's token (see `create_agent`) acts as that agent: reads anywhere, changes only what it's allowed to (403 otherwise; 429 when writing too fast, running `max_concurrent` requests, or past the database's `max_worlds`; 413 when a query passes its `max_memory_mb`); its worlds are its own, and a person merges them unless it may.
+- **Requests:** every operation is `POST /v1/<op>` with a JSON body, and replies are JSON. `GET /v1/health` answers without auth, `{"ok": true}`; with the server's or the admin token (or on a server with no token) it also gives `"version"`. An agent's token (see `create_agent`) acts as that agent: reads anywhere, changes only what it's allowed to (403 otherwise; 429 when writing too fast, running `max_concurrent` requests, or past the database's `max_worlds`; 413 when a query passes its `max_memory_mb`); its worlds are its own, and a person merges them unless it may.
 - **MCP:** `POST /mcp` serves the MCP tools as the agent whose token is sent (the guest under `--safe`); see [MCP over HTTP](reference/mcp.md#over-http-chronos-serve).
 - **Branch:** every operation takes `"branch"` (default `"main"`).
 - **Rows** go in and come out as JSON objects.
@@ -62,7 +62,7 @@ A merge conflict returns the rows involved:
 | `drop_agent` | `name` | `{ok}` |
 | `agents` |  | `{agents: [...]}` |
 | `audit` | `agent`, `limit` (100) | `{events: [{at, agent, world, action, rows}]}` |
-| `merge_outcomes` | `by` (`"policy"`; default by agent) | `{since, outcomes: [{agent, policy, worlds, on_rules, no_policy, approved, rejected, discarded, open, partly_merged, before_window, conflicts, stale_reads, check_refusals, holds, rules_rate}]}` (by policy: no `agent`); the database's own user only (the admin token), 403 for an agent's or the guest's; `since` null with no log. Columns as [`SHOW MERGE OUTCOMES`](sql.md#agents) |
+| `merge_outcomes` | `by` (`"policy"`; default by agent) | `{since, outcomes: [{agent, policy, worlds, on_rules, no_policy, approved, rejected, discarded, open, partly_merged, before_window, conflicts, stale_reads, check_refusals, holds, effects_discarded, refusals_capped, rules_rate}]}` (by policy: no `agent`); the database's own user only (the admin token), 403 for an agent's or the guest's; `since` null with no log. Columns as [`SHOW MERGE OUTCOMES`](sql.md#agents) |
 | `backup` | `to` (a new folder on the server) | `{files, bytes}` |
 | `verify` | | `{pages, bytes, log_records}` |
 | `checkpoint` | `branch`, `name` | `{ok, at}`; `restore` takes `checkpoint` instead of `at` |

@@ -803,6 +803,44 @@ fn old_binary_refuses_upgraded_folder() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Going back from an upgrade (docs/operations.md, "Upgrading and going back"): a copy of a folder taken before this
+/// release first checkpoints it (format 7, as 0.5.5 wrote it) still opens as it was once the original is format 8;
+/// and a manifest of a format newer than this release reads is refused with the message the docs quote, before any
+/// of the log is read, as 0.5.5 refuses format 8.
+#[test]
+fn a_backup_from_before_an_upgrade_opens_and_a_newer_format_is_refused() {
+    let dir = legacy_fixture("legacy-v055-kinds");
+    let before = tmp("v055-before-upgrade");
+    copy_dir(&dir, &before);
+    {
+        let db = Db::open(&dir).unwrap();
+        db.fork("main", "z").unwrap();
+        db.put("z", "u/9", "z").unwrap();
+        db.merge("z", Resolve::Fail).unwrap();
+    }
+    let manifest = fs::read(dir.join("manifest")).expect("the merge wrote a manifest first");
+    assert!(manifest.starts_with(b"SONOSMAN8"), "the upgraded folder is format 8");
+    // the copy from before: the rows as they were, none of the merge
+    {
+        let db = Db::open(&before).unwrap();
+        let rows = chronos::sql::run(&db, "main", "select id, v from t order by id", &[]).unwrap()[0].rows.len();
+        assert_eq!(rows, 5);
+        assert!(db.get("main", "u/9").unwrap().is_none());
+    }
+    // a format past this release's: refused by name, the folder left as it was
+    let mut newer = manifest.clone();
+    newer[8] = b'9';
+    let body = newer.len() - 4;
+    let crc = crc32fast::hash(&newer[..body]).to_le_bytes();
+    newer[body..].copy_from_slice(&crc);
+    fs::write(dir.join("manifest"), &newer).unwrap();
+    let e = Db::open(&dir).err().expect("a newer format is refused").to_string();
+    assert!(e.contains("is from a newer Chronos (format 9)"), "{e}");
+    assert_eq!(fs::read(dir.join("manifest")).unwrap(), newer, "nothing rewritten");
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&before).unwrap();
+}
+
 /// The tags of the records in every log segment of `dir`, in order.
 fn all_tags(dir: &Path) -> Vec<u8> {
     let mut segs: Vec<_> = fs::read_dir(dir)

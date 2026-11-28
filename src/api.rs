@@ -1,7 +1,8 @@
 //! `chronos serve <folder>`: the database over HTTP, for any language (TypeScript and Python clients
 //! in `clients/`). Every operation is `POST /v1/<op>` with a JSON body and a JSON reply; rows go in
-//! and come out as JSON objects. `GET /v1/health` answers without auth; `GET /metrics` gives
-//! Prometheus the database's metrics (see `chronos::metrics`), with the server's token if it has one.
+//! and come out as JSON objects. `GET /v1/health` answers without auth (its version only to the server's or
+//! admin token); `GET /metrics` gives Prometheus the database's metrics (see `chronos::metrics`), with the
+//! server's token if it has one.
 //!
 //! Errors are `{"error": "...how to fix it..."}` with a status: 400 bad input, 404 no such branch
 //! or row, 409 conflicts (merge conflicts come back as data), 500 storage.
@@ -22,6 +23,9 @@ use std::net::TcpListener;
 use std::sync::Arc;
 
 const MAX_BODY: usize = 32 << 20;
+/// The largest body a request that needs no token may send (`/v1/health`, `/metrics`): they take none, and a
+/// client that isn't known mustn't make the server read 32 MB.
+const MAX_UNAUTH_BODY: usize = 64 << 10;
 /// The largest `POST /mcp` body: a tool call's arguments, never a bulk load (that's `/v1/batch` or SQL's COPY).
 const MAX_MCP_BODY: usize = 8 << 20;
 
@@ -88,7 +92,12 @@ pub fn serve(db: &Arc<Db>, listen: &str, auth: &crate::Auth, tls: Option<Arc<Ser
         "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{}",
         if tls.is_some() { "Strict-Transport-Security: max-age=31536000\r\n" } else { "" }
     );
-    http::serve(&l, tls, MAX_BODY, &headers, &|req| admit(db, auth, req).map_err(|e| reply(Err(e))), &|req, who| {
+    let admitted = |req: &http::Request| {
+        let who = admit(db, auth, req).map_err(|e| reply(Err(e)))?;
+        limit(req, &who)?;
+        Ok(who)
+    };
+    http::serve(&l, tls, MAX_BODY, &headers, &admitted, &|req, who| {
         if req.path == "/mcp" {
             return mcp(db, auth, req, who);
         }
@@ -125,6 +134,11 @@ fn admit(db: &Db, auth: &crate::Auth, req: &http::Request) -> Result<Who, Fail> 
     if req.header("Content-Length").is_some_and(|n| n != "0") && !json_body {
         return Err(fail(415, "send the body with Content-Type: application/json"));
     }
+    // (from the header, before the body is read: they take no body, nor any token)
+    let len = req.header("Content-Length").and_then(|n| n.trim().parse::<usize>().ok());
+    if matches!(req.path.as_str(), "/v1/health" | "/metrics") && len.is_some_and(|n| n > MAX_UNAUTH_BODY) {
+        return Err(fail(413, format!("{} takes no body (at most {} KB)", req.path, MAX_UNAUTH_BODY >> 10)));
+    }
     if req.path == "/v1/health" {
         return Ok((None, false));
     }
@@ -138,11 +152,18 @@ fn admit(db: &Db, auth: &crate::Auth, req: &http::Request) -> Result<Who, Fail> 
     // agent's token acts as that agent, with what it may do checked (see `chronos::agents`)
     let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer "));
     // an address that sent too many wrong tokens waits before its next try (see `backoff`)
-    if bearer.is_some()
-        && let Some(left) = crate::backoff::wait(req.peer)
-    {
-        let secs = left.as_secs_f64().ceil() as u64;
-        return Err(fail(429, format!("too many wrong tokens from this address: try again in {secs} s")));
+    // (counted from now, so many requests sent at once don't each get a free try; a token names nobody until it
+    // matches, so only the address is counted)
+    let mut attempt = None;
+    if bearer.is_some() {
+        match crate::backoff::begin(req.peer, None) {
+            Ok(a) => attempt = Some(a),
+            Err(left) => {
+                let secs = left.as_secs_f64().ceil() as u64;
+                db.record_login("", "http token, waiting after wrong tokens", req.peer, false);
+                return Err(fail(429, format!("too many wrong tokens from this address: try again in {secs} s")));
+            }
+        }
     }
     let admin = bearer.is_some_and(|b| auth.admin.as_deref().is_some_and(|a| crate::same_secret(b, a)));
     let agent = match (bearer, token) {
@@ -160,14 +181,47 @@ fn admit(db: &Db, auth: &crate::Auth, req: &http::Request) -> Result<Who, Fail> 
                 Some(a.name)
             }
             Err(_) => {
-                crate::backoff::failed(req.peer);
+                crate::backoff::failed(&mut attempt);
+                // (the security audit: a wrong token names nobody, so the address alone, never the token)
+                db.record_login("", "http token", req.peer, false);
                 return Err(fail(401, "wrong token: send Authorization: Bearer <server or agent token>"));
             }
         },
         (None, Some(_)) => return Err(fail(401, "missing token: send Authorization: Bearer <token>")),
         (None, None) => None,
     };
+    // the admin token's every use is in the security audit (an agent's or the server's token, a request among many,
+    // is not: see `secaudit`)
+    if admin {
+        db.record_login("", "http admin token", req.peer, true);
+    }
     Ok((agent, admin))
+}
+
+/// After `admit`: a request on a slot kept for the admin that doesn't send the admin token is refused (503), as one
+/// past the connections' cap (see `http::RESERVE`); and one past its token's rate (or its address's, for a request
+/// with no token) waits, 429 with `Retry-After` (see `rate`).
+fn limit(req: &http::Request, (agent, admin): &Who) -> Result<(), http::Response> {
+    let json = |status, error: &str, headers: String| http::Response {
+        status,
+        content_type: "application/json",
+        body: json!({ "error": error }).to_string().into_bytes(),
+        headers,
+    };
+    if http::reserved() && !admin {
+        return Err(json(503, "too many connections", String::new()));
+    }
+    // a name for the token, never the token: agents by name, the admin's and the server's apart, and with no token
+    // the client's address (a load balancer's health checks count as their address's, not the owner's)
+    let who = match (agent, admin, req.header("Authorization")) {
+        (_, true, _) => "admin".to_string(),
+        (Some(a), _, _) => format!("agent:{a}"),
+        (None, _, Some(_)) => "server".to_string(),
+        (None, _, None) => format!("address:{}", req.peer.map_or("?".into(), |p| p.to_string())),
+    };
+    crate::rate::request(&who, req.peer).map_err(|secs| {
+        json(429, &format!("too many requests: try again in {secs} s"), format!("Retry-After: {secs}\r\n"))
+    })
 }
 
 /// A Host header naming this machine: localhost, 127.x.x.x or [::1], with or without a port.
@@ -188,7 +242,14 @@ fn loopback_host(h: &str) -> bool {
 fn handle(db: &Db, auth: &crate::Auth, req: &http::Request, (agent, admin): Who) -> Result<Value, Fail> {
     let path = req.path.as_str();
     if path == "/v1/health" {
-        return Ok(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }));
+        // the exact version only to a caller with the server's or the admin token (or to anyone, with no server token:
+        // then only this machine may call); a balancer's or a scanner's check gets the answer alone
+        let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer "));
+        let known = |t: &Option<String>| t.as_deref().zip(bearer).is_some_and(|(t, b)| crate::same_secret(b, t));
+        if auth.token.is_none() || known(&auth.token) || known(&auth.admin) {
+            return Ok(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }));
+        }
+        return Ok(json!({ "ok": true }));
     }
     // the guest's rights, unless an agent's token or the admin token was sent (see `crate::Mode`)
     let agent = if agent.is_none() && auth.guest(admin) { Some(chronos::GUEST.to_string()) } else { agent };
@@ -965,7 +1026,7 @@ fn call_op(db: &Db, op: &str, a: &Value) -> Result<Value, Fail> {
                         "rejected": o.rejected, "discarded": o.discarded, "open": o.open,
                         "partly_merged": o.partly_merged, "before_window": o.before_window, "conflicts": o.conflicts,
                         "stale_reads": o.stale_reads, "check_refusals": o.check_refusals, "holds": o.holds,
-                        "effects_discarded": o.effects_discarded,
+                        "effects_discarded": o.effects_discarded, "refusals_capped": o.refusals_capped,
                         "rules_rate": o.rules_rate(),
                     });
                     let name = (!o.name.is_empty()).then(|| o.name.clone());
@@ -1458,6 +1519,73 @@ fn call_op(db: &Db, op: &str, a: &Value) -> Result<Value, Fail> {
                  simulate or replay"
             ),
         )),
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::{admit, handle, limit};
+    use crate::http::Request;
+
+    /// A health check gives the exact version only to a caller with the server's or the admin token.
+    #[test]
+    fn health_gives_its_version_only_to_a_known_token() {
+        let db = chronos::Db::new();
+        let mut a = auth();
+        a.admin = Some("adm".into());
+        let health = |h: &[(&str, &str)], a: &crate::Auth| {
+            let r = handle(&db, a, &Request::of("GET", "/v1/health", h, FAR), (None, false)).ok().unwrap();
+            assert_eq!(r["ok"], true);
+            r["version"].as_str().map(String::from)
+        };
+        assert_eq!(health(&[], &a), None, "no token: no version");
+        assert_eq!(health(&[("Authorization", "Bearer nope")], &a), None, "a wrong token: no version");
+        let v = Some(env!("CARGO_PKG_VERSION").to_string());
+        assert_eq!(health(&[("Authorization", "Bearer tok")], &a), v);
+        assert_eq!(health(&[("Authorization", "Bearer adm")], &a), v);
+        let local = crate::Auth { token: None, ..auth() };
+        assert_eq!(health(&[], &local), v, "no server token: only this machine may call, so it is told");
+    }
+
+    fn auth() -> crate::Auth {
+        crate::Auth { token: Some("tok".into()), admin: None, mode: crate::Mode::Default, studio_api: false }
+    }
+
+    const FAR: Option<std::net::IpAddr> = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)));
+
+    /// `/v1/health` and `/metrics` take no token, so no big body either: refused from the header (the body is never
+    /// read); a token's request may still send 32 MB, and a health check with no body is as it was.
+    #[test]
+    fn a_request_with_no_token_sends_no_big_body() {
+        let db = chronos::Db::new();
+        let json = ("Content-Type", "application/json");
+        for path in ["/v1/health", "/metrics"] {
+            let big = Request::of("GET", path, &[json, ("Content-Length", "1048576")], FAR);
+            assert_eq!(admit(&db, &auth(), &big).err().map(|f| f.0), Some(413), "{path}");
+        }
+        assert!(admit(&db, &auth(), &Request::of("GET", "/v1/health", &[], FAR)).is_ok());
+        let ten = (10 << 20).to_string();
+        let sql = Request::of(
+            "POST",
+            "/v1/sql",
+            &[json, ("Content-Length", ten.as_str()), ("Authorization", "Bearer tok")],
+            FAR,
+        );
+        assert!(admit(&db, &auth(), &sql).is_ok(), "a token's 10 MB request is admitted");
+    }
+
+    /// A token past its rate gets 429 with Retry-After; another token, and a client on this machine, are not held.
+    #[test]
+    fn a_token_past_its_rate_waits() {
+        let req = |peer| Request::of("POST", "/v1/sql", &[("Authorization", "Bearer x")], peer);
+        let agent = |name: &str| (Some(name.to_string()), false);
+        let r = req(FAR);
+        let refused = (0..1000).find_map(|_| limit(&r, &agent("limits-test-a")).err()).expect("refused past the rate");
+        assert_eq!(refused.status, 429);
+        assert!(refused.headers.starts_with("Retry-After: "), "{}", refused.headers);
+        assert!(limit(&r, &agent("limits-test-b")).is_ok(), "another token has its own");
+        let local = req(Some(std::net::Ipv4Addr::LOCALHOST.into()));
+        assert!((0..1000).all(|_| limit(&local, &agent("limits-test-a")).is_ok()), "loopback isn't limited");
     }
 }
 

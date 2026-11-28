@@ -206,8 +206,22 @@ fn split_url(url: &str) -> Result<(bool, String, String, u16, String), String> {
     Ok((tls, host, sni, port, path.to_string()))
 }
 
+/// Whether `url` may be called: https, or plain http to this machine only (a test or a local API). The API key (and
+/// the device flow's answer, which carries a new one) would cross the network in clear otherwise.
+fn plain_http_refused(url: &str) -> Result<(), String> {
+    let (tls, _, sni, _, _) = split_url(url)?;
+    let local = sni.eq_ignore_ascii_case("localhost") || sni.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
+    if tls || local {
+        return Ok(());
+    }
+    Err(format!(
+        "{url}: plain http would send the API key in clear; use https (CHRONOS_CLOUD_API may be http:// only for localhost)"
+    ))
+}
+
 /// Sends one request and returns the status and body.
 fn send(method: &str, url: &str, key: Option<&str>, body: Option<&Value>) -> io::Result<(u16, Vec<u8>)> {
+    plain_http_refused(url).map_err(io::Error::other)?;
     let (tls, host, sni, port, path) = split_url(url).map_err(io::Error::other)?;
     let addr = format!("{host}:{port}");
     let tcp = pgclient::connect_tcp(&addr, 10)?;
@@ -324,6 +338,7 @@ impl Api {
     /// The answer's status and JSON body (Null if empty); Err only when the API couldn't be reached.
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
         let url = format!("{}{path}", self.base);
+        plain_http_refused(&url)?;
         let (status, raw) = send(method, &url, self.key.as_deref(), body).map_err(|e| {
             // a read timeout is WouldBlock on macOS ("Resource temporarily unavailable") and TimedOut on Linux
             let e = match e.kind() {
@@ -1069,6 +1084,17 @@ mod tests {
         );
         assert_eq!(split_url("https://[::1]/v").unwrap(), (true, "[::1]".into(), "::1".into(), 443, "/v".into()));
         assert!(split_url("ftp://x").is_err());
+    }
+
+    #[test]
+    fn plain_http_only_to_this_machine() {
+        let ok = ["https://chronos.2090.tech/v1", "http://127.0.0.1:8080/v1", "http://localhost/v", "http://[::1]:9/v"];
+        for ok in ok {
+            assert!(plain_http_refused(ok).is_ok(), "{ok}");
+        }
+        for no in ["http://chronos.2090.tech/v1", "http://10.0.0.5:8080/v1", "http://[2001:db8::1]/v"] {
+            assert!(plain_http_refused(no).unwrap_err().contains("in clear"), "{no}");
+        }
     }
 
     #[test]

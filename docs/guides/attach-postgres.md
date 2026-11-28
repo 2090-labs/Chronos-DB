@@ -339,6 +339,15 @@ merge into main runs meanwhile). Each of main's rows is compared with Postgres's
 rows Postgres has that main hasn't are read whole; main takes the differences in one change. Open worlds see main
 move: a row a world changed that Postgres changed too is a conflict at its merge, settled as any.
 
+**On the timer, unwritten tables are skipped.** `serve --refresh-every` first asks Postgres's statistics
+(`pg_stat_user_tables`, summed over a partitioned table's partitions) which attached tables had rows inserted,
+updated or deleted, or a new file (a truncate), since the last refresh, and doesn't read the rows of the rest; their
+columns are still checked, and the answer lists them (`unread`). The statistics are read before the refresh's
+snapshot, so every write they count is in it, but Postgres counts a write about a second after its commit (up to a
+minute on a busy server): a write that close to a timer refresh waits for the next one. So `chronos refresh` and
+`/v1/refresh`, which you ask for after a change, read every table, and the timer reads every table at least once an
+hour, after a restart, and whenever `track_counts` is off. MySQL, MariaDB and MongoDB are read whole each time.
+
 - **Columns added in Postgres** (`ALTER TABLE ... ADD COLUMN`, as a migration does) are added to main's table first,
   with Postgres's type and default; main's rows then take their values in the same refresh, and the column is made
   `NOT NULL` if Postgres has it. A default worked out per row (`gen_random_uuid()`, `random()`), which Chronos won't

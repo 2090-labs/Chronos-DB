@@ -13,7 +13,7 @@ mydb/
 ```
 
 - **Opening:** it loads the manifest, replays the log after it, and reads pages only when needed.
-- **Torn tails:** a torn write at the end of the log (from a crash) is dropped. Corruption anywhere else refuses to open rather than guessing.
+- **Torn tails:** a torn write at the end of the log (from a crash) is dropped. A damaged manifest or log record anywhere else refuses to open rather than guessing. A damaged page doesn't stop it opening, but every read that reaches it fails: see [When a page is corrupt](#when-a-page-is-corrupt).
 
 ## Checkpoints
 
@@ -76,6 +76,7 @@ Chronos is one process that writes one database. There is no replica that follow
 - **Postgres** requires TLS on every connection. psql's default (`sslmode=prefer`) uses it; use `sslmode=verify-full` with `sslrootcert` to check the certificate too. A client that won't use TLS is refused.
 - **Files:** PEM, the certificate chain first, then the key (PKCS#8, PKCS#1 or SEC1). TLS 1.2 and 1.3.
 - **Still needs a token** on any address other than loopback: TLS protects the token, it doesn't replace it.
+- **Client certificates:** `--tls-client-ca ca.pem` (`CHRONOS_TLS_CLIENT_CA`) and `--tls-client-cert optional|require` (`CHRONOS_TLS_CLIENT_CERT`; a CA alone means `optional`) verify clients' certificates on both ports; on the Postgres port one whose CN is the user logs it in with no password. See [security](security.md#client-certificates-postgres-port).
 - **Certificate changes** take a restart.
 - **The Docker image** (`Dockerfile`) serves TLS by default: mount the files and set `CHRONOS_TLS_CERT` and `CHRONOS_TLS_KEY` (`-v "$PWD/certs:/certs:ro" -e CHRONOS_TLS_CERT=/certs/cert.pem -e CHRONOS_TLS_KEY=/certs/key.pem`). Started without them it exits, refusing to listen on `0.0.0.0` in plain text. To run it without TLS, publish the ports on the host's loopback only and say so: `docker run ... -p 127.0.0.1:5432:5432 -p 127.0.0.1:7070:7070 chronos serve /data --pg 0.0.0.0:5432 --listen 0.0.0.0:7070 --insecure-no-tls`.
 
@@ -192,14 +193,57 @@ What the database has done since it opened: each kind of operation's count and l
 
 - **While it runs:** `BACKUP DATABASE TO '/backups/db-1'` in SQL, the `backup` HTTP op, or `chronos mydb backup /backups/db-1` from the shell when nothing else has the folder open.
   - The backup is a database folder, consistent as of the moment it started: every write before then, none after. Worlds come with their unmerged work.
-  - History comes too: a restored database can time travel as far back as the original could.
+  - History comes too: a restored database can time travel as far back as the original could. So does the security audit (`audit/`).
   - It goes into a new or empty folder and is renamed into place at the end, so a failed backup never looks like one.
   - Writers keep going while it copies. Checkpoints wait for it, and writers wait once the log passes 256 MB, so very large copies can stall writes.
   - Each backup is a full copy.
 - **Restoring:** `chronos restore /backups/db-1 newdb` copies a backup into a new folder, opens it and verifies it (`Db::from_backup`). The backup is only read. Any closed database folder works as a backup too. With an [anchor](#rollback-detection-anchor), open the restored folder once with `--anchor-reset`.
-- **Verifying:** `VERIFY DATABASE`, `verify` in the shell, or the `verify` HTTP op. It reads every page any world, reader or kept history needs, checks each against its hash, and checks every log record against its checksum. An error names what is missing or corrupt.
+- **Verifying:** `chronos verify <folder>` (the folder closed), `VERIFY DATABASE`, `verify` in the shell, or the `verify` HTTP op. It reads every page any world, reader or kept history needs, checks each against its hash, and checks every log record against its checksum. An error names what is missing or corrupt.
 - **Who may:** backups and verification are admin-only for agents, and MCP's safe mode doesn't allow them.
 - **Cloud-backed:** the bucket is the backup. It holds the database as of the last checkpoint, so versioned buckets give you point-in-time copies. `BACKUP` refuses a cloud-backed database.
+
+## When a page is corrupt
+
+`verify` names a page that is missing or fails its hash (a disk error, a bad copy). Chronos never repairs one in place.
+
+1. Stop whatever has the folder open, and copy the folder somewhere safe, as it is.
+2. If you have a backup from before the damage, restore it (`chronos restore`): that is the only way to get every row back.
+3. Otherwise salvage what can still be read: `chronos verify mydb --salvage mydb-salvaged`. It copies the folder, reads
+   every world's rows round the pages that can't be read, and writes them into the new folder, world by world (their
+   metadata too; not their owners). It prints each world's rows and the key ranges lost (`lost: the keys after
+   t/1200, up to t/1340`), and exits with status 1 if anything was lost. The damaged folder is only read. An
+   encrypted folder needs its key (`CHRONOS_KEY`), and the salvaged one is encrypted with it.
+4. Check the salvaged folder before using it: `chronos verify mydb-salvaged`, and `SELECT count(*)` the tables you
+   know. A lost range can hold a table's schema row or its index entries as well as rows.
+
+Salvage can't read round a damaged manifest or log record (the database doesn't open at all): restore a backup. It
+holds every world's readable rows in memory at once. A scrub that re-reads pages in the background isn't built yet:
+run `chronos verify` (or `VERIFY DATABASE`) on a schedule.
+
+## Upgrading and going back
+
+A newer Chronos opens every older folder. An older one refuses a folder a newer one has written in a format it doesn't read, `<folder>/manifest is from a newer Chronos (format 8)`, before it reads any of the log, so it never misreads one. There is no in-place downgrade.
+
+| Data format | Written by | What changed |
+|---|---|---|
+| 7 | 0.1.0 to 0.5.5 | (7: `Op::Bulk` notes for big statements; 6, 5, 4 and 3 came before 0.1.0 and are still read) |
+| 8 | 0.6.0 and later | merges logged as `Op::Applied` records |
+
+A folder moves to format 8 at its first checkpoint or merge under 0.6.0 or later, which is soon after it opens.
+
+**Before an upgrade that changes the format** (0.5.x to 0.6.x), or any upgrade you may want to undo:
+
+1. Stop the server, or take a backup while it runs: `BACKUP DATABASE TO '/backups/before-0.6'` (or `chronos mydb backup /backups/before-0.6` with nothing else holding the folder open). A copy of the closed folder works too. A cloud-backed database: keep a version of the bucket (a versioned bucket, or a copy of its objects) from before.
+2. Upgrade replicas before the primary: a replica that can't read what its primary ships stops.
+3. Start the new release on the folder.
+
+**Going back:**
+
+1. Stop the new release.
+2. Restore the backup with the old release: `chronos restore /backups/before-0.6 mydb-restored` (an empty or new folder; the backup is only read), then start the old release on `mydb-restored`. With an [anchor](#rollback-detection-anchor), open it once with `--anchor-reset`.
+3. Writes made since the backup are not in it. To keep them, read them out of the upgraded folder with the new release first (`pg_dump` over the Postgres port, or `COPY ... TO`), and load them into the restored one.
+
+Starting the old release on the upgraded folder itself only gives the "newer Chronos" refusal: nothing is changed, so the folder can still be opened by the new release.
 
 ## Migrations
 
@@ -223,6 +267,30 @@ CHRONOS_TOKEN=$GLOBEX_TOKEN CHRONOS_KEY_FILE=/secrets/globex chronos serve /data
 - **An agent's token only works in its own tenant:** agents are rows in that tenant's database.
 - **One process can't starve another's cache.** Each opens its folder alone; a second process on the same folder is refused.
 - Routing many tenants through one process (one port, a tenant per path or database name) comes with the hosted service. Until then, a reverse proxy maps names to ports.
+
+## Behind a connection pooler
+
+The world a connection works in is session state, as `search_path` is. A pooler hands a server connection to many
+clients, so a world one client switched to must not reach the next:
+
+- **Session mode** (PgBouncer's `pool_mode = session`): the client keeps the connection until it leaves, and the
+  pooler sends its `server_reset_query` between clients. Keep it `DISCARD ALL` (PgBouncer's default): it puts the
+  connection back in the world it logged in to, with its settings, prepared statements and temporary tables.
+- **Transaction mode** (`pool_mode = transaction`, Supavisor and RDS Proxy by default): every transaction may go
+  out on another connection, and no reset runs between them. Name the world in each transaction:
+
+  ```sql
+  begin;
+  set local chronos.world = 'agent_7';   -- first, before anything reads or writes
+  update orders set status = 'shipped' where id = 42;
+  commit;                                -- the connection is back in its own world
+  ```
+
+  The transaction runs in that world, with the same checks as `SWITCH WORLD` (CONNECT on it; an agent must be
+  allowed to read it), and ends there. After a statement has read or written, it is refused (25001); outside a
+  transaction it warns and does nothing, as any `SET LOCAL`. Never use `SWITCH WORLD` or a plain `SET
+  chronos.world` in transaction mode: they last past the transaction, on a connection someone else gets next.
+- **One pool per world** also works in any mode: put the world in the connection string's database name.
 
 ## Limits worth knowing
 

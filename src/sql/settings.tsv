@@ -106,7 +106,6 @@ enable_tidscan	on		Query Tuning / Planner Method Configuration	Enables the plann
 escape_string_warning	on		Version and Platform Compatibility / Previous PostgreSQL Versions	Warn about backslash escapes in ordinary string literals.		user	bool				on
 event_source	PostgreSQL		Reporting and Logging / Where to Log	Sets the application name used to identify PostgreSQL messages in the event log.		postmaster	string				PostgreSQL
 exit_on_error	off		Error Handling	Terminate session on any error.		user	bool				off
-extension_destdir			File Locations	Path to prepend for extension loading.	This directory is prepended to paths when loading extensions (control and SQL files), and to the '$libdir' directive when loading modules that back functions. The location is made configurable to allow build-time testing of extensions that do not have been installed to their proper location yet.	superuser	string				
 external_pid_file			File Locations	Writes the postmaster PID to the specified file.		postmaster	string				
 extra_float_digits	1		Client Connection Defaults / Locale and Formatting	Sets the number of digits displayed for floating-point values.	This affects real, double precision, and geometric data types. A zero or negative parameter value is added to the standard number of digits (FLT_DIG or DBL_DIG as appropriate). Any value greater than zero selects precise output mode.	user	integer	-15	3		1
 file_extend_method	posix_fallocate		Resource Usage / Disk	Selects the method used for extending data files.		sighup	enum			{posix_fallocate,write_zeros}	posix_fallocate

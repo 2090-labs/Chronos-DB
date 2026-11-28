@@ -32,6 +32,18 @@ pub(super) enum Redo {
     Convert { i: usize, ty: Type, mods: TypeMods, via: Vec<Type>, using: Option<Expr>, proc: bool, widens: bool },
     /// a generated column added: every row written again with its value
     Generate,
+    /// a column added with a default that differs by row (the column with id `id`): every row written again with a
+    /// value of its own, worked out for it as Postgres does
+    Fill { id: u32, how: Fill },
+}
+
+/// How a column added to a table with rows gets each row's value when its default differs by row (see `Exec::fill`).
+#[derive(Debug)]
+pub(super) enum Fill {
+    /// gen_random_uuid(), uuid_generate_v1(), clock_timestamp(): `Auto::value`
+    Auto(super::Auto),
+    /// any other default that differs by row (random(), nextval('s'), a function of the user's), of the column's type
+    Expr(Expr, Type),
 }
 
 /// Whether ALTER TABLE or CLUSTER may rewrite table `t` in parts: one on its own (no partitions, parents or
@@ -186,6 +198,14 @@ impl<'a, 'v> Rewriter<'a, 'v> {
 }
 
 impl Exec<'_> {
+    /// One row's value of a column added with a default that differs by row (see `Fill`).
+    pub(super) fn fill(&self, how: &Fill) -> Result<Value> {
+        match how {
+            Fill::Auto(a) => Ok(a.value()),
+            Fill::Expr(e, ty) => coerce(self.constant(e)?, *ty),
+        }
+    }
+
     /// Whether ALTER TABLE is working out changes to table `table` for `alter_big`, which does what they do to its
     /// rows itself (see `Redo`).
     pub(super) fn big_alter(&self, table: &str) -> bool {
@@ -193,7 +213,7 @@ impl Exec<'_> {
     }
 
     /// ALTER TABLE `table` with one change that rewrites every row (ADD PRIMARY KEY, ALTER COLUMN ... TYPE, ADD COLUMN
-    /// of a generated column), on a big table, in parts (see the module's comment), and the statement's SET TABLESPACE
+    /// of a generated column or with a default that differs by row), on a big table, in parts (see the module's comment), and the statement's SET TABLESPACE
     /// `space` if it has one (written with them: see `tablespace::set_after`). None: not such a change, or not a table
     /// this does (it's done as any ALTER TABLE then).
     pub(super) fn alter_big(
@@ -206,7 +226,13 @@ impl Exec<'_> {
         let [change] = changes else { return Ok(None) };
         let rewrites = match change {
             Alter::AddPrimaryKey(..) | Alter::SetType(..) => true,
-            Alter::AddColumn(d, _) => d.generated.is_some() && !d.primary,
+            // a generated column, or one whose default differs by row (each row there gets its own: `Redo::Fill`)
+            Alter::AddColumn(d, _) => {
+                !d.primary
+                    && (d.generated.is_some()
+                        || matches!(d.auto, Some(Auto::Uuid | Auto::UuidV1 | Auto::Clock))
+                        || d.default.as_ref().is_some_and(|(e, _)| each_row_differs(e)))
+            }
             _ => false,
         };
         // (a statement of a function or a trigger, or inside another's write, joins that write)
@@ -268,7 +294,7 @@ impl Exec<'_> {
         let rekey = match redo {
             Redo::Rekey { .. } => true,
             Redo::Convert { i, ty, .. } => after.key == Some(*i) && before.cols[*i].ty != *ty,
-            Redo::Generate => false,
+            Redo::Generate | Redo::Fill { .. } => false,
         };
         let mut w = Rewriter::new(self.db, v, before, after, rekey)?;
         let prefix = format!("{}/", before.name);
@@ -301,6 +327,16 @@ impl Exec<'_> {
                     // (read through the new layout, so the new column is null)
                     let mut vals = decode_raw(after, id, raw, None)?;
                     generate(after, &mut vals)?;
+                    w.row(k, k.to_string(), Some(pack(&vals, after.layout())))?;
+                }
+                Redo::Fill { id: col, how } => {
+                    // (read through the new layout, so the new column is null; generated columns made from it after)
+                    let mut vals = decode_raw(after, id, raw, None)?;
+                    if let Some(i) = after.cols.iter().position(|c| c.id == *col) {
+                        vals[i] = self.fill(how)?;
+                    }
+                    // (held to the column as an insert's value is, generated columns made from it: see `check_not_null`)
+                    check_not_null(after, &mut vals)?;
                     w.row(k, k.to_string(), Some(pack(&vals, after.layout())))?;
                 }
                 Redo::Convert { i, ty, mods, via, using, proc, widens } => {
@@ -359,7 +395,7 @@ impl Exec<'_> {
         let (pkey, names, at) = match redo {
             Redo::Rekey { at, names } => (after.pkey_name(), names.clone(), at.clone()),
             Redo::Convert { i, .. } => (after.pkey_name(), after.cols[*i].name.clone(), vec![*i]),
-            Redo::Generate => (String::new(), String::new(), vec![]),
+            Redo::Generate | Redo::Fill { .. } => (String::new(), String::new(), vec![]),
         };
         // two rows taking one key: as Postgres's index build says it, with the value they share
         let clash = |key: &str, holders: &[String]| -> SqlError {

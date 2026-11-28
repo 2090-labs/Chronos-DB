@@ -532,3 +532,42 @@ fn its_own_increment_rebases_from_the_committed_definition() {
     assert_eq!(q(&db, &mut a, "select nextval('s')"), ["111"]);
     q(&db, &mut a, "commit");
 }
+
+/// The counter is the database's, not a world's (docs/sql.md, "Across worlds"): numbers taken in two forks never
+/// collide, a discarded fork's numbers stay used (main has a gap), and `setval` in a world moves it for main too.
+#[test]
+fn worlds_share_the_counter_through_fork_discard_merge_and_setval() {
+    let db = Db::new();
+    let mut m = Session::new(MAIN);
+    q(&db, &mut m, "create sequence n");
+    q(&db, &mut m, "create table t (id bigint primary key default nextval('n'), who text)");
+    q(&db, &mut m, "create world a");
+    q(&db, &mut m, "create world b");
+    let mut a = Session::new("a");
+    let mut b = Session::new("b");
+    q(&db, &mut a, "insert into t (who) values ('a'), ('a')");
+    q(&db, &mut b, "insert into t (who) values ('b'), ('b')");
+    // (numbers, not exact values: a write may reserve a few at once)
+    let ids = |s: &mut Session, w: &str| -> Vec<i64> {
+        q(&db, s, &format!("select id from t where who = '{w}' order by id"))
+            .iter()
+            .map(|v| v.parse().unwrap())
+            .collect()
+    };
+    let (in_a, in_b) = (ids(&mut a, "a"), ids(&mut b, "b"));
+    assert_eq!((in_a.len(), in_b.len()), (2, 2));
+    assert!(in_a.iter().all(|x| !in_b.contains(x)), "distinct across worlds: {in_a:?} {in_b:?}");
+    // a's numbers stay used once it's gone; b merges without a collision
+    q(&db, &mut m, "drop world a");
+    q(&db, &mut m, "merge world b");
+    let in_main: Vec<i64> = q(&db, &mut m, "select id from t order by id").iter().map(|v| v.parse().unwrap()).collect();
+    assert_eq!(in_main, in_b, "main has b's rows, and a gap where a's were");
+    let next: i64 = q(&db, &mut m, "select nextval('n')")[0].parse().unwrap();
+    assert!(in_a.iter().chain(&in_b).all(|&x| next > x), "the dropped world's numbers aren't handed out again: {next}");
+    // setval in a world moves the counter for main, without writing main's rows
+    q(&db, &mut m, "create world c");
+    let mut c = Session::new("c");
+    q(&db, &mut c, "select setval('n', 100)");
+    assert_eq!(q(&db, &mut m, "select nextval('n')"), ["101"]);
+    assert_eq!(q(&db, &mut m, "select count(*) from t"), ["2"]);
+}

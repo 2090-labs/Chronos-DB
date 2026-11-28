@@ -185,7 +185,8 @@ fn session(db: Arc<Db>, conn: UnixStream) -> io::Result<()> {
         "import" => {
             let s = |k: &str| hello[k].as_str().unwrap_or("").to_string();
             reply(&mut out, true, String::new())?;
-            let r = crate::import::run(&db, &branch, &s("table"), &s("data"), &s("schema"));
+            let mask = hello["mask"].as_str();
+            let r = crate::import::run(&db, &branch, &s("table"), &s("data"), &s("schema"), mask);
             let (ok, text) = match r {
                 Ok(t) => (true, t),
                 Err(e) => (false, e),

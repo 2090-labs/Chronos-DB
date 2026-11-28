@@ -86,3 +86,176 @@ fn https_and_postgres_over_tls() {
     }
     drop(server);
 }
+
+/// Runs openssl with `args` in `dir`; false if it failed.
+fn openssl(dir: &Path, args: &[&str]) -> bool {
+    Command::new("openssl").args(args).current_dir(dir).stderr(Stdio::null()).status().unwrap().success()
+}
+
+/// A throwaway CA in `dir` (`<name>.pem`, `<name>.key`).
+fn ca(dir: &Path, name: &str) {
+    let (pem, key) = (format!("{name}.pem"), format!("{name}.key"));
+    assert!(
+        openssl(
+            dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                &format!("/CN={name}"),
+                "-keyout",
+                &key,
+                "-out",
+                &pem,
+            ]
+        ),
+        "openssl could not make a CA"
+    );
+}
+
+/// A client certificate for `cn` signed by CA `by`: `<file>.crt` and `<file>.key` (0600, as libpq wants).
+fn client(dir: &Path, cn: &str, by: &str, file: &str) {
+    std::fs::write(dir.join("client.ext"), "extendedKeyUsage = clientAuth\n").unwrap();
+    let (key, csr, crt) = (format!("{file}.key"), format!("{file}.csr"), format!("{file}.crt"));
+    let made = openssl(
+        dir,
+        &[
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-subj",
+            &format!("/CN={cn}"),
+            "-keyout",
+            &key,
+            "-out",
+            &csr,
+        ],
+    ) && openssl(
+        dir,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            &csr,
+            "-CA",
+            &format!("{by}.pem"),
+            "-CAkey",
+            &format!("{by}.key"),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "client.ext",
+            "-out",
+            &crt,
+        ],
+    );
+    assert!(made, "openssl could not make a client certificate");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.join(&key), std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Client certificates on the Postgres port: one signed by the client CA whose CN is the user logs that role in with
+/// no password; another CN, another CA, or none is refused under `require`; under `optional` a client with no
+/// certificate logs in with a password as before.
+#[test]
+fn client_certificates_log_in_by_their_common_name() {
+    if Command::new("psql").arg("--version").output().is_err() {
+        eprintln!("psql not installed: skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("chronos-tls-client-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    cert(&dir);
+    ca(&dir, "clients");
+    ca(&dir, "other");
+    client(&dir, "ada", "clients", "ada");
+    client(&dir, "ada", "other", "ada-other");
+    // the role, before the server starts
+    let mut c = Command::new(env!("CARGO_BIN_EXE_chronos"))
+        .arg(dir.join("db"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    c.stdin.take().unwrap().write_all(b"create role ada login;\n").unwrap();
+    assert!(c.wait().unwrap().success());
+
+    let start = |mode: &str| {
+        let s = common::serve(
+            Command::new(env!("CARGO_BIN_EXE_chronos"))
+                .arg("serve")
+                .arg(dir.join("db"))
+                .args(["--token", "the-server-token-0123456789"])
+                .arg("--tls-cert")
+                .arg(dir.join("cert.pem"))
+                .arg("--tls-key")
+                .arg(dir.join("key.pem"))
+                .arg("--tls-client-ca")
+                .arg(dir.join("clients.pem"))
+                .args(["--tls-client-cert", mode]),
+            true,
+        );
+        let pg = s.pg;
+        (s.child, pg)
+    };
+    let psql = |pg: u16, user: &str, cert: Option<&str>| {
+        let mut url = format!(
+            "postgres://{user}@localhost:{pg}/main?sslmode=verify-full&sslrootcert={}",
+            dir.join("cert.pem").display()
+        );
+        if let Some(c) = cert {
+            url.push_str(&format!(
+                "&sslcert={}&sslkey={}",
+                dir.join(format!("{c}.crt")).display(),
+                dir.join(format!("{c}.key")).display()
+            ));
+        }
+        let o = Command::new("psql")
+            .arg(url)
+            .args(["-tAc", "select current_user"])
+            .env("PGPASSWORD", "the-server-token-0123456789")
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            String::from_utf8_lossy(&o.stderr).to_string(),
+        )
+    };
+
+    let (child, pg) = start("require");
+    let server = Server(child, std::path::PathBuf::new());
+    let (ok, out, err) = psql(pg, "ada", Some("ada"));
+    assert!(ok && out == "ada", "her certificate logs her in, no password asked: {out} {err}");
+    let (ok, _, err) = psql(pg, "bob", Some("ada"));
+    assert!(!ok && err.contains("common name"), "another user's certificate: {err}");
+    let (ok, _, _) = psql(pg, "ada", Some("ada-other"));
+    assert!(!ok, "a certificate from another CA fails the handshake");
+    let (ok, _, _) = psql(pg, "ada", None);
+    assert!(!ok, "require: no certificate, no connection, password or not");
+    drop(server);
+
+    let (child, pg) = start("optional");
+    let server = Server(child, dir.clone());
+    let (ok, out, err) = psql(pg, "ada", Some("ada"));
+    assert!(ok && out == "ada", "{out} {err}");
+    let (ok, _, err) = psql(pg, "someone", None);
+    assert!(ok, "optional: no certificate, the server's token as before: {err}");
+    let (ok, _, _) = psql(pg, "ada", Some("ada-other"));
+    assert!(!ok, "a certificate sent is still checked against the client CA");
+    drop(server);
+}

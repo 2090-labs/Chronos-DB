@@ -18,11 +18,14 @@ Seven databases went through these routes in the trials before this beta (Chinoo
 ## Route 1: `chronos import`
 
 ```bash
+# the password from PGPASSWORD: one in the URL is shown to anyone on this machine who runs ps (import warns of it)
+export PGPASSWORD='...'
+
 # see what would happen; nothing is written
-chronos import ./mydb "postgres://user:password@db.example.com:5432/shop" --dry-run
+chronos import ./mydb "postgres://user@db.example.com:5432/shop" --dry-run
 
 # do it: the folder ./mydb becomes a Chronos database (it must not be open in another process)
-chronos import ./mydb "postgres://user:password@db.example.com:5432/shop"
+chronos import ./mydb "postgres://user@db.example.com:5432/shop"
 ```
 
 It reads the catalog, makes the schema, copies every table's rows (COPY, text format, a table at a time), then adds foreign keys, indexes, views, triggers, rules and comments, and sets sequences to where Postgres had them. At the end it prints a report:
@@ -35,26 +38,27 @@ It reads the catalog, makes the schema, copies every table's rows (COPY, text fo
 
 imported 4 of 4 tables (62500 rows) into main, and 6 foreign keys, indexes and views
 
-also brought over (5):
+also brought over (9):
+  - role shop_app
   - extension uuid-ossp (built into Chronos)
   - type public.status
   - function public.touch()
   - trigger orders_touch on orders
+  - enable row level security on "customers"
+  - policy own on "customers"
+  - grant on table "customers" to shop_app
   - 1 comments
 
-brought over in part (2):
+brought over in part (3):
+  - roles that log in came over without their passwords: shop_app (import with --with-passwords as a superuser, or ALTER ROLE ... PASSWORD)
   - database name: Postgres's shop is the world main here (current_database() says main)
   - index orders_status: a hash index is kept and shown as one, but is a btree here (it finds the same rows)
 
-not imported (3):
+not imported (1):
   - extension isn: not in Chronos (the ones it has are built in: pgvector, PostGIS points, pgcrypto, uuid-ossp, citext, hstore, ltree, pg_trgm and others)
-  - row-level security on "customers": not carried over (Chronos has it: make the policies again with CREATE POLICY, and ALTER TABLE ... ENABLE ROW LEVEL SECURITY)
-  - policy own on public.customers: not carried over (make it again with CREATE POLICY: Chronos has row-level security)
-
-roles, grants and passwords aren't imported: give each program an agent (CREATE AGENT) with the rights it needs
 ```
 
-Read the whole report. An extension Chronos has built in is made as Postgres had it (`uuid-ossp`'s `uuid_generate_v4()`, `pgcrypto`'s functions); one it doesn't have is listed. Chronos has row-level security, but the importer doesn't carry the policies yet: make them again with `CREATE POLICY` and `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`. The command exits with status 1 if a unique index or constraint did not come over (the table would then accept rows Postgres refused), if a table didn't come over at all (a type Chronos doesn't have, say), or if row-level security kept rows from the role you import as (below).
+Read the whole report. An extension Chronos has built in is made as Postgres had it (`uuid-ossp`'s `uuid_generate_v4()`, `pgcrypto`'s functions); one it doesn't have is listed. Roles (not Postgres's own `pg_*` ones), their memberships, who owns each table, row-level security (`ENABLE`, `FORCE`) with its policies, and grants (on tables, views, sequences, columns, schemas and functions, and default privileges) come over, so a role reads the same rows here as there. Passwords don't, unless you pass `--with-passwords` and import as a superuser (they're read from `pg_authid`, as SCRAM or md5 verifiers, never in the clear). `SUPERUSER` and `REPLICATION` aren't given: they're listed for you to give by hand. Anything refused is listed under "not imported" with its statement. Like `pg_dump`, `--no-roles`, `--no-privileges` and `--no-policies` leave each out. A table that had row-level security in Postgres but is open here (a policy refused, say a function Chronos lacks, or `--no-policies`) is named in a WARNING and the import exits with status 1, unless you pass `--allow-open-tables`. The command exits with status 1 if a unique index or constraint did not come over (the table would then accept rows Postgres refused), if a table didn't come over at all (a type Chronos doesn't have, say), or if row-level security kept rows from the role you import as (below).
 
 **Import as a role that reads past row-level security.** For a role without it, Postgres hands over only the rows a table's policies show that role, often none, and says nothing. Supabase turns row-level security on for every table its dashboard makes, so a read-only role sees empty tables. The importer never brings over part of a table that way: it asks Postgres to refuse instead (`row_security = off`, as `pg_dump` does) and checks each table first. A table whose rows the role can't all read is made, left empty, named in the report (`"customers": not copied`), and the import exits with status 1, saying so. Import as the tables' owner (it reads past their policies unless the table `FORCE`s them), a superuser, or a role with `BYPASSRLS`. On Supabase that's the `postgres` role. Through Supabase's pooler, use session mode (port 5432) with the user `postgres.<project ref>`, as `chronos import ./mydb "postgres://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require"`; the direct host `db.<ref>.supabase.co` is reachable over IPv6 only. Supabase's own schemas (`auth`, `storage`) come over with the rest: `auth.users` and the tables that reference it keep working. Extensions Supabase keeps in its `extensions` schema (pgvector, PostGIS, citext, pg_trgm, hstore, ltree, btree_gist, pgcrypto, uuid-ossp) are built into Chronos: their types, functions and operator classes come over without that schema (`extensions.vector(64)` is `vector(64)` here).
 
@@ -62,7 +66,7 @@ Read the whole report. An extension Chronos has built in is made as Postgres had
 
 **What comes over in part, and is listed:** an index's method where Chronos has no index of its own for it (`hash`, `brin`), its `DESC`/`NULLS FIRST`, its `INCLUDE` columns and its operator classes are kept and shown in the catalog as Postgres had them (`pg_get_indexdef`, `\d`), but the index itself is one ascending btree, which finds the same rows (pgvector's and pg_trgm's classes, which pick the index Chronos builds, aren't listed); and storage parameters. A table whose partitioning or inheritance Chronos refuses comes over as one plain table with all its rows.
 
-**What doesn't come over, and is listed:** extensions other than the ones built in (`vector`, `postgis` points, `citext`, `hstore`, `ltree`, `pg_trgm`, `pgcrypto` and the others on [Postgres compatibility](postgres-compatibility.md#known-gaps)); functions in languages other than SQL and PL/pgSQL (C, PL/Python, PL/v8, ...); ordered-set aggregates; operators; event triggers; publications; foreign tables; row-level security and its policies (make them again with `CREATE POLICY`: Chronos has row-level security, the importer doesn't carry it yet); columns' collations (text sorts by bytes, as `COLLATE "C"` does, unless you give a column an ICU collation); roles, grants and passwords.
+**What doesn't come over, and is listed:** extensions other than the ones built in (`vector`, `postgis` points, `citext`, `hstore`, `ltree`, `pg_trgm`, `pgcrypto` and the others on [Postgres compatibility](postgres-compatibility.md#known-gaps)); functions in languages other than SQL and PL/pgSQL (C, PL/Python, PL/v8, ...); ordered-set aggregates; operators; event triggers; publications; foreign tables; policies and grants Chronos refuses (each listed with its statement); columns' collations (text sorts by bytes, as `COLLATE "C"` does, unless you give a column an ICU collation); passwords (unless `--with-passwords`); `SUPERUSER` and `REPLICATION`; what default privileges take away from the built-in ones (their grants come over).
 
 **Connecting:** `sslmode` (`prefer` by default, `disable`, `require`, `verify-ca`, `verify-full` with `sslrootcert=<file.pem>` or the system's CAs) and logins with a password, MD5 or SCRAM-SHA-256 (with channel binding over TLS) work as in libpq. `-b <world>` imports into another world than `main`.
 
@@ -156,7 +160,7 @@ The full list is on [Postgres compatibility](postgres-compatibility.md#known-gap
 
 - **Not supported:** C-language functions and extensions that ship C code (only the extensions built into Chronos work), custom index access methods, `SERIALIZABLE`, logical replication and publications in use, foreign tables in use.
 - **`ALTER TABLE ... RENAME TO` and `ALTER TABLE ... SET SCHEMA` rewrite every row of the table**: about 6.5 s per million rows, where Postgres changes only the catalog. Run them in a maintenance window on big tables. (Renaming a column, adding or dropping one, and most other `ALTER TABLE` changes write only the catalog, as in Postgres.)
-- **`ALTER TABLE ... ADD COLUMN` with a default that differs per row** (`random()`, `gen_random_uuid()`, `serial`, a sequence's value, a function of your own) is refused (0A000) on a table that has rows, where Postgres fills each row: add the column, `UPDATE` it, then `ALTER COLUMN ... SET DEFAULT`. A constant, `now()` or `current_date` default works as in Postgres. Migration tools that add such columns to existing tables need that step by hand.
+- **`ALTER TABLE ... ADD COLUMN ... serial`** (or an identity column) is refused (0A000) on a table that has rows: add a `bigint` column with `DEFAULT nextval('a_sequence')` instead, which numbers the rows there. A default that differs per row (`random()`, `gen_random_uuid()`, a sequence's value, a function of your own) fills each row there, as in Postgres (a big table's in parts, in bounded memory); its rows' values aren't checked against a domain the column is of.
 - **History is kept for 1 hour by default.** Chronos keeps old versions of rows for time travel and undo. A new database keeps 1 hour (`alter system set history_retention = '30 days'` keeps more, at the cost of disk); a database made by an earlier release keeps the 30 days it had.
 - **Text sorts by bytes** (`COLLATE "C"`) unless a column has an ICU collation, where your Postgres probably used `en_US.UTF-8`. `ORDER BY name` can give a different order; give the column `collate "en-US-x-icu"` if it matters. `chronos import` says so first in its report when the source database's collation isn't `C`, `POSIX` or `C.UTF-8`, naming the collation to use.
 - **`EXPLAIN` output** shows how Chronos runs the statement, not Postgres's plan; don't parse it. `SET chronos.explain = postgres` makes `EXPLAIN` of simple statements show PostgreSQL 16's plan, with a NOTICE; its costs are the model's estimates over an emulated heap, not what Chronos spends, and stay a never-vacuumed table's after `VACUUM` or `ANALYZE` (see [EXPLAIN](sql.md#explain)).

@@ -318,6 +318,97 @@ fn partial(text: &str) -> String {
     out
 }
 
+/// A column masked as it is imported (`chronos import ... --mask col=hash`): its values replaced before they are
+/// stored, so the folder never holds them, by the same functions SET MASKED reads with (HASH, FORMAT, PARTIAL,
+/// NULL). Keyed by CHRONOS_MASK_KEY (64 hex digits) when it is set, so imports into other databases with the same key
+/// hash a value alike; else by this database's own mask key, so a hashed column joins one this database masks on
+/// read (SET MASKED WITH HASH).
+#[derive(Clone, Debug)]
+pub struct ImportMask {
+    /// the table as the rule named it (`orders`, `app.orders`; none for a one-table import's `col=mode`)
+    pub table: Option<String>,
+    pub column: String,
+    mode: char,
+    key: [u8; 32],
+}
+
+impl ImportMask {
+    /// The value's text as stored instead: None for NULL.
+    pub fn apply(&self, text: &str) -> Option<String> {
+        match self.mode {
+            NULL => None,
+            PARTIAL => Some(partial(text)),
+            FORMAT => Some(shaped(&self.key, text)),
+            _ => Some(hashed(&self.key, text)),
+        }
+    }
+
+    /// `hash`, `format`, `partial` or `null`.
+    pub fn mode(&self) -> &'static str {
+        mode_name(self.mode)
+    }
+
+    /// Whether the masked value is text, so the column must hold text (all but NULL): a hash in a number or a date
+    /// column would be refused, or would have to be squeezed into the type's range, where two values could meet.
+    pub fn needs_text(&self) -> bool {
+        self.mode != NULL
+    }
+}
+
+/// Whether a column of Postgres type `ty` (as `format_type` or schema.csv's `data_type` write it) holds text, so a
+/// mask other than NULL may go into it.
+pub fn text_type(ty: &str) -> bool {
+    let t = ty.trim().to_ascii_lowercase();
+    ["text", "character varying", "varchar", "character", "char", "bpchar", "citext", "name"]
+        .iter()
+        .any(|n| t == *n || t.starts_with(&format!("{n}(")))
+}
+
+/// `chronos import --mask`'s rules, `col=mode[,col=mode...]` (a column may be `table.col` or `schema.table.col`),
+/// keyed as `ImportMask` says. A mode is hash, format, partial or null; a column named twice is refused.
+pub fn import_masks(db: &Db, spec: &str) -> std::result::Result<Vec<ImportMask>, String> {
+    let key = match std::env::var("CHRONOS_MASK_KEY") {
+        Ok(k) => import_key(k.trim())
+            .ok_or("CHRONOS_MASK_KEY must be 64 hex digits (32 bytes), for example from: openssl rand -hex 32")?,
+        Err(_) => db.core.mask_key().map_err(|e| format!("the database's mask key: {e}"))?,
+    };
+    let mut out: Vec<ImportMask> = vec![];
+    for rule in spec.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+        let Some((name, how)) = rule.split_once('=') else {
+            return Err(format!("--mask {rule}: write column=mode (hash, format, partial or null)"));
+        };
+        let m = mode(&how.trim().to_ascii_lowercase())
+            .ok_or_else(|| format!("--mask {rule}: the mode is hash, format, partial or null, not {how}"))?;
+        let (table, column) = match name.trim().rsplit_once('.') {
+            Some((t, c)) => (Some(t.trim().to_string()), c.trim().to_string()),
+            None => (None, name.trim().to_string()),
+        };
+        if column.is_empty() || table.as_deref() == Some("") {
+            return Err(format!("--mask {rule}: name a column"));
+        }
+        if out.iter().any(|o| o.table == table && o.column == column) {
+            return Err(format!("--mask names {} twice", name.trim()));
+        }
+        out.push(ImportMask { table, column, mode: m, key });
+    }
+    if out.is_empty() {
+        return Err("--mask needs at least one column=mode".into());
+    }
+    Ok(out)
+}
+
+fn import_key(hex: &str) -> Option<[u8; 32]> {
+    let b = hex.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in b.chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
 /// A JSON value masked by mode `m` (DIFF's and MERGE ... DRY RUN's rows).
 fn masked_json(j: &Json, m: char, key: &[u8; 32]) -> Json {
     let text = match j {

@@ -263,8 +263,9 @@ pub(super) fn builtin_description(oid: i64, class: i64) -> Option<&'static str> 
 
 /// The functions of the extensions built in that the catalog names: pgvector's and contrib/bloom's index handlers
 /// (`pg_am`'s `amhandler` for hnsw and bloom), and the input and output functions of hstore's and ltree's types (their `pg_type` rows'
-/// `typinput` and the rest), each at an oid of Chronos's own, as hnsw's is. They have no `pg_proc` rows.
-const EXTENSION_PROCS: [(i64, &str, &str, &str); 14] = [
+/// `typinput` and the rest), each at an oid of Chronos's own, as hnsw's is. Their names are known always (regproc reads
+/// them); their `pg_proc` rows are there once CREATE EXTENSION made their extension (see `extension_proc_rows`).
+pub(super) const EXTENSION_PROCS: [(i64, &str, &str, &str); 14] = [
     (16301, "hnswhandler", "(internal)", ""),
     (16302, "blhandler", "(internal)", ""),
     (16320, "hstore_in", "(cstring)", ""),
@@ -281,10 +282,33 @@ const EXTENSION_PROCS: [(i64, &str, &str, &str); 14] = [
     (16331, "lquery_send", "(lquery)", ""),
 ];
 
-/// The `pg_proc` row of one of `EXTENSION_PROCS`: a C function of one argument, as the extension's script makes it
-/// (hstore_in(cstring) RETURNS hstore, hstore_out(hstore) RETURNS cstring, hstore_recv(internal), hstore_send(hstore)
-/// RETURNS bytea, hnswhandler(internal) RETURNS index_am_handler), strict and immutable.
-fn extension_proc_row(oid: i64, name: &str, args: &str) -> Vec<Value> {
+/// The extension one of `EXTENSION_PROCS` belongs to.
+pub(super) fn extension_of(proc: &str) -> &'static str {
+    match proc {
+        "hnswhandler" => "vector",
+        "blhandler" => "bloom",
+        p if p.starts_with("ltree_") || p.starts_with("lquery_") => "ltree",
+        _ => "hstore",
+    }
+}
+
+/// `pg_proc`'s rows of the `EXTENSION_PROCS` whose extension CREATE EXTENSION made (`made`: its name and its schema's
+/// oid), each in that schema, as Postgres has them once the extension's script ran: none in pg_catalog.
+pub(super) fn extension_proc_rows(made: &[(String, i64)]) -> Vec<Vec<Value>> {
+    EXTENSION_PROCS
+        .iter()
+        .filter_map(|&(oid, name, args, _)| {
+            let (_, schema) = made.iter().find(|(e, _)| e == extension_of(name))?;
+            Some(extension_proc_row(oid, name, args, *schema))
+        })
+        .collect()
+}
+
+/// The `pg_proc` row of one of `EXTENSION_PROCS`, in the schema of oid `schema`: a C function of one argument, as the
+/// extension's script makes it (hstore_in(cstring) RETURNS hstore, hstore_out(hstore) RETURNS cstring,
+/// hstore_recv(internal), hstore_send(hstore) RETURNS bytea, hnswhandler(internal) RETURNS index_am_handler), strict
+/// and immutable.
+fn extension_proc_row(oid: i64, name: &str, args: &str, schema: i64) -> Vec<Value> {
     let type_oid = |t: &str| -> i64 {
         match t {
             "cstring" => 2275,
@@ -309,7 +333,7 @@ fn extension_proc_row(oid: i64, name: &str, args: &str) -> Vec<Value> {
         vec![
             ("oid", Value::Int(oid)),
             ("proname", t(name)),
-            ("pronamespace", Value::Int(11)),
+            ("pronamespace", Value::Int(schema)),
             ("proowner", Value::Int(10)),
             ("prolang", Value::Int(13)),
             ("procost", Value::Float(1.0)),
@@ -328,19 +352,7 @@ fn extension_proc_row(oid: i64, name: &str, args: &str) -> Vec<Value> {
             ("prorettype", Value::Int(ret)),
             ("proargtypes", t(&arg.to_string())),
             ("prosrc", t(name)),
-            (
-                "probin",
-                t(&format!(
-                    "$libdir/{}",
-                    if of.starts_with('l') {
-                        "ltree"
-                    } else if name.starts_with("hnsw") {
-                        "vector"
-                    } else {
-                        "hstore"
-                    }
-                )),
-            ),
+            ("probin", t(&format!("$libdir/{}", extension_of(name)))),
         ],
     )
 }
@@ -575,8 +587,6 @@ pub(super) fn builtin_proc_rows() -> &'static [Vec<Value>] {
     static ROWS: LazyLock<Vec<Vec<Value>>> = LazyLock::new(|| {
         let Some(cols) = SCHEMA.get("pg_proc") else { return vec![] };
         let mut rows: Vec<Vec<Value>> = PROCS.iter().filter_map(|p| Builtin::of(p.0)).map(|f| f.row(cols)).collect();
-        // (and the built-in extensions' functions the catalog names, which have no line of their own)
-        rows.extend(EXTENSION_PROCS.iter().map(|&(oid, name, args, _)| extension_proc_row(oid, name, args)));
         rows.sort_by_key(|r| if let Value::Int(o) = r[0] { o } else { 0 });
         catalog_system("pg_proc", &mut rows, 0);
         rows

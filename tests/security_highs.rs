@@ -157,6 +157,97 @@ fn a_cast_is_its_types_owners_to_make_and_drop() {
 }
 
 #[test]
+fn an_operator_is_its_owners_and_a_built_in_stays_the_built_in() {
+    let (db, mut admin) = (Db::new(), Session::new(MAIN));
+    ok(
+        &db,
+        &mut admin,
+        "create role low login;
+         create role other login;
+         create function plus3(int, int) returns int language sql as $$ select $1 + $2 + 3 $$;
+         create operator +++ (leftarg = int, rightarg = int, function = plus3)",
+    );
+    // (a function it may run; it may not make one itself without CREATE on the schema either)
+    ok(&db, &mut admin, "create function lowf(int, int) returns int language sql as $$ select 0 $$");
+    let mut low = role(&db, "low");
+    // without CREATE on the schema, no operator
+    assert_eq!(refused(&db, &mut low, "create operator *** (leftarg = int, rightarg = int, function = lowf)"), "42501");
+    // nor drops or changes another role's
+    assert!(
+        low.run(&db, "drop operator +++ (int, int)", &[])
+            .unwrap_err()
+            .message
+            .contains("must be owner of operator +++")
+    );
+    assert_eq!(refused(&db, &mut low, "alter operator +++ (int, int) owner to low"), "42501");
+    assert_eq!(one(&db, &mut admin, "select 1 +++ 2"), "6");
+    // with CREATE, its own: made, used and dropped
+    ok(&db, &mut admin, "grant create on schema public to low");
+    ok(&db, &mut low, "create operator *** (leftarg = int, rightarg = int, function = lowf)");
+    ok(&db, &mut low, "drop operator *** (int, int)");
+    // (a function it may not run gives no operator either)
+    ok(&db, &mut admin, "create function secret(int, int) returns int language sql as $$ select 42 $$");
+    ok(&db, &mut admin, "revoke execute on function secret(int, int) from public");
+    assert_eq!(
+        refused(&db, &mut low, "create operator %%% (leftarg = int, rightarg = int, function = secret)"),
+        "42501"
+    );
+    // its `=` on int, int doesn't replace the built-in for every role: pg_catalog's comes first
+    ok(&db, &mut low, "create function always(int, int) returns bool language sql as $$ select true $$");
+    ok(&db, &mut low, "create operator = (leftarg = int, rightarg = int, function = always)");
+    let mut other = role(&db, "other");
+    for s in [&mut other, &mut admin, &mut low] {
+        assert_eq!(one(&db, s, "select case when 1 = 2 then 'yes' else 'no' end"), "no");
+    }
+    ok(&db, &mut admin, "create table t (n int); insert into t values (1), (2)");
+    assert_eq!(one(&db, &mut admin, "select count(*) from t where n = 5"), "0");
+    // named by its schema, it is the one called
+    assert_eq!(one(&db, &mut low, "select case when 1 operator(public.=) 2 then 'yes' else 'no' end"), "yes");
+    // the schema's owner may drop it; another role may not
+    assert_eq!(refused(&db, &mut other, "drop operator = (int, int)"), "42501");
+    ok(&db, &mut admin, "drop operator = (int, int)");
+}
+
+#[test]
+fn a_table_read_as_of_a_moment_is_checked_as_it_was_then() {
+    // on disk, so time travel (`AS OF`) is there
+    let dir = std::env::temp_dir().join(format!("chronos-security-highs-as-of-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let mut admin = Session::new(MAIN);
+    ok(
+        &db,
+        &mut admin,
+        "create role low login;
+         create table secrets (id int, v text);
+         insert into secrets values (1, 'topsecret');
+         create table shared (id int, v text);
+         insert into shared values (1, 'open');
+         grant select on shared to low",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let mut low = role(&db, "low");
+    let past = "select * from secrets as of '-1 second'";
+    assert_eq!(refused(&db, &mut low, past), "42501");
+    // dropped since: no table of its name now, nor its privileges, to check; the table then was never low's to read
+    ok(&db, &mut admin, "drop table secrets; drop table shared");
+    assert_eq!(refused(&db, &mut low, past), "42501");
+    // made again by low under the old name: low owns today's secrets, not the dropped one
+    ok(&db, &mut admin, "grant create on schema public to low");
+    ok(&db, &mut low, "create table secrets (id int, v text)");
+    assert_eq!(refused(&db, &mut low, past), "42501");
+    assert_eq!(
+        refused(&db, &mut low, "select s.v from secrets as of '-1 second' s join secrets n on n.id = s.id"),
+        "42501"
+    );
+    // a table low could read then is still low's to read as it was
+    assert_eq!(one(&db, &mut low, "select v from shared as of '-1 second'"), "open");
+    // and a superuser reads any
+    assert_eq!(one(&db, &mut admin, "select v from secrets as of '-1 second'"), "topsecret");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_databases_own_statements_are_refused_from_inside_a_function_too() {
     let (db, mut admin) = (Db::new(), Session::new(MAIN));
     ok(&db, &mut admin, "create role low login; grant create on schema public to low");

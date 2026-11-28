@@ -59,6 +59,8 @@ one call, because the backups lived in the same volume, under the same credentia
   agents ([cloud storage](operations.md#cloud-storage---features-s3)).
 - **History is not a backup.** `RESTORE` and `UNDO` work within the history window, inside the same folder. They
   undo an agent's writes, not the loss of the folder.
+- **Deleting for good**: what a `DELETE` removes from history, disk, backups and the bucket, and when, is in
+  [data deletion, residency and keys](security.md#data-deletion-residency-and-keys).
 
 ## Not the database's job: rolling back the agent itself
 

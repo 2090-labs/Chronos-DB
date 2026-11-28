@@ -954,6 +954,9 @@ pub(super) fn tablespace_alone(s: &ForeignStmt) -> Option<&'static str> {
     }
 }
 
+/// What a foreign table does here (see `super::catalog_only`).
+pub(super) const READS_NOTHING: &str = "reaches no other server: its rows can't be read";
+
 pub(super) fn run(db: &Db, branch: &str, s: &ForeignStmt) -> Result<Output> {
     match s {
         ForeignStmt::Publication(p) => return super::publication::run(db, branch, p),

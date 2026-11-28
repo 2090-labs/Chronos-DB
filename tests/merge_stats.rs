@@ -225,18 +225,19 @@ fn a_known_mix_of_merges_gives_exactly_its_counts_and_keeps_them_across_a_restar
                 "check_refusals",
                 "holds",
                 "effects_discarded",
+                "refusals_capped",
                 "rules_rate"
             ]
         );
         assert_eq!(out.rows.len(), 3);
         assert_eq!(out.rows[0][1].to_text(), "bot");
         assert_eq!(out.rows[0][3].to_text(), "60");
-        assert_eq!(out.rows[0][17].to_text(), "0.8");
+        assert_eq!(out.rows[0][18].to_text(), "0.8");
         let own = out.rows.iter().find(|r| r[1].to_text().is_empty()).unwrap();
         assert!(matches!(own[1], chronos::sql::Value::Null), "the database's own users show as NULL");
         let by = run(&db, MAIN, "show merge outcomes by policy", &[]).unwrap().pop().unwrap();
         assert_eq!(by.columns.as_ref().unwrap()[1].0, "policy");
-        assert_eq!(by.columns.as_ref().unwrap().len(), 17);
+        assert_eq!(by.columns.as_ref().unwrap().len(), 18);
         assert_eq!(run(&db, MAIN, "show merge outcomes by agent", &[]).unwrap().pop().unwrap().rows.len(), 3);
     }
     let db = Db::open(&dir).unwrap();
@@ -510,6 +511,91 @@ fn the_count_at_a_million_log_records() {
     let codes: Vec<String> =
         (0..5).map(|_| merge(&db, &mut free, "again").unwrap_err().split(' ').next().unwrap().to_string()).collect();
     eprintln!("5 more refused merges at writes_per_minute = 1: {codes:?}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// CHRONOS-246: a refused merge counts as one of its agent's writes (`writes_per_minute`), so an agent retrying one
+/// in a loop is slowed, 53400, and that retry isn't counted or logged.
+#[test]
+fn a_refused_merge_retried_counts_toward_writes_per_minute() {
+    // (on disk: merge outcomes are read from the log)
+    let dir = tmp("retried");
+    let db = Db::open(&dir).unwrap();
+    run(
+        &db,
+        MAIN,
+        "create table leads (id int primary key, status text); insert into leads values (1, 'new');
+         create agent slow with (can = 'read,fork,write_own,write_main,merge_own', writes_per_minute = 2)",
+        &[],
+    )
+    .unwrap();
+    let mut slow = Session::new(MAIN);
+    slow.agent = Some("slow".into());
+    // its one write: the first of the two
+    work(&db, &mut slow, "w", "", "update leads set status = 'slow' where id = 1");
+    run(&db, MAIN, "update leads set status = 'main' where id = 1", &[]).unwrap();
+    let first = merge(&db, &mut slow, "w").unwrap_err();
+    assert!(first.starts_with("40001"), "the second: refused for the conflict, {first}");
+    let again = merge(&db, &mut slow, "w").unwrap_err();
+    assert!(again.starts_with("53400") && again.contains("a refused merge counts as one"), "{again}");
+    assert_eq!(row(&db.merge_outcomes(false).unwrap().rows, "slow").conflicts, 1, "the slowed retry isn't counted");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// CHRONOS-246: past 1000 refusals of one kind, a world's count stops and nothing more is logged for it, however
+/// often its merge is retried; SHOW MERGE OUTCOMES says the count is capped.
+#[test]
+fn refusals_past_the_cap_log_nothing_more() {
+    let dir = tmp("capped");
+    let bytes = || -> u64 {
+        fn walk(d: &std::path::Path) -> u64 {
+            std::fs::read_dir(d)
+                .map(|r| {
+                    r.flatten()
+                        .map(|e| match e.path().is_dir() {
+                            true => walk(&e.path()),
+                            false => e.metadata().map(|m| m.len()).unwrap_or(0),
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        walk(&dir)
+    };
+    {
+        let db = Db::open(&dir).unwrap();
+        run(
+            &db,
+            MAIN,
+            "create table leads (id int primary key, status text); insert into leads values (1, 'new')",
+            &[],
+        )
+        .unwrap();
+        db.fork(MAIN, "w").unwrap();
+        run(&db, "w", "update leads set status = 'w' where id = 1", &[]).unwrap();
+        run(&db, MAIN, "update leads set status = 'main' where id = 1", &[]).unwrap();
+    }
+    // `n` refused merges of w, as a person (no quota), the database closed after so the log is on disk: its growth
+    let refuse = |n: usize| -> u64 {
+        let before = bytes();
+        let db = Db::open(&dir).unwrap();
+        for _ in 0..n {
+            let e = run(&db, MAIN, "merge world w", &[]).unwrap_err();
+            assert_eq!(e.code, "40001", "{}", e.message);
+        }
+        drop(db);
+        bytes().saturating_sub(before)
+    };
+    let counted = refuse(200);
+    refuse(800); // to the cap
+    let past = refuse(200);
+    assert!(past * 10 < counted, "200 refusals past the cap grew the folder {past} bytes, 200 before it {counted}");
+    let db = Db::open(&dir).unwrap();
+    let own = db.merge_outcomes(false).unwrap();
+    let own = row(&own.rows, "");
+    assert_eq!((own.conflicts, own.refusals_capped), (1000, 1), "{own:#?}");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

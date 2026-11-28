@@ -247,6 +247,8 @@ enum Proof {
     Clear,
     /// Postgres's MD5 challenge, for a role whose password is this md5 hash
     Md5(String),
+    /// a client certificate the TLS handshake verified, whose subject CN is the user name (Postgres's `cert`)
+    Cert,
     /// SCRAM-SHA-256 against these verifiers (one salt); `doomed`: refused however it ends;
     /// `tokens`: against the tokens' verifiers for the name instead, made at the last step (the
     /// first is the admin token's when there is one)
@@ -260,6 +262,10 @@ pub fn serve(db: &Db, listen: &str, auth: &crate::Auth, tls: Option<crate::tls::
     eprintln!("chronos: postgres protocol on {addr} (psql postgres://{addr}/main)");
     let refuse = |c| too_many(c, tls.clone());
     crate::http::connections(&l, refuse, |c| {
+        // (a slot kept for the admin token over HTTP: see `http::RESERVE`)
+        if crate::http::reserved() {
+            return too_many(c, tls.clone());
+        }
         let _ = c.set_nodelay(true);
         // a client that stops reading (a big result it never takes) would block its session's writes, and keep its
         // locks, forever: a write that waits a minute ends the connection, and with it the transaction (two at most: a
@@ -293,6 +299,7 @@ pub fn serve(db: &Db, listen: &str, auth: &crate::Auth, tls: Option<crate::tls::
             w: BufWriter::new(Box::new(c)),
             tls: tls.clone().map(|t| (t, tcp)),
             binding: None,
+            client_certs: crate::tls::ClientCerts::Off,
             session,
             portals: HashMap::new(),
             key: None,
@@ -416,7 +423,7 @@ fn refuse_after_startup(c: TcpStream, mut tls: Option<crate::tls::Tls>) -> io::R
                 s.flush()?;
             }
             80877102 => {
-                cancel_request(&body);
+                cancel_request(tcp.peer_addr().ok().map(|a| a.ip()), &body);
                 return Ok(());
             }
             196608 => {
@@ -429,9 +436,13 @@ fn refuse_after_startup(c: TcpStream, mut tls: Option<crate::tls::Tls>) -> io::R
     Ok(())
 }
 
-/// A cancel request (its body: the code, then the backend's id and secret): stops the statement running on the
-/// connection it names, when the secret is that connection's.
-fn cancel_request(body: &[u8]) {
+/// A cancel request from `peer` (its body: the code, then the backend's id and secret): stops the statement running
+/// on the connection it names, when the secret is that connection's. Past `rate::cancel`'s rate it is dropped unread,
+/// so the 32-bit secret can't be guessed by sending many.
+fn cancel_request(peer: Option<std::net::IpAddr>, body: &[u8]) {
+    if !crate::rate::cancel(peer) {
+        return;
+    }
     if let (Some(id), Some(secret)) = (body.get(4..8), body.get(8..12)) {
         let id = i32::from_be_bytes(id.try_into().unwrap());
         let secret = i32::from_be_bytes(secret.try_into().unwrap());
@@ -632,6 +643,7 @@ struct Conn<'a> {
     w: BufWriter<Box<dyn Write>>,
     tls: Option<(crate::tls::Tls, TcpStream)>, // TLS is required, and not started yet
     binding: Option<Vec<u8>>,                  // in TLS: the certificate's hash a SCRAM-SHA-256-PLUS login binds to
+    client_certs: crate::tls::ClientCerts,     // in TLS: whether a client certificate logs in (see `tls`)
     session: Session,                          // with its prepared statements
     portals: HashMap<String, Rc<Portal>>,      // shared, so each Execute doesn't copy its parameters
     key: Option<i32>,                          // its backend key's ID, while it's in KEYS
@@ -895,6 +907,7 @@ impl Conn<'_> {
                     let (t, tcp) = self.tls.take().unwrap();
                     let conn = ServerConnection::new(t.cfg).map_err(io::Error::other)?;
                     self.binding = t.end_point;
+                    self.client_certs = t.client;
                     let s = Rc::new(RefCell::new(StreamOwned::new(conn, tcp)));
                     self.tls_stream = Some(s.clone());
                     self.r = BufReader::new(Box::new(Tls(s.clone())));
@@ -915,7 +928,8 @@ impl Conn<'_> {
                 }
                 196608 => break body,
                 80877102 => {
-                    cancel_request(&body); // stop the statement running on the connection it names
+                    // stop the statement running on the connection it names
+                    cancel_request(self.sock.peer_addr().ok().map(|a| a.ip()), &body);
                     return Ok(false);
                 }
                 _ => return Ok(false), // old protocol versions
@@ -945,6 +959,26 @@ impl Conn<'_> {
         let user = opts.get("user").cloned().unwrap_or_default();
         let agent = if user == chronos::GUEST { None } else { self.db.agent(&user).ok() };
         let is_agent = agent.is_some();
+        // a client certificate (see `tls`): the handshake verified it against the client CA; its CN names who it logs
+        // in, a role or an agent, with no password. With `require` every login needs one naming its user
+        let cn = match self.client_certs {
+            crate::tls::ClientCerts::Off => None,
+            _ => self.tls_stream.as_ref().and_then(|s| {
+                let s = s.borrow();
+                let leaf = s.conn.peer_certificates()?.first()?.clone();
+                scram::common_name(&leaf)
+            }),
+        };
+        let by_cert = cn.as_deref().is_some_and(|cn| !user.is_empty() && cn == user);
+        if self.client_certs == crate::tls::ClientCerts::Require && !by_cert {
+            let peer = self.sock.peer_addr().ok().map(|a| a.ip());
+            self.db.record_login(&user, "postgres cert, not the user's certificate", peer, false);
+            let message = match &cn {
+                Some(_) => "the client certificate's common name (CN) isn't this user name",
+                None => "this server requires a client certificate whose common name (CN) is the user name",
+            };
+            return self.refuse(&SqlError { code: "28000", message: message.into(), info: None });
+        }
         // (both looked up for every name, so the time it takes says less of which it is)
         let kept = match Session::role_password(self.db, &user) {
             Ok(k) => k.filter(|_| !is_agent),
@@ -952,14 +986,24 @@ impl Conn<'_> {
         };
         let mock = tokens.mock(&user);
         let doomed = || Proof::Scram { secrets: vec![mock.clone()], doomed: true, tokens: false };
-        let expired = !is_agent && matches!(kept, Some((_, true)));
+        // (a role's VALID UNTIL is its password's, as in Postgres: a certificate login doesn't use it)
+        let expired = !by_cert && !is_agent && matches!(kept, Some((_, true)));
         // a role that proves its own password is that role, with the privileges it was given, never the guest: its
         // password is a credential the database's own user made on purpose (an agent, or a name that proves a token,
         // is what the guest stands in for)
-        let role_login = !is_agent && matches!(&kept, Some((Some(_), false)));
+        let role_login = !is_agent && (matches!(&kept, Some((Some(_), false))) || (by_cert && kept.is_some()));
         // (what it proves: checked again once it has, see `Session::log_in_role`)
-        let proved = if role_login { kept.as_ref().and_then(|(p, _)| p.clone()) } else { None };
+        let proved = if role_login && !by_cert { kept.as_ref().and_then(|(p, _)| p.clone()) } else { None };
+        // a certificate names a role or an agent: any other name (the server's own user, the guest) proves a token
+        if by_cert && !is_agent && kept.is_none() {
+            let peer = self.sock.peer_addr().ok().map(|a| a.ip());
+            self.db.record_login(&user, "postgres cert, no such role or agent", peer, false);
+            let message =
+                format!("a client certificate logs in a role or an agent of its name; there is no \"{user}\"");
+            return self.refuse(&SqlError { code: "28000", message, info: None });
+        }
         let proof = match (&agent, kept) {
+            _ if by_cert => Proof::Cert,
             // a disabled agent's exchange is doomed, as a wrong token's
             (Some(a), _) => match a.verifier() {
                 Some(v) => Proof::Scram { secrets: vec![v], doomed: a.disabled, tokens: false },
@@ -985,23 +1029,47 @@ impl Conn<'_> {
             _ => Proof::Trust,
         };
         let mut admin = false;
-        // an address that failed to log in too often waits before its next try (see `backoff`), told at once
+        // an address, or a role, that failed to log in too often waits before its next try (see `backoff`), told at
+        // once; this login counts from now, so many opened at once don't each get a free try
         let peer = self.sock.peer_addr().ok().map(|a| a.ip());
-        if !matches!(proof, Proof::Trust)
-            && let Some(left) = crate::backoff::wait(peer)
-        {
-            let message = format!(
-                "too many failed logins from this address: try again in {} s",
-                left.as_secs_f64().ceil() as u64
-            );
-            return self.refuse(&SqlError { code: "28P01", message, info: None });
+        // how it logs in, for the security audit (see `secaudit`): never what it sent
+        let how = match &proof {
+            Proof::Trust => "postgres trust",
+            Proof::Cert => "postgres cert",
+            Proof::Md5(_) => "postgres md5",
+            Proof::Scram { .. } => "postgres scram",
+            Proof::Clear => "postgres password",
+        };
+        let mut attempt = None;
+        if !matches!(proof, Proof::Trust | Proof::Cert) {
+            match crate::backoff::begin(peer, Some(user.as_str())) {
+                Ok(a) => attempt = Some(a),
+                Err(left) => {
+                    self.db.record_login(&user, &format!("{how}, waiting after failed logins"), peer, false);
+                    let message = format!(
+                        "too many failed logins from this address or for this role: try again in {} s",
+                        left.as_secs_f64().ceil() as u64
+                    );
+                    return self.refuse(&SqlError { code: "28P01", message, info: None });
+                }
+            }
         }
         match proof {
             Proof::Trust => {}
+            // a disabled agent's certificate is refused, as its token would be
+            Proof::Cert => match &agent {
+                Some(a) if a.disabled => {
+                    self.db.record_login(&user, "postgres cert, agent disabled", peer, false);
+                    return self.refuse(&failed(&user));
+                }
+                Some(_) => self.session.agent = Some(user.clone()),
+                None => {}
+            },
             Proof::Md5(hash) => match self.md5(&user, &hash) {
                 Ok(()) => {}
                 Err(Fail::Sql(e)) => {
-                    crate::backoff::failed(peer);
+                    crate::backoff::failed(&mut attempt);
+                    self.db.record_login(&user, how, peer, false);
                     return self.refuse(&e);
                 }
                 Err(Fail::Io(e)) => return Err(e),
@@ -1014,7 +1082,8 @@ impl Conn<'_> {
                     Ok(_) if is_agent => self.session.agent = Some(user.clone()),
                     Ok(i) => admin = of_tokens && admin_token.is_some() && i == 0,
                     Err(Fail::Sql(e)) => {
-                        crate::backoff::failed(peer);
+                        crate::backoff::failed(&mut attempt);
+                        self.db.record_login(&user, how, peer, false);
                         return self.refuse(&e);
                     }
                     Err(Fail::Io(e)) => return Err(e),
@@ -1037,7 +1106,8 @@ impl Conn<'_> {
                 let agent = p && is_agent && self.db.agent_by_token(given).is_ok_and(|a| a.name == user);
                 // without a server token (loopback only), a password that's neither is no password
                 if !admin && !server && !agent && (token.is_some() || is_agent) {
-                    crate::backoff::failed(peer);
+                    crate::backoff::failed(&mut attempt);
+                    self.db.record_login(&user, how, peer, false);
                     let e = SqlError {
                         code: "28P01",
                         message: "wrong password: use the server's token, or the agent's".into(),
@@ -1055,6 +1125,7 @@ impl Conn<'_> {
         }
         // a role past its VALID UNTIL asked for no password (loopback without a token) is refused too
         if expired {
+            self.db.record_login(&user, &format!("{how}, password expired"), peer, false);
             return self.refuse(&failed(&user));
         }
         // authenticated: as in Postgres, what is checked from here on (NOLOGIN, the database, CONNECT,
@@ -1075,9 +1146,11 @@ impl Conn<'_> {
                 None => self.session.log_in(self.db, &user),
             };
             if let Err(e) = logged {
+                self.db.record_login(&user, &format!("{how}, {}", e.message), peer, false);
                 return self.refuse(&e);
             }
         }
+        self.db.record_login(&user, how, peer, true);
         if let Some(app) = opts.get("application_name") {
             self.session.set_var("application_name", app);
         }
@@ -2173,7 +2246,9 @@ impl Conn<'_> {
         answer.transpose()
     }
 
-    /// A simple query: one or more statements, text results, each committed as it runs.
+    /// A simple query: one or more statements, text results. Several, outside a transaction block, run as one
+    /// implicit transaction, as in Postgres (see `Script::one_transaction`): the first error undoes them all and skips
+    /// the rest; one alone, or a script with its own BEGIN or COMMIT or a world's statements, commits each as it runs.
     fn simple(&mut self, sql: &str) -> io::Result<()> {
         self.activity(Some(sql));
         // psql's catalog queries are answered here only once the checks any statement gets pass (an agent's rights,
@@ -2206,20 +2281,46 @@ impl Conn<'_> {
         if script.is_empty() {
             return self.send(b'I', &[]);
         }
+        let implicit = script.one_transaction() && self.session.status() == b'I';
+        if implicit && let Err(e) = self.session.run(self.db, "begin", &[]) {
+            return self.error(&e);
+        }
+        let failed = self.statements(&script)?;
+        // (the implicit transaction ends here, as Postgres's does after the last statement: committed, or after a
+        // failure rolled back, so the client is left outside a block either way)
+        if implicit && self.session.status() != b'I' {
+            if failed.is_some() {
+                self.session.abort();
+                let _ = self.session.run(self.db, "rollback", &[]);
+            } else if let Err(e) = self.session.run(self.db, "commit", &[]) {
+                self.session.abort();
+                let _ = self.session.run(self.db, "rollback", &[]);
+                return self.error(&e);
+            }
+        }
+        match failed {
+            Some(e) => self.error(&e),
+            None => Ok(()),
+        }
+    }
+
+    /// `simple`'s statements, one after another: their results sent, until the first that fails (its error, not sent
+    /// yet).
+    fn statements(&mut self, script: &sql::Script) -> io::Result<Option<SqlError>> {
         for i in 0..script.len() {
-            let s = &match self.session.next_statement(self.db, &script, i) {
+            let s = &match self.session.next_statement(self.db, script, i) {
                 Ok(s) => s,
                 Err(e) => {
                     if e.code != "0A000" {
                         self.session.abort();
                     }
-                    return self.error(&e);
+                    return Ok(Some(e));
                 }
             };
             if s.copy_direction().is_some() {
                 match self.copy(s) {
                     Ok(()) => continue,
-                    Err(Fail::Sql(e)) => return self.error(&e),
+                    Err(Fail::Sql(e)) => return Ok(Some(e)),
                     Err(Fail::Io(e)) => return Err(e),
                 }
             }
@@ -2233,10 +2334,10 @@ impl Conn<'_> {
                     }
                     self.rows(&out, &[])?;
                 }
-                Err(e) => return self.error(&script.locate(i, e)),
+                Err(e) => return Ok(Some(script.locate(i, e))),
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn parse(&mut self, c: &mut Cur) -> Result<(), Fail> {

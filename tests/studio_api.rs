@@ -157,3 +157,50 @@ fn the_studio_api_needs_an_admin_token_to_start() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--studio-api needs an admin token"), "{out:?}");
 }
+
+/// Studio smoke: every read the Studio's pages make as they open (studio/src: App, Worldline, History, Changes,
+/// Agents, Sessions, Search, Settings), with the arguments they send, answers 200 and the JSON shape the page reads.
+/// A server change that breaks one breaks a page; this is the test that says which.
+#[test]
+fn every_call_the_studio_makes_on_load_answers() {
+    let (_s, port) = start("smoke", &["--studio-api", "--token", SERVER, "--admin-token", ADMIN]);
+    let ok = |op: &str, body: Value| -> Value {
+        let (status, r) = studio(port, Some(ADMIN), op, body.clone());
+        assert_eq!(status, 200, "{op} {body}: {r}");
+        assert!(r.is_object(), "{op}: {r}");
+        r
+    };
+    ok(
+        "sql",
+        json!({ "sql": "create table t (id int primary key, v text); insert into t values (1, 'alpha'), (2, 'beta')" }),
+    );
+    ok("sql", json!({ "sql": "create agent bot with (can = 'read,fork,write_own')" }));
+    ok("fork", json!({ "name": "w1" }));
+    ok("sql", json!({ "sql": "insert into t values (3, 'gamma')", "branch": "w1" }));
+
+    let r = ok("whoami", json!({}));
+    assert_eq!(r["mode"], "key", "{r}");
+    let r = ok("status", json!({}));
+    assert!(r["version"].is_string() && r["history"]["retention"].is_number(), "{r}");
+    let r = ok("tables", json!({}));
+    assert!(r["tables"].is_array(), "{r}");
+    let r = ok("worlds", json!({}));
+    assert!(r["branches"].as_array().unwrap().iter().any(|w| w["name"] == "w1"), "{r}");
+    for (branch, limit) in [("main", 400), ("w1", 8), ("w1", 200)] {
+        let r = ok("history", json!({ "branch": branch, "limit": limit }));
+        assert!(r["events"].is_array(), "history of {branch}: {r}");
+    }
+    let r = ok("diff", json!({ "branch": "w1", "limit": 100, "after": null, "deletes": true }));
+    assert!(r["changes"].is_array() && r["version"].is_number(), "{r}");
+    ok("diff", json!({ "branch": "w1", "count": true, "readers": true }));
+    let r = ok("agents", json!({}));
+    assert!(r["agents"].as_array().unwrap().iter().any(|a| a["name"] == "bot"), "{r}");
+    let r = ok("audit", json!({ "agent": null, "limit": 200 }));
+    assert!(r["events"].is_array(), "{r}");
+    let r = ok("sessions", json!({}));
+    assert!(r.is_object(), "{r}");
+    let r = ok("find", json!({ "branch": "main", "table": "t", "limit": 30, "text": "alpha" }));
+    assert!(r["total"].is_number() && r["hits"].is_array(), "{r}");
+    let r = ok("verify", json!({}));
+    assert!(r["pages"].is_number(), "{r}");
+}

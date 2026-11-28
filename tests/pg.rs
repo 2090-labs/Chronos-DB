@@ -130,6 +130,40 @@ fn transactions_and_branches_over_the_wire() {
     assert_eq!(b.query_one("select v from kv", &[]).unwrap().get::<_, i64>(0), 99);
 }
 
+/// Several statements in one simple Query run as one implicit transaction, as in Postgres: a failure in the third
+/// leaves the first two undone, and the client outside a block. One with its own BEGIN and COMMIT, one alone, and a
+/// world's statements run as they did.
+#[test]
+fn a_multi_statement_query_is_one_transaction() {
+    let (_server, port) = start("implicit", None);
+    let mut c = connect(port, "").unwrap();
+    let e = c
+        .batch_execute("create table t (id int primary key); insert into t values (1); insert into t values (1)")
+        .unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::UNIQUE_VIOLATION));
+    // (nothing of it is left: not even the table)
+    let e = c.batch_execute("select * from t").unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::UNDEFINED_TABLE));
+    // and the session is outside a block: the next statement isn't refused as in a failed one
+    c.batch_execute("create table t (id int primary key)").unwrap();
+    c.batch_execute("insert into t values (1); insert into t values (2)").unwrap();
+    assert_eq!(c.query_one("select count(*) from t", &[]).unwrap().get::<_, i64>(0), 2);
+    let e =
+        c.batch_execute("insert into t values (3); insert into t values (1); insert into t values (4)").unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::UNIQUE_VIOLATION));
+    assert_eq!(c.query_one("select count(*) from t", &[]).unwrap().get::<_, i64>(0), 2, "3 undone, 4 never ran");
+    // its own BEGIN and COMMIT: as it says
+    c.batch_execute("begin; insert into t values (5); commit").unwrap();
+    // inside a block the client began, the statements are the block's
+    c.batch_execute("begin").unwrap();
+    c.batch_execute("insert into t values (6); insert into t values (7)").unwrap();
+    c.batch_execute("rollback").unwrap();
+    assert_eq!(c.query_one("select count(*) from t", &[]).unwrap().get::<_, i64>(0), 3);
+    // a world's statements go on each as it runs, as before
+    c.batch_execute("create world w1; use world w1; insert into t values (8)").unwrap();
+    assert_eq!(c.query_one("select count(*) from t", &[]).unwrap().get::<_, i64>(0), 4);
+}
+
 #[test]
 fn dates_over_the_wire() {
     let (_server, port) = start("dates", None);
@@ -978,7 +1012,7 @@ fn settings_that_change_answers_take_only_what_chronos_does() {
     assert_eq!(show(&mut c, "work_mem"), "4MB");
     // the settings list is Postgres's, all of it
     let n: i64 = c.query_one("select count(*) from pg_settings where name not like '%.%'", &[]).unwrap().get(0);
-    assert_eq!(n, 363);
+    assert_eq!(n, 362);
 }
 
 /// A value's bytes as they came, whatever its type.

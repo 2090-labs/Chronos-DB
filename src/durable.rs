@@ -10,6 +10,11 @@
 //!   write to a durable world ─> logged now ─> group fsync ─> acknowledged
 //!   crash ─> open ─> durable worlds as they were acknowledged, not flagged
 //!
+//! Without being asked: a world held for a person, its merge held for review or proposed (`PROPOSE MERGE`), is
+//! made durable as it is held, since it may wait days (`ALTER SYSTEM SET durable_worlds = held`, the default);
+//! `all` makes every world durable at its fork, `off` none but those asked for. Durable worlds share main's fsync, so
+//! `all` costs every world's writes main's latency.
+//!
 //! With `synchronous_commit = off` nothing waits for the disk, main included, and a durable world
 //! is as durable as main then: no more.
 //!
@@ -40,6 +45,13 @@ use std::sync::atomic::Ordering;
 
 /// Metadata key marking a durable world.
 pub(crate) const DURABLE: &str = "_sonos_durable";
+/// `durable_worlds` (`Setting::DurableWorlds`): worlds held for review or proposed are made durable (the default)
+pub(crate) const HELD: u64 = 0;
+/// `durable_worlds = off`: only those made `WITH (durable)`
+pub(crate) const OFF: u64 = 1;
+/// `durable_worlds = all`: every world, at its fork (not a transaction's own)
+pub(crate) const ALL: u64 = 2;
+
 /// Metadata key holding a world's pinned checkpoints: label -> {root, at, until}.
 pub(crate) const PINS: &str = "_sonos_pins";
 /// Metadata key holding a world's lease epoch (set by the gateway's TRANSFER; absent: 0).
@@ -135,6 +147,20 @@ impl Core {
             _ => return Err(bad("durable must be true or false".into())),
         }
         Ok(())
+    }
+
+    /// World `b` is held for a person (a merge held for review, a proposal): it may wait days, so unless
+    /// `durable_worlds = off`, it is made durable first, its writes so far on disk before the hold is answered, and a
+    /// crash while it waits loses none of them, nor flags it.
+    pub(crate) fn hold_durable(&self, b: &str) -> Result<()> {
+        if self.setting(crate::Setting::DurableWorlds) == OFF {
+            return Ok(());
+        }
+        let br = self.branch(b)?;
+        if is_durable(&br) {
+            return Ok(());
+        }
+        self.set_durable(b, &br, Json::Bool(true))
     }
 
     /// After world `name` is forked: if durable, it and its (empty) read set are on disk before the fork is answered.

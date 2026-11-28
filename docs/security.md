@@ -42,7 +42,7 @@ The user name chooses how the client proves who it is. An agent proves with SCRA
 | `--token T` | `user=<agent>`, `password=<its token>` | that agent |
 | any | `user=<role>`, `password=<its password>` | that role, with its privileges |
 | `--token T`, or an agent user | a wrong or missing password | refused: `28P01 password authentication failed for user "..."` (an agent made by an older Chronos, on loopback without `--token`, before its first login: `28P01 wrong password: use the server's token, or the agent's`) |
-| any | from an address with more than 10 wrong passwords lately | refused at once until it has waited: `28P01 too many failed logins from this address: try again in N s` |
+| any | from an address, or for a role, with more than 10 wrong passwords lately | refused at once until it has waited: `28P01 too many failed logins from this address or for this role: try again in N s` |
 | `--token T` | a role without a password | refused: `28P01`, as Postgres refuses it |
 | `--safe` | anyone who isn't an agent, a role with its password, or the admin token (the server token included, loopback without a token too) | the guest |
 | `--admin-token A` (with or without `--safe`) | any user, `password=A` | the database's own user |
@@ -58,12 +58,37 @@ psql "postgres://bot:chronos_4f…@db.internal:5433/agent_7"            # agent 
 - **A role that proves its own password is that role,** with the privileges it was given, never the guest: a role's password is a credential the database's own user made on purpose. The guest stands in for a name that proves only the server token.
 - **Agents and the guest never read the passwords roles keep** (`pg_authid.rolpassword` and `pg_shadow.passwd` are 42501 to them, as to a role that isn't a superuser), so they can't answer a role's MD5 challenge with its hash.
 - **A disabled or dropped agent** can't log in (`28P01`, after the same SCRAM exchange as a wrong token). An open session of an agent that's disabled is refused from its next statement.
+
+### Client certificates (Postgres port)
+
+```bash
+chronos serve mydb --tls-cert cert.pem --tls-key key.pem --tls-client-ca clients-ca.pem --tls-client-cert require
+psql "host=db.internal port=5433 user=ada dbname=main sslmode=verify-full sslrootcert=cert.pem sslcert=ada.crt sslkey=ada.key"
+```
+
+A client certificate signed by the CA in `--tls-client-ca` (`CHRONOS_TLS_CLIENT_CA`), whose subject common name (CN)
+is the user name, logs that role or agent in with no password, as Postgres's `cert` login does.
+
+| `--tls-client-cert` | A client with a certificate whose CN is its user | Any other client |
+|---|---|---|
+| `off` (the default; a CA alone means `optional`) | not asked for one: logs in as the table above says | as the table above says |
+| `optional` | that role or agent, no password | as the table above says; a certificate from another CA fails the TLS handshake |
+| `require` | that role or agent, no password | refused: no certificate, or one from another CA, fails the handshake; one naming another user is `28000` |
+
+- **Who a certificate is:** a role made with `CREATE ROLE ... LOGIN` gets its own privileges; an agent acts as that
+  agent (a disabled one is refused). A certificate for a name that is neither is refused (`28000`): the server's
+  own user and the guest are reached with a token, never a certificate.
+- **A role's `VALID UNTIL`** is its password's, as in Postgres: a certificate login doesn't check it.
+- **The HTTP port** uses the same TLS settings: with `require` an HTTPS client must send a certificate from the CA
+  too, but a request is still identified by its token, not the certificate.
+- **Not yet:** certificate revocation lists or OCSP, a CN-to-user map (`pg_ident.conf`), and LDAP or GSSAPI.
+- A certificate login is in the security audit as `postgres cert`; failed ones too, with why.
 - **An agent's name takes only its token**, not the server's or admin token (a role's name takes only its password). An agent with a role of its name logs in as the agent; the role's password doesn't log that name in.
 - **Which names exist doesn't show before logging in.** With `--token`, every name gets SCRAM with the same iteration count and a salt of its own, the same each time: a role's or agent's verifier's salt, or for any other name one made from the name and a secret the server draws at start, as Postgres's mock authentication does. A login that can't succeed runs the whole exchange and gets `28P01`, and every SCRAM login takes its last step in the same time, so how long a login takes doesn't tell either. See [Postgres compatibility](postgres-compatibility.md#connecting) for what still shows.
 - **The database name** is the world to start on (`main`, a world's name or ID, or `name@when` to read the past). An unknown one is `3D000`, and so is a session's transaction world (`_tx_…`): it is that session's own, on this port, over the HTTP API (`404 no world`) and for `USE WORLD` alike.
-- **Failed logins slow down, per client address,** on this port and the HTTP API together: after 10 wrong passwords or tokens, the address waits 1 s before its next try, then 2 s, 4 s, up to 60 s; a try during the wait is refused at once (here `28P01 too many failed logins from this address`, over HTTP `429`), the right password too. The count is forgotten 15 minutes after the address's last failure (a login that succeeds doesn't reset it, or one good credential would let a client guess others at full speed), and lives in memory only. `CHRONOS_LOGIN_FREE_TRIES` changes the 10. Clients behind one proxy share its address.
+- **Failed logins slow down, per client address and per role,** on this port, the HTTP API and the Studio's sign-in together: after 10 wrong passwords or tokens from an address, or for one role or agent name from any addresses, the next try waits 1 s, then 2 s, 4 s, up to 60 s; a try during the wait is refused at once (here `28P01 too many failed logins from this address or for this role`, over HTTP `429`), the right password too. A login counts from the moment it begins: connections opened at once don't each get a free try before any has failed; past the free tries they take turns (each waits, up to 10 s, for one before it to end), so a pool opening many connections with the right password still gets them all. A role's count means someone guessing its password from many addresses slows its own logins too, past the free tries, by at most 60 s a try. The count is forgotten 15 minutes after the address's last failure (a login that succeeds doesn't reset it, or one good credential would let a client guess others at full speed), and lives in memory only. `CHRONOS_LOGIN_FREE_TRIES` changes the 10. Clients behind one proxy share its address.
 - **TLS:** with `--tls-cert` and `--tls-key`, a connection that doesn't start TLS is refused (`28000 this server requires TLS`). Without them, a client asking for TLS is told no and carries on in plain text, which is why a server listening on anything but loopback needs TLS (or `--insecure-no-tls`). See [transport](#transport-tls).
-- **Cancel requests** name a connection by its backend key, whose secret comes from the system's random number generator, so a cancel can't be forged by guessing it.
+- **Cancel requests** name a connection by its backend key, whose secret comes from the system's random number generator. The secret is 32 bits, as Postgres's before 17, so guessing is slowed instead: at most 10 cancel requests a second are looked at per client address (this machine's too), and 100 a second from all addresses together (`CHRONOS_CANCEL_RATE`, 0 for none); past that one is dropped unread, as one with a wrong secret.
 - **psql's catalog queries** (`\d`, `\dt`, `\l`), which this port answers itself, get the same checks as any statement first (an agent's rights, a role's privileges).
 
 ### HTTP (`chronos serve`, port 7070)
@@ -72,7 +97,7 @@ Clients send `Authorization: Bearer <token>` (the word `Bearer`, one space, the 
 
 | Request | Gets |
 |---|---|
-| `GET /v1/health` | always answered, no auth |
+| `GET /v1/health` | always answered, no auth; the exact version only with the server's or the admin token (or with no server token, when only this machine may call) |
 | no header, server has no token at all (loopback only) | the database's own user; the guest with `--safe` |
 | no header, server has `--admin-token` but no `--token` | the guest |
 | no header, server has `--token` | `401 missing token` |
@@ -220,7 +245,7 @@ All are off (`0`) by default, for agents and for the guest.
 |---|---|---|---|
 | `max_worlds` | its live worlds at once | refused, `42501` | 403 |
 | `max_changes` | rows each of its worlds may change since its fork, across restarts. Every row counts: statements, transactions (at `COMMIT`), restores, worlds merged into it | refused, `42501` | 403 |
-| `writes_per_minute` | statements, batches and API writes, as a token bucket that holds a minute's worth | refused, `53400` | 429 |
+| `writes_per_minute` | statements, batches and API writes, and refused merges, as a token bucket that holds a minute's worth | refused, `53400` | 429 |
 | `world_ttl` | how long its worlds live | discarded by the background worker (every 30 seconds), logged as `system` | |
 | `max_query_ms` | how long one of its SQL statements runs. It may lower its `statement_timeout`, never raise it past this | stopped, `57014` | 400, with `"code": "57014"` |
 | `max_concurrent` | its statements and HTTP requests running at once | refused, `53300` | 429 |
@@ -296,7 +321,7 @@ Set by the operator where the process starts, and not by anyone inside the datab
 Fixed and environment limits:
 
 - **Memory:** `CHRONOS_WORK_MEM` (default `256MB`) per grouping, sort or join before it spills; `CHRONOS_CACHE_MB` (default 256) for the page cache. `CHRONOS_MAX_MEMORY_BYTES` caps the whole process softly: while it holds more resident memory than that, new statements are refused (`53200`), and one already running is not stopped. A query's result is held whole before it's sent.
-- **HTTP:** request headers up to 64 KB (`431`), bodies up to 32 MB (`413`), sent with `Content-Length` (chunked bodies get `411`) and `Content-Type: application/json` (`415`); a request is checked (token, `Origin`, `Host`) from its headers before its body is read and must arrive within 2 minutes (`CHRONOS_REQUEST_TIMEOUT`, seconds); a connection idle for 60 seconds is closed. At most 1000 connections at once (`503`; `CHRONOS_MAX_CONNECTIONS`, lowered to what the process's open-file limit holds: about one connection per 8 descriptors after 256 for the server itself; the soft limit is raised to the hard one at start).
+- **HTTP:** request headers up to 64 KB (`431`), bodies up to 32 MB (`413`; 64 KB for `/v1/health` and `/metrics`, which take no token), sent with `Content-Length` (chunked bodies get `411`) and `Content-Type: application/json` (`415`); a request is checked (token, `Origin`, `Host`) from its headers before its body is read and must arrive within 2 minutes (`CHRONOS_REQUEST_TIMEOUT`, seconds); a connection idle for 60 seconds is closed. At most 100 requests a second per token, and with no token per client address (`429` with `Retry-After`; `CHRONOS_RATE_LIMIT`, 0 for none). At most 1000 connections at once, plus 4 kept for requests with the admin token (`503`; `CHRONOS_MAX_CONNECTIONS`, lowered to what the process's open-file limit holds: about one connection per 8 descriptors after 256 for the server itself; the soft limit is raised to the hard one at start).
 - **Postgres:** messages up to 64 MB (a bigger one is read and dropped, and answered `54000` with the connection kept; past 1 GB, as Postgres, `08P01` and closed), and under 10 kB until login, which must finish within 60 seconds (`CHRONOS_LOGIN_TIMEOUT`, seconds). At most 1000 connections at once (`53300` `sorry, too many clients already`; `CHRONOS_MAX_CONNECTIONS`, counted with the HTTP API's connections, lowered to what the process's open-file limit holds, which `SHOW max_connections` says); no idle timeout after login unless the session sets `idle_in_transaction_session_timeout` (FATAL `25P03`) or `idle_session_timeout` (FATAL `57P05`), as in Postgres, except inside `COPY ... FROM STDIN`, which holds its world's writes while it reads: a client that sends no data for 60 seconds is dropped and its COPY undone (`CHRONOS_COPY_IDLE`, seconds).
 - **Browsers:** HTTP refuses any request with an `Origin` header (`403`), and a server without a token answers only loopback `Host` names, so web pages can't reach it (no CSRF or DNS rebinding).
 - **Simulations:** at most 1,048,576 worlds, and within `max_worlds`.
@@ -311,7 +336,7 @@ psql "postgres://app:$CHRONOS_TOKEN@10.0.0.5:5433/main?sslmode=verify-full&sslro
 
 - **Both ports:** HTTP becomes HTTPS only, and Postgres refuses connections that don't use TLS. A Postgres client that sends anything between asking for TLS and the handshake is dropped.
 - **Files:** PEM, the certificate chain first; the key as PKCS#8, PKCS#1 or SEC1. TLS 1.2 and 1.3 (rustls). A certificate change takes a restart.
-- **No client certificates:** clients are identified by token only.
+- **Client certificates** (`--tls-client-ca`, `--tls-client-cert optional|require`): see [client certificates](#client-certificates). Without them clients are identified by token or password.
 - **TLS protects tokens, it doesn't replace them.** Without TLS, the Postgres password and the HTTP bearer token cross the network in the clear: so `chronos serve` refuses to listen on anything but loopback without `--tls-cert` and `--tls-key`, unless `--insecure-no-tls` says something else encrypts the connection (a VPN, a TLS proxy in front, a container whose port is published only on the host's `127.0.0.1`), and then warns at start.
 - **`chronos import postgres://...`** never sends a password in the clear or as MD5 to a server it hasn't checked: a source that asks for one (`password` or `md5` in its `pg_hba.conf`) is refused unless the connection is TLS with the server's certificate checked for its name (`sslmode=verify-full`; the default `prefer`, and `require`, encrypt without checking whose certificate it is, so anyone on the way could be the one asking, and `verify-ca` checks only that a trusted CA issued it, for any name) or `--allow-plaintext-password` is given. SCRAM-SHA-256, Postgres's default, never sends the password, so it goes over either. Connecting gives up after `connect_timeout` seconds (30 unless the URL says), and a source silent for 10 minutes is dropped.
 
@@ -337,6 +362,10 @@ CHRONOS_KEY_FILE=/run/secrets/chronos chronos serve mydb  # a new folder is encr
 
 See [operations](operations.md#encryption-at-rest).
 
+### Masking at import
+
+`chronos import ... --mask email=hash,phone=partial` keeps personal data out of the folder altogether: the values are replaced before they are stored, so no page, log record, spill file or backup holds them, encrypted or not, and no capability (`unmask` included) can show them. Hashes are keyed (`CHRONOS_MASK_KEY`, or the database's own mask key), so they can't be looked up in a table of likely values, and equal values still hash alike, so joins work. Use it for a copy agents test or develop on; for a database that must keep the real values, mask on read with `SET MASKED` instead. See [the CLI reference](reference/cli.md). An attached folder can't mask at import: see [designs/masking-attached.md](designs/masking-attached.md).
+
 ### Spill files
 
 | Spilled by | Where | Named | Encrypted with the database |
@@ -353,11 +382,55 @@ Spill files are created new (never reusing a file already there) and readable by
 - **Object storage** (`--features s3`): credentials come from the `AWS_*` environment variables and are never written to the folder. Uploads are the same bytes, so an encrypted database is encrypted in the bucket.
 - **The one-process-per-folder lock and the bucket's `lease`** stop accidental second writers, and `--takeover` fences off a dead one. They aren't a security boundary: anyone who can write the bucket can take the lease.
 
+### Data deletion, residency and keys
+
+What a `DELETE` (or `DROP TABLE`, or `DROP WORLD`) removes, and when. This is what the code does today, for a
+database you run yourself; Chronos Cloud is a different service and not covered here.
+
+| Where the old row is | Gone when | In the code |
+|---|---|---|
+| Queries, now | at once | |
+| History (`AS OF`, `RESTORE`, `UNDO`) | at the first checkpoint after `history_retention` has passed | `disk::prune`, `src/disk.rs:1292`, run by every checkpoint (`:1209`) |
+| The log on disk | the same checkpoint: segments older than the oldest history kept are deleted | `src/disk.rs:1299` |
+| Pages on disk | maybe never: see below | `Pages::compact`, `src/pages.rs:594` |
+| Backups | only when you delete the backup | `src/backup.rs:1`, `src/disk.rs:1469` |
+| The bucket (`--remote`) | a rewritten pack and old log objects are deleted from it; history isn't promised to leave it | `src/pages.rs:640`, `src/wal_ship.rs:572` |
+
+- **The history window.** `history_retention` is one hour for a new database and 30 days for a folder made before
+  that default (`src/disk.rs:1308`, `:1322`); the server's `history_retention_ms` limit caps it
+  (`src/limits.rs:80`). Change it with `ALTER SYSTEM SET history_retention = '10 minutes'` (`'0'` keeps none).
+  History is cut at checkpoints only, and the newest history copy from before the window is kept, so the past stays
+  readable up to one checkpoint interval longer than the setting. A read before the window fails with `22023`,
+  `history starts at <time>; see the retention setting`.
+- **Checkpoints** run when the log passes 64 MB, after many rows or worlds are dropped, or near the disk cap
+  (`src/lib.rs:1282`, `src/disk.rs:29`). A quiet database may not checkpoint for a long time: run `CHECKPOINT` to
+  apply the window now.
+- **Pages on disk are not scrubbed.** Pages are shared between versions and worlds, and a page no version or kept
+  history reaches is only dropped from the index (`src/pages.rs:604`). The bytes go when the cleanup rewrites their
+  pack, and it rewrites a pack only once less than half of it is still in use (`src/pages.rs:618`). So a deleted
+  row's bytes can stay in a pack file with no time limit. Nothing overwrites them in place. With encryption at rest
+  they are unreadable without the key.
+- **A discarded world** stays readable through history (`AS OF`) until its history copies are cut, then it is the
+  same as a deleted row.
+- **To purge sooner:** lower `history_retention` (or set it to `'0'`), run `CHECKPOINT`, delete the backups and
+  bucket copies that hold the old data, and, to take the bytes off disk, copy the rows you keep into a new database
+  and delete the old folder. `CHECKPOINT WORLD ... PIN` keeps history past the window until the pin runs out.
+- **Residency.** The data is wherever you run the server, its folder, its backups and its bucket. Nothing is sent
+  anywhere else: the bucket is the one you name with `--remote`.
+- **Keys.** The encryption key is yours (`CHRONOS_KEY` or `CHRONOS_KEY_FILE`), never stored in the folder, only a
+  check value (`src/crypt.rs:10`). Backups and bucket copies hold the encrypted bytes. There is no key rotation and
+  no KMS yet.
+
 ## Audit trail
 
 What's recorded:
 
-- **`SHOW SECURITY AUDIT [LIMIT n]`** (the database's own user, or an agent with `admin`): privileged actions since the server started, newest first: `at`, `actor` (`owner` for the database's own user), `action` (`create agent`, `alter agent`, `rotate token`, `drop agent`, `create merge policy`, `alter merge policy`, `drop merge policy`, `alter system`) and `target`. It is kept in memory (the newest 1000 events), so a restart empties it; each event is also written to the server's log as a `security` line.
+- **`SHOW SECURITY AUDIT [SINCE 't'] [LIMIT n]`** (the database's own user, or an agent with `admin`): privileged actions and logins, newest first (100 unless `LIMIT`): `at`, `actor` (`owner` for the database's own user; for a login, the name it gave), `action` (`create agent`, `alter agent`, `rotate token`, `drop agent`, `create merge policy`, `alter merge policy`, `drop merge policy`, `grant on world`, `revoke on world`, `transfer world`, `assign world`, `alter system`, `login`, `login failed`), `target` (for a login, how: `postgres scram`, `postgres md5`, `postgres password`, `postgres trust`, `http token`, `http admin token`, with why it was refused when it was not a wrong password), `addr` (the client's address) and `outcome` (`ok` or `refused`). `SINCE` takes a time or a time ago (`'-7 days'`).
+  - **Kept on disk:** a database in a folder appends it to `audit/YYYY-MM.jsonl` (a file a month, UTC; one JSON object a line; never rewritten), sealed line by line with the database's key when it's [encrypted](#encryption-at-rest). It survives restarts, and backups carry it. A privileged action is synced before it returns; a login is written at once but synced with the next privileged action, so a login costs no fsync (a process crash loses none, a power cut may lose the last few).
+  - **Kept how long:** `ALTER SYSTEM SET audit_retention = '400 days'` (`SHOW audit_retention`; at least a day; `0` is the default, 365 days), apart from `history_retention`. Whole months past it are removed. Only the database's own user may shorten it (an admin agent gets 42501), and the change is itself in the trail.
+  - **Logins:** every Postgres login, let in or refused (a wrong password, a role past `VALID UNTIL`, `NOLOGIN`, waiting after too many failures), with its address. Over HTTP, a wrong token, a wait after too many, and every use of the admin token; a request with an agent's or the server's token is not one line each. Passwords and tokens are never recorded.
+  - **Export:** `chronos audit export <folder> [--since t]` prints it as JSON lines, oldest first, beside a running server (an encrypted folder needs `CHRONOS_KEY`). Each event is also written to the server's log as a `security` line, for shipping elsewhere.
+  - A database in memory keeps the newest 1000 events in memory only.
 
 - **`SHOW AUDIT [FOR AGENT name] [LIMIT n]`** (HTTP `audit`, admin only): what agents, the guest and `system` did, newest first: `at`, `agent`, `world`, `action` (`write`, `fork from …`, `merge into …`, `merge part into …`, `discard`, `metadata`) and `rows`. It's read from the log, so it survives restarts and lasts as long as history does.
 - **`SHOW HISTORY`** (HTTP `history`): each world's forks, writes, commits, merges and discards, with who unrecorded.
@@ -365,7 +438,7 @@ What's recorded:
 - **Agents:** `created` and `disabled` in `SHOW AGENTS`.
 - **Metrics** (`SHOW METRICS`, `GET /metrics`): counts of operations, `errors` and `conflicts`, per database, not per client.
 
-Not recorded: who, when it's the database's own user (the shell, the server or admin token, MCP without `--agent`): its changes are in `SHOW HISTORY` but not in the audit trail. Nor reads, logins, failed logins or client addresses. Creating, changing or dropping an agent, and rotating its token, are in `SHOW SECURITY AUDIT` only until the next restart. Lowering `history_retention` drops the audit trail with the history, and a database in memory keeps none.
+Not recorded: who, when it's the database's own user (the shell, the server or admin token, MCP without `--agent`): its changes are in `SHOW HISTORY` but not in the agents' audit trail (`SHOW AUDIT`, which lowering `history_retention` shortens with the history; the security audit has its own `audit_retention`). Nor reads. The security audit's lines aren't chained by hashes: someone who can write the folder can remove one unseen (the server's log, shipped elsewhere, is the copy they can't reach).
 
 ## A hardened deployment
 
@@ -404,7 +477,7 @@ Found in a full code review on 2026-09-26 and still open on `main` (the review's
 - **A panic can leave internal locks poisoned.** Most counters and flags recover, but a panic while the database holds one of its internal read-write locks (the list of worlds, a world's state, checkpoints) makes later writes fail until a restart.
 - **An agent made by an older Chronos needs one HTTP request first.** Its token was kept only as a hash, so no SCRAM exchange can check it: on a server with `--token` it is asked for SCRAM like every name and refused until it has used its token once over the HTTP API, which keeps a verifier of it. On loopback without `--token` it may send its token in the clear once instead, and is asked for a cleartext password until then, which tells it apart from others there. `ALTER AGENT ... ROTATE TOKEN` also gives such an agent a verifier, with a new token. There is no `pg_hba.conf`.
 - **Names that still show.** A role whose password is kept as an md5 hash is asked for MD5 (as under Postgres's `md5` method). The secret mock salts are made from is drawn at each start, so a name with no verifier gets a new salt after a restart where a role keeps its own; Postgres keeps its secret across restarts.
-- **No request-rate limits** on either port beyond agents' own quotas and the wait after failed logins (connections are capped at 1000, both ports together, `CHRONOS_MAX_CONNECTIONS`; and at 64 per client address until each one has logged in or sent an admitted request).
+- **Rate limits are this server's alone.** Requests (100 a second per token, `CHRONOS_RATE_LIMIT`) and new connections (20 a second per client address, both ports together, `CHRONOS_CONN_RATE`) are counted by each process, so servers behind one balancer each allow that much; clients on loopback aren't limited. Connections are capped at 1000, both ports together (`CHRONOS_MAX_CONNECTIONS`), with 4 more kept for the admin token over HTTP, and at 64 per client address until each one has logged in or sent an admitted request.
 
 No longer open: a statement nested more than 400 levels deep is refused with 54001 (`statement is too complex`) rather than overflowing the stack; `$N` past `$65535` is refused with 42P02; regular expressions and text-search queries are limited (54001 / 2201B); `repeat()`, `lpad()`, `rpad()` and `format()` widths past 1 GB are refused with 54000.
 
