@@ -976,6 +976,21 @@ impl Exec<'_> {
             }
         }
         let key = PartKey { strategy, parts, extras };
+        // an operator class a part names is one of its method's (hash's, else btree's): Postgres's own, an
+        // extension's, or one made with CREATE OPERATOR CLASS (ResolveOpClass: 42704)
+        let am = if strategy == Strategy::Hash { "hash" } else { "btree" };
+        for i in 0..key.parts.len() {
+            let Some(o) = key.ops(i) else { continue };
+            let made = |v: &View| -> Result<bool> {
+                Ok(userdefs::opclass_made(v, o, am)? || userdefs::opclass_made(v, rel_part(o), am)?)
+            };
+            let known = indexam::has_class(am, rel_part(o))
+                || made(&self.db.view_tx(self.branch)?)?
+                || with_path_view(|w| made(w)).transpose()?.unwrap_or(false);
+            if !known {
+                return err("42704", format!("operator class \"{}\" does not exist for access method \"{am}\"", rel_part(o)));
+            }
+        }
         for (ty, what) in key.types(t)?.into_iter().zip(0..) {
             let c = key.parts.get(what);
             let _ = c;

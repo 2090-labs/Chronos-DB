@@ -590,6 +590,14 @@ impl Core {
             }
         }
         let was = world.owner.clone();
+        // given away by an agent: the world keeps its owner's merge policy (see `agents::HELD_POLICY`); a person, or an
+        // admin agent, hands it over as it is
+        let held = match actor.is_empty() || self.agent(&actor).is_ok_and(|a| a.may(Can::Admin)) {
+            true => None,
+            false => world.meta.get(agents::HELD_POLICY).cloned().or_else(|| {
+                was.as_deref().and_then(|o| self.agent(o).ok()).and_then(|a| a.policy.clone()).map(Json::String)
+            }),
+        };
         let mut epoch = 0;
         self.put_world_meta(&w, |meta| {
             epoch = meta.get(EPOCH).and_then(Json::as_u64).unwrap_or(0) + 1;
@@ -602,6 +610,9 @@ impl Core {
             }
             meta.insert(agents::OWNER.into(), json!(to));
             meta.insert(EPOCH.into(), json!(epoch));
+            if let Some(p) = held {
+                meta.insert(agents::HELD_POLICY.into(), p);
+            }
             match fenced.is_empty() {
                 true => meta.remove(FENCED),
                 false => meta.insert(FENCED.into(), Json::Array(fenced)),

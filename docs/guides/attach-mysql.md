@@ -85,6 +85,15 @@ rather than a silent difference.
 inserts, updates and deletes. A table whose columns changed in MySQL is left as it was, and the refresh says to
 attach again. Columns don't come over by a refresh yet.
 
+On the timer (`serve --refresh-every`), a table whose `information_schema.TABLES.UPDATE_TIME` and `CREATE_TIME`
+haven't moved since the last refresh that read every table isn't read again (its columns are still checked; the
+answer lists it in `unread`). InnoDB sets `UPDATE_TIME` at each commit that writes the table, to the second, so a
+table's time is trusted only once it is before MySQL's clock at the read: a commit in the same second can't go unseen.
+The statistics cache of MySQL 8 is turned off for the read (`information_schema_stats_expiry = 0`); where it can't be,
+every table is read. A partitioned table, and any table after MySQL restarts (`UPDATE_TIME` isn't kept through a
+restart) until its next commit, is read every time, and every table is read whole at least once an hour and after
+the engine restarts. `chronos refresh` reads every table.
+
 ## Reads checked against MySQL
 
 A world that checks its reads (`WITH (check_reads = true)`, or an agent whose merge policy asks for it) has what it

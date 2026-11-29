@@ -819,41 +819,98 @@ fn compares_builtin(l: Type, r: Type) -> bool {
     (num(l) && num(r)) || (text(l) && text(r)) || (own(l) && l == r)
 }
 
-/// For a placeholder call of a user's comparison operator (`=`, `<`, ...) with operands of these types: the
-/// built-in comparison when the call didn't name a schema and the operands are built-in types the built-in takes
-/// (pg_catalog comes first in Postgres's implicit search path, so a role's `public.=` on `int, int` doesn't replace
-/// `1 = 1` for every other role), or when no definition of it takes them. Postgres picks a user's `=` only for
-/// operands of its types, so `oid = oid` stays the built-in one after `CREATE OPERATOR alter1.= (leftarg =
-/// alter1.ctype, ...)`. An operand whose type can't be told (a null, a quoted literal) fits any definition.
+/// Whether a user's operator `o` has the symbol and operand types of one of pg_catalog's own (`||` on text, text;
+/// `+` on int, int): one a bare call never reaches, as pg_catalog comes first in Postgres's implicit search path and
+/// hides an operator of the same signature in any schema after it. Only `OPERATOR(schema.sym)` calls it. (A type
+/// made with CREATE TYPE, or a base type's, which stands as its representation's oid here, is no built-in's.)
+fn shadowed(o: &OpDef) -> bool {
+    let oid = |t: &Option<Type>| match t {
+        None => Some(0),
+        Some(Type::Base(_) | Type::Enum(_) | Type::Record(_)) => None,
+        Some(t) => Some(i64::from(t.oid())).filter(|&o| o < 16384),
+    };
+    let (Some(l), Some(r)) = (oid(&o.left), oid(&o.right)) else { return false };
+    super::catalog::opers().iter().any(|b| b.1 == o.sym && b.2 == l && b.3 == r)
+}
+
+/// Whether every user operator of symbol `sym` and this arity is `shadowed`: a bare call of the symbol is then
+/// always the built-in, and is read as the built-in is (CHRONOS-366).
+fn all_shadowed(sym: &str, binary: bool) -> bool {
+    let d = DEFS.lock().unwrap();
+    let mut same = d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary).peekable();
+    same.peek().is_some() && same.all(shadowed)
+}
+
+/// Whether an operand of type `g` is of declared type `w`: an enum by its name, as a statement's and a stored
+/// definition's may hold the same enum at different places (see `enum_by_name`).
+fn same_type(w: Option<&Type>, g: &Type) -> bool {
+    match (w, g) {
+        (Some(w @ Type::Enum(_)), Type::Enum(_)) => w.name() == g.name(),
+        (w, g) => w == Some(g),
+    }
+}
+
+/// Whether user operator `o` takes operands of these types: each one whose type can be told (not a null or a quoted
+/// literal) is of the type it declares, and at least one can be told (`'a' || 'b'`, of two unknowns, is the
+/// built-in's: Postgres reads unknowns as text first).
+fn takes_operands(o: &OpDef, tys: &[Option<Type>]) -> bool {
+    let want = [o.left, o.right];
+    let mut known = false;
+    for (w, g) in want.iter().zip(tys) {
+        if let Some(g) = g {
+            known = true;
+            if !same_type(w.as_ref(), g) {
+                return false;
+            }
+        }
+    }
+    known
+}
+
+/// For a placeholder call of a user's binary operator whose symbol is a built-in's too (`=`, `<`, ..., `||`, `->`,
+/// `&&`, ...: `COMPARISONS` and `CONCAT_OPS`) with operands of these types: the built-in operator, when the call
+/// didn't name a schema and no user definition of it that pg_catalog's doesn't hide (see `shadowed`) takes the
+/// operands (see `takes_operands`). pg_catalog comes first in Postgres's implicit search path, so a role's `public.=`
+/// on `int, int` or `public.||` on `text, text` doesn't replace `1 = 1` or `'a' || 'b'` for every other role
+/// (CHRONOS-357, CHRONOS-366); and Postgres picks a user's operator only for operands of its types, so `oid = oid`
+/// stays the built-in one after `CREATE OPERATOR alter1.= (leftarg = alter1.ctype, ...)`. Built-in comparisons
+/// between built-in types (`compares_builtin`) are always the built-in's.
 pub(super) fn builtin_comparison(name: &str, tys: &[Option<Type>]) -> Option<Op> {
     let (sym, binary, named) = op_placeholder(name)?;
     if !binary || tys.len() != 2 {
         return None;
     }
-    let op = COMPARISONS.iter().find(|(s, _)| *s == sym)?.1;
+    let cmp = COMPARISONS.iter().find(|(s, _)| *s == sym).map(|c| c.1);
+    let op = cmp.or_else(|| super::CONCAT_OPS.iter().find(|(s, _)| *s == sym).map(|c| c.1))?;
     if named {
         return None;
     }
-    if let (Some(l), Some(r)) = (tys[0], tys[1])
+    if cmp.is_some()
+        && let (Some(l), Some(r)) = (tys[0], tys[1])
         && compares_builtin(l, r)
     {
         return Some(op);
     }
     let d = DEFS.lock().unwrap();
-    let fits = |want: &Option<Type>, got: &Option<Type>| got.is_none() || want == got;
     let takes = d
         .ops
         .iter()
-        .filter(|o| o.sym == sym && o.left.is_some())
-        .any(|o| fits(&o.left, &tys[0]) && fits(&o.right, &tys[1]));
+        .filter(|o| o.sym == sym && o.left.is_some() && !shadowed(o))
+        .any(|o| takes_operands(o, tys));
     (!takes).then_some(op)
 }
 
+/// Whether binary operator `sym` is one of pg_catalog's the binder can stand in for a user's (see
+/// `builtin_comparison`).
+fn builtin_binary(sym: &str) -> bool {
+    COMPARISONS.iter().any(|(s, _)| *s == sym) || super::CONCAT_OPS.iter().any(|(s, _)| *s == sym)
+}
+
 /// The call of operator `sym` with these arguments: its function's name, or the placeholder when several
-/// definitions of the symbol and arity differ in their functions (or the symbol is a built-in comparison's
+/// definitions of the symbol and arity differ in their functions (or the symbol is a built-in binary operator's
 /// too: see `builtin_comparison`). `named`: the call named the operator's schema.
 fn op_call_name(sym: &str, binary: bool, named: bool, def: &OpDef) -> String {
-    if binary && COMPARISONS.iter().any(|(s, _)| *s == sym) {
+    if binary && builtin_binary(sym) {
         let pre = if named { OP_NAMED } else { OP_CALL };
         return format!("{pre}{sym}:1");
     }
@@ -877,11 +934,15 @@ pub(super) fn op_funcs(name: &str) -> Option<Vec<String>> {
 /// The function a placeholder call stands for, given its arguments' types: the operator whose declared types match
 /// (a null or unknown argument matches any), else the first.
 pub(super) fn resolve_op_call(name: &str, tys: &[Option<Type>]) -> Option<String> {
-    let (sym, binary, _) = op_placeholder(name)?;
+    let (sym, binary, named) = op_placeholder(name)?;
     let d = DEFS.lock().unwrap();
-    let cands: Vec<&OpDef> = d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary).collect();
+    let mut cands: Vec<&OpDef> = d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary).collect();
+    // (a bare call never reaches one pg_catalog's hides, while another is there: see `shadowed`)
+    if !named && cands.iter().any(|o| !shadowed(o)) {
+        cands.retain(|o| !shadowed(o));
+    }
     let fits = |want: &Option<Type>, got: Option<&Option<Type>>| match (want, got) {
-        (Some(w), Some(Some(g))) => w == g,
+        (Some(w), Some(Some(g))) => same_type(Some(w), g),
         _ => true,
     };
     let chosen = cands
@@ -917,7 +978,8 @@ pub(super) fn hydrate() {
         let Ok(rows) = v.prefix(PREFIX) else { return d };
         for (k, raw) in rows.flatten() {
             let j: Json = serde_json::from_str(&raw).unwrap_or_default();
-            let ty = |x: &Json| x.as_str().and_then(Type::from_name);
+            // (an enum's name too: an operator on `mood` keeps its operand types, CHRONOS-366)
+            let ty = |x: &Json| x.as_str().and_then(|n| Type::from_name(n).or_else(|| super::known_enum(n)));
             if let Some(rest) = k.strip_prefix(&format!("{PREFIX}rule/")) {
                 if let Some((table, _)) = rest.rsplit_once('/') {
                     super::rules::note(table);
@@ -1279,16 +1341,22 @@ impl Parser {
     }
 
     /// After ALTER OPERATOR: `symbol (left, right) SET (...) | OWNER TO role | SET SCHEMA s`. The operator has to be
-    /// there; what SET gives (RESTRICT, JOIN, COMMUTATOR, ...) only tunes Postgres's planner, and is not kept.
+    /// there; OWNER TO is kept in its row (see `Exec::user_def`); what SET gives (RESTRICT, JOIN, COMMUTATOR, ...)
+    /// only tunes Postgres's planner, and is not kept, nor is SET SCHEMA.
     pub(super) fn alter_operator(&mut self) -> Result<Stmt> {
         let sym = self.operator_symbol()?;
         let (l, r) = self.operator_types()?;
+        let mut json = None;
+        if self.kw("owner") {
+            self.expect_kw("to")?;
+            json = Some(serde_json::json!({ "owner_to": self.name()? }).to_string());
+        }
         self.skip_rest();
         let missing = Some(format!("operator does not exist: {} {sym} {}", tname(&l), tname(&r)));
         Ok(Stmt::UserDef {
             needs: None,
             key: op_key(&sym, &l, &r),
-            json: None,
+            json,
             tag: "ALTER OPERATOR",
             missing,
             exists: None,
@@ -1818,6 +1886,10 @@ impl Parser {
             },
         };
         let Some(def) = operator(s, true) else { return Ok(false) };
+        // (a bare one every definition of which pg_catalog's hides is the built-in, read as it is: CHRONOS-366)
+        if !named && all_shadowed(s, true) {
+            return Ok(false);
+        }
         self.i += width;
         self.deeper(1)?;
         let r = self.add()?;
@@ -1846,6 +1918,9 @@ impl Parser {
             },
         };
         let Some(def) = operator(s, false) else { return Ok(None) };
+        if !named && all_shadowed(s, false) {
+            return Ok(None);
+        }
         self.i += width;
         self.calls = true;
         let r = self.nest(1, |p| p.add())?;
@@ -1917,6 +1992,27 @@ impl Exec<'_> {
             }
             return err(NO_TABLE, missing_table);
         }
+        // ALTER OPERATOR ... OWNER TO: a role its owner may become (a superuser any), kept in its row (CHRONOS-367;
+        // that the role running it owns the operator is `acl::ddl`'s check)
+        if tag == "ALTER OPERATOR"
+            && there
+            && let Some(role) = json.as_deref().and_then(|j| serde_json::from_str::<Json>(j).ok()).and_then(|c| {
+                c["owner_to"].as_str().map(String::from)
+            })
+        {
+            let reg = roles::registry(v.core)?;
+            let Some(new) = reg.named(&role) else {
+                return err("42704", format!("role \"{role}\" does not exist"));
+            };
+            if let Some(who) = roles::current().filter(|w| !w.superuser)
+                && !reg.can_set(who.oid, new.oid)
+            {
+                return err("42501", format!("must be able to SET ROLE \"{role}\""));
+            }
+            let mut row: Json = serde_json::from_str(&v.get(key)?.unwrap_or_default()).unwrap_or_default();
+            row["owner"] = Json::from(new.oid);
+            return Ok(vec![(key.to_string(), Some(row.to_string()))]);
+        }
         if tag.starts_with("ALTER") {
             return match (there, missing, json) {
                 (false, Some(m), _) if m.starts_with(SKIP) => {
@@ -1948,7 +2044,11 @@ impl Exec<'_> {
                     notice("NOTICE", m[SKIP.len()..].to_string());
                     Ok(vec![])
                 }
-                Some(m) => err(if tag.contains("OPERATOR") { "42883" } else { "42704" }, m.clone()),
+                // (an operator is looked up as a function is, 42883; a class or family isn't, 42704)
+                Some(m) => {
+                    let operator = tag.contains("OPERATOR") && !tag.contains("CLASS") && !tag.contains("FAMILY");
+                    err(if operator { "42883" } else { "42704" }, m.clone())
+                }
                 None => Ok(vec![]),
             },
             None => {
@@ -2504,6 +2604,27 @@ pub(super) fn schema_defs(v: &View, schema: &str) -> Result<Vec<(String, &'stati
             }
         }
     }
+    // a configuration of another schema whose mappings name one of its dictionaries depends on it, and goes with it
+    // (as Postgres's does)
+    let at = format!("{PREFIX}tsdictionary/");
+    let dicts: Vec<&str> = out.iter().filter_map(|(k, _, _)| k.strip_prefix(at.as_str())).collect();
+    let mut configs = vec![];
+    if !dicts.is_empty() {
+        let at = format!("{PREFIX}tsconfiguration/");
+        for r in v.prefix(&at)? {
+            let (k, raw) = r?;
+            let j: Json = serde_json::from_str(&raw).unwrap_or_default();
+            let theirs = j["schema"].as_str().unwrap_or("public");
+            let maps_one = j["maps"].as_array().into_iter().flatten().any(|m| {
+                m[1].as_array().into_iter().flatten().any(|d| d.as_str().is_some_and(|d| dicts.contains(&d)))
+            });
+            if theirs != schema && maps_one {
+                let shown = format!("text search configuration {}", in_schema(theirs, &k[at.len()..]));
+                configs.push((k.clone(), "DROP TEXT SEARCH CONFIGURATION", shown));
+            }
+        }
+    }
+    out.extend(configs);
     Ok(out)
 }
 
@@ -2547,6 +2668,18 @@ pub(super) fn agg_stored(name: &str, row: &Json) -> String {
 /// The event triggers made here, by name, with their rows (what `pg_event_trigger` lists).
 pub(super) fn event_triggers(v: &View) -> Result<Vec<(String, Json)>> {
     let at = format!("{PREFIX}evt/");
+    let mut out = vec![];
+    for r in v.prefix(&at)? {
+        let (k, raw) = r?;
+        out.push((k[at.len()..].to_string(), serde_json::from_str(&raw).unwrap_or_default()));
+    }
+    Ok(out)
+}
+
+/// The operators CREATE OPERATOR made, each by its key after `_sonos_defs/op/` (`sym/left,right`) with its row
+/// (sym, left, right, func, schema, owner): pg_operator's rows of them.
+pub(super) fn operator_rows(v: &View) -> Result<Vec<(String, Json)>> {
+    let at = format!("{PREFIX}op/");
     let mut out = vec![];
     for r in v.prefix(&at)? {
         let (k, raw) = r?;
@@ -3617,7 +3750,6 @@ pub(super) fn agg_owner(v: &View, key: &str) -> Result<i64> {
     Ok(agg_row(v, key)?["owner"].as_i64().unwrap_or(roles::BOOTSTRAP))
 }
 
-/// The type a transform's key names (`<defs>transform/<type>/<language>`), as stored.
 /// The ways cast `key` (see `cast_key`) splits into a source and a target type: one per comma, as a type's quoted
 /// name may hold one too (`"a,b"`); the caller picks the split whose sides are types.
 pub(crate) fn cast_splits(key: &str) -> Vec<(&str, &str)> {
@@ -3625,8 +3757,23 @@ pub(crate) fn cast_splits(key: &str) -> Vec<(&str, &str)> {
     pair.match_indices(',').map(|(i, _)| (&pair[..i], &pair[i + 1..])).collect()
 }
 
+/// The type a transform's key names (`<defs>transform/<type>/<language>`), as stored.
 pub(crate) fn transform_type(key: &str) -> Option<&str> {
     key.strip_prefix(PREFIX)?.strip_prefix("transform/")?.rsplit_once('/').map(|(ty, _)| ty)
+}
+
+/// The transforms made for type `ty` (as stored, its key's name): each one's key and language.
+pub(crate) fn transforms_of(v: &View, ty: &str) -> Result<Vec<(String, String)>> {
+    let p = format!("{PREFIX}transform/{ty}/");
+    let mut out = vec![];
+    for r in v.prefix(&p)? {
+        let (k, _) = r?;
+        let lang = k[p.len()..].to_string();
+        if !lang.contains('/') {
+            out.push((k, lang));
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the running role may drop or change aggregate `key` (named `name`): it has its owner's privileges, or

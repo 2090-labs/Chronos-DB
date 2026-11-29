@@ -533,7 +533,7 @@ fn an_agent_merges_its_world_on_a_masked_table() {
         .batch_execute(
             "create table leads (id int primary key, email text, status text);
              insert into leads values (1, 'ann@secret.com', 'open'), (2, 'bob@secret.com', 'open');
-             alter table leads alter column email set masked",
+             alter table leads alter column email set masked with partial",
         )
         .unwrap();
     let made =
@@ -606,7 +606,7 @@ fn an_agent_merges_its_world_on_a_masked_table() {
     admin
         .batch_execute(
             "create table ukeys (code text primary key, email text unique);
-             alter table ukeys alter column code set masked",
+             alter table ukeys alter column code set masked with partial",
         )
         .unwrap();
     ok("fork", r#"{"name": "mm_w5"}"#);

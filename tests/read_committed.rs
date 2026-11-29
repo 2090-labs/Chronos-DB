@@ -605,7 +605,13 @@ fn an_isolation_level_survives_a_savepoint_and_a_chain() {
     q(&db, &mut a, "commit and chain");
     assert_eq!(q(&db, &mut a, "show transaction_isolation"), ["repeatable read"]);
     q(&db, &mut a, "commit");
-    assert_eq!(fails(&db, &mut a, "begin isolation level serializable").0, "0A000");
+    q(&db, &mut a, "begin isolation level serializable");
+    q(&db, &mut a, "savepoint s");
+    assert_eq!(q(&db, &mut a, "show transaction_isolation"), ["serializable"]);
+    q(&db, &mut a, "rollback to s");
+    q(&db, &mut a, "commit and chain");
+    assert_eq!(q(&db, &mut a, "show transaction_isolation"), ["serializable"]);
+    q(&db, &mut a, "commit");
 }
 
 #[test]

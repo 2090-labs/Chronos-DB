@@ -240,7 +240,8 @@ pub struct Attached {
     seen: Mutex<Seen>,
 }
 
-/// What a refresh saw of Postgres's statistics (CHRONOS-291): per table (by name), its counters as one text, and when
+/// What a refresh saw of Postgres's statistics (CHRONOS-291), or of MySQL's UPDATE_TIME (see `mysql::unwritten`):
+/// per table (by name), its counters as one text, and when
 /// a refresh last read every table whole (ms since 1970). Kept in memory only: after a restart the first refresh on
 /// the timer reads every table.
 #[derive(Debug, Default)]
@@ -3175,7 +3176,7 @@ fn live_reads(core: &Core, src: &mut dyn Live, att: &Attached, r: &Reads) -> Res
     }
     // the index and constraint entries Postgres's rows make, as a merge makes them: what a lookup through them finds
     let after = core.past_view(&live);
-    match crate::sql::reindex(&after, &base, &keys) {
+    match crate::sql::reindex(&after, &base, &keys, "") {
         Ok(entries) => {
             for (k, v) in entries {
                 live.set(&k, v);
@@ -3856,7 +3857,8 @@ pub fn refresh(core: &Core) -> std::result::Result<Refreshed, String> {
 /// Postgres sends a backend's counts on about a second after its commit (up to a minute when busy), so a write that
 /// close to a refresh can wait for the next one: why only the timer skips, and an asked-for `refresh` reads every
 /// table. Every table is read whole at least every `FULL_EVERY_MS`, after a restart, while a column waits for its
-/// values (`unsettled`), and with `track_counts` off (no counts). MySQL, MariaDB and MongoDB: `refresh` as it is.
+/// values (`unsettled`), and with `track_counts` off (no counts). MySQL and MariaDB skip the same way by a table's
+/// UPDATE_TIME (see `mysql::refresh_on_timer`); MongoDB: `refresh` as it is.
 pub fn refresh_on_timer(core: &Core) -> std::result::Result<Refreshed, String> {
     let Some(att) = core.attached.as_deref() else {
         return Err("this folder isn't attached to a database (chronos attach makes one that is)".into());
@@ -3867,7 +3869,8 @@ pub fn refresh_on_timer(core: &Core) -> std::result::Result<Refreshed, String> {
     }
     match att.src.kind() {
         source::SourceKind::Postgres => pg_refresh_skipping(core, att, None, true),
-        _ => refresh_now(core, att, None),
+        source::SourceKind::MySql | source::SourceKind::MariaDb => mysql::refresh_on_timer(core, att),
+        source::SourceKind::Mongo => refresh_now(core, att, None),
     }
 }
 

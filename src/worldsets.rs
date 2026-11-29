@@ -433,7 +433,7 @@ impl Db {
 
     /// Puts world `w`, a fork of set `set`'s base, in the set.
     pub fn adopt_world(&self, w: &str, set: &str, agent: Option<&str>) -> Result<World> {
-        let (base, _) = self.set_worlds(set)?;
+        let (base, members) = self.set_worlds(set)?;
         let world = self.world(w)?;
         if world.parent.as_deref() != Some(base.name.as_str()) {
             return Err(state(
@@ -450,6 +450,19 @@ impl Db {
         }
         if let Some(other) = world.meta.get(SET).and_then(Json::as_str) {
             return Err(state("55000", format!("world {} is in world set {other} already", world.name)));
+        }
+        // the set's limit holds for adopted worlds as for forked ones
+        let most = base.meta[SET_BASE][set]["max_live"].as_u64().unwrap_or(0) as usize;
+        if most > 0 && members.len() + 1 > most {
+            return Err(state(
+                "53400", // configuration_limit_exceeded
+                format!(
+                    "world set {set} may have at most {most} worlds at once (max_live) and has {}: {} can't join it; \
+                     prune some",
+                    members.len(),
+                    world.name
+                ),
+            ));
         }
         if let Some(a) = agent {
             self.as_agent(a)?.may_manage(&world.name)?;

@@ -703,6 +703,9 @@ impl Catalog {
 /// rows, each column not named here null.
 /// Where event triggers' oids begin, among the objects `foreign::name_oids` numbers.
 const EVT_KIND: i64 = 13;
+/// The kind of `foreign::name_oids` the operators CREATE OPERATOR makes are numbered as, by their keys (20 is the
+/// catalog's primary keys').
+const OP_KIND: i64 = 21;
 
 pub(super) fn objects(name: &str, cat: &Catalog) -> Option<Whole> {
     use Value::{Bool as b, Int as int, Null};
@@ -767,6 +770,51 @@ pub(super) fn objects(name: &str, cat: &Catalog) -> Option<Whole> {
                         ("evtfoid", int(foid)),
                         ("evtenabled", t(if j["enabled"] == false { "D" } else { "O" })),
                         ("evttags", if tags.is_empty() { Null } else { Value::Text(super::array_text(tags.iter())) }),
+                    ])
+                })
+                .collect()
+        }
+        // the operators CREATE OPERATOR made, in their schemas, with their owners (pg_operator's built-in rows are
+        // added by `catalog_query`)
+        "pg_operator" => {
+            let keys: Vec<String> = cat.ops.iter().map(|(k, _)| k.clone()).collect();
+            let oids = super::foreign::name_oids(OP_KIND, &keys);
+            // (a type by its stored name: an enum's oid is its own)
+            let type_oid = |x: &Json| -> i64 {
+                let Some(n) = x.as_str() else { return 0 };
+                if let Some(k) = cat.enums.iter().position(|(e, _)| e == n) {
+                    return cat.enum_oid(k);
+                }
+                Type::from_name(n).map_or(0, |t| cat.type_oid(t))
+            };
+            (cat.ops.iter().zip(oids))
+                .map(|((_, j), oid)| {
+                    let func = super::func_named(j["func"].as_str().unwrap_or_default());
+                    let want: Vec<&str> = [&j["left"], &j["right"]].into_iter().filter_map(|x| x.as_str()).collect();
+                    // its function: the one of its operand types, else the first of its name
+                    let k = (cat.funcs.iter().position(|f| {
+                        f.name == func
+                            && f.args.len() == want.len()
+                            && f.args.iter().zip(&want).all(|(a, w)| a.1.name() == *w)
+                    }))
+                    .or_else(|| cat.funcs.iter().position(|f| f.name == func));
+                    let none = Value::Reg(0, Reg::Proc);
+                    row(vec![
+                        ("oid", int(oid)),
+                        ("oprname", t(j["sym"].as_str().unwrap_or_default())),
+                        ("oprnamespace", int(cat.schema_oid(j["schema"].as_str().unwrap_or("public")))),
+                        ("oprowner", int(j["owner"].as_i64().unwrap_or(super::roles::BOOTSTRAP))),
+                        ("oprkind", t(if j["left"].is_null() { "l" } else { "b" })),
+                        ("oprcanmerge", b(false)),
+                        ("oprcanhash", b(false)),
+                        ("oprleft", int(type_oid(&j["left"]))),
+                        ("oprright", int(type_oid(&j["right"]))),
+                        ("oprresult", int(k.map_or(0, |k| cat.type_oid(cat.funcs[k].value_type())))),
+                        ("oprcom", int(0)),
+                        ("oprnegate", int(0)),
+                        ("oprcode", Value::Reg(k.map_or(0, |k| cat.func_oid(k)), Reg::Proc)),
+                        ("oprrest", none.clone()),
+                        ("oprjoin", none),
                     ])
                 })
                 .collect()

@@ -1,7 +1,7 @@
 # Contributing
 
 Thanks for helping. Bug reports and ideas are welcome for everything. The engine's source
-(`src/`, `tests/`) is here under the Business Source License, mirrored from the repository it is
+(`src/`, `tests/`) is here under the Functional Source License (FSL-1.1-ALv2), mirrored from the repository it is
 developed in, so a pull request to it isn't merged here directly: open it anyway (or an issue
 with the patch), and a change taken is applied upstream with you credited, then shows up here.
 Pull requests to the Studio, the clients, the docs and the examples are taken the same way.

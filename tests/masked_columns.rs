@@ -107,11 +107,21 @@ fn what_would_read_values_as_they_are_is_refused() {
     setup(&db);
     let mut s = bot(&db);
     s.run(&db, "create world w; use world w", &[]).unwrap();
-    // writing by key is fine, and so is writing a masked column
+    // writing by key is fine, and so is a row that leaves a hashed column out; a value of its own in one would read
+    // back as its hash and match the rows holding it (a chosen-plaintext oracle), so that's refused
     s.run(&db, "update customers set tier = 'silver' where id = 2", &[]).unwrap();
-    s.run(&db, "update customers set email = 'new@example.com' where id = 2", &[]).unwrap();
-    s.run(&db, "insert into customers (id, email, tier) values (3, 'dee@example.com', 'free') returning id", &[])
-        .unwrap();
+    s.run(&db, "insert into customers (id, tier) values (3, 'free') returning id", &[]).unwrap();
+    s.run(&db, "update customers set phone = '555-0199' where id = 2", &[]).unwrap(); // (partial: nothing to match)
+    for sql in [
+        "update customers set email = 'new@example.com' where id = 2",
+        "insert into customers (id, email, tier) values (5, 'dee@example.com', 'free')",
+        "insert into customers values (6, 'eve@example.com', null, null, 'free')",
+        "insert into leads (id, email) values (12, 'ann@example.com') on conflict (id) do update set email = 'x'",
+        "insert into leads (id, email) select 13, 'guess' || g from generate_series(1, 3) g",
+    ] {
+        let m = refused(&db, &mut s, sql);
+        assert!(m.contains("may not write values of its own"), "{sql}: {m}");
+    }
     s.run(&db, "delete from customers where id in (select id from customers where tier = 'free')", &[]).unwrap();
     for sql in [
         "update customers set tier = 'x' where email = 'ann@example.com'",
@@ -155,17 +165,16 @@ fn diffs_and_errors_show_no_values() {
     let db = Db::new();
     setup(&db);
     let mut s = bot(&db);
-    s.run(&db, "create world w; use world w; update customers set email = 'eve@example.com' where id = 1", &[])
-        .unwrap();
+    s.run(&db, "create world w; use world w; delete from customers where id = 1", &[]).unwrap();
     let d = s.run(&db, "diff world w", &[]).unwrap().pop().unwrap();
     let text = format!("{:?}", d.rows);
     assert!(!text.contains("@example.com") && !text.contains("555-01"), "{text}");
     // a person's diff shows them
     let p = run(&db, MAIN, "diff world w", &[]).unwrap().pop().unwrap();
-    assert!(format!("{:?}", p.rows).contains("eve@example.com"));
-    // a unique violation doesn't tell the key
+    assert!(format!("{:?}", p.rows).contains("ann@example.com"));
+    // a unique violation would tell a guessed key exists: the write is refused before it, and says nothing of it
     let e = s.run(&db, "insert into customers (id, email) values (9, 'bob@example.com')", &[]).unwrap_err();
-    assert_eq!(e.code, "23505");
+    assert_eq!(e.code, "42501");
     let all = format!("{} {:?}", e.message, e.info);
     assert!(!all.contains("bob@example.com"), "{all}");
 }
@@ -472,10 +481,11 @@ fn a_trigger_that_reads_a_masked_column_does_not_fire_for_an_agent() {
     let m = refused(&db, &mut s, "delete from customers where id = 2");
     assert!(m.contains("trigger \"gone\"") && m.contains("the whole row"), "{m}");
     assert_eq!(rows(&db, &mut s, "select count(*) from audit"), [["0"]], "nothing was copied");
-    // an insert's NEW is the agent's own row
-    s.run(&db, "insert into customers values (3, 'cy@example.com', null, null, 'free')", &[]).unwrap();
-    let p = run(&db, "w", "select what from audit", &[]).unwrap().pop().unwrap();
-    assert_eq!(p.rows[0][0].to_text(), "cy@example.com");
+    // an insert's NEW is the agent's own row (a hashed column it may not fill: a guess would read back as its hash)
+    refused(&db, &mut s, "insert into customers values (3, 'cy@example.com', null, null, 'free')");
+    s.run(&db, "insert into customers (id, tier) values (3, 'free')", &[]).unwrap();
+    let p = run(&db, "w", "select count(*) from audit where id = 3", &[]).unwrap().pop().unwrap();
+    assert_eq!(p.rows[0][0].to_text(), "1");
     // what it says to the agent's owner
     let shown = run(&db, MAIN, "show agent bot privileges", &[]).unwrap().pop().unwrap();
     let email = shown.rows.iter().find(|r| r[0].to_text() == "customers" && r[1].to_text() == "email").unwrap();
@@ -564,4 +574,25 @@ fn import_masks_match_what_set_masked_reads() {
     }
     assert!(chronos::sql::mask_text_type("character varying(80)") && chronos::sql::mask_text_type("text"));
     assert!(!chronos::sql::mask_text_type("integer") && !chronos::sql::mask_text_type("uuid"));
+}
+
+/// The hash is no oracle: an agent can't put a guess where it reads back as its hash, in the masked column itself, in
+/// a column it masks itself, or in a table of its own it masks; so a self-join on the hash finds nothing it chose.
+#[test]
+fn an_agent_cant_hash_a_guess_to_compare() {
+    let db = Db::new();
+    setup(&db);
+    let mut s = agent(&db, "bot2", &[Can::Read, Can::Fork, Can::WriteOwn]);
+    s.run(&db, "create world w; use world w", &[]).unwrap();
+    refused(&db, &mut s, "insert into customers (id, email) values (7, 'ann@example.com')");
+    refused(&db, &mut s, "update customers set email = 'ann@example.com' where id = 2");
+    // its own table, masked by itself after it put the guesses in
+    s.run(&db, "create table guesses (g text); insert into guesses values ('ann@example.com')", &[]).unwrap();
+    for m in ["", " with hash", " with format"] {
+        refused(&db, &mut s, &format!("alter table guesses alter column g set masked{m}"));
+    }
+    // (NULL and PARTIAL show nothing a guess could match)
+    s.run(&db, "alter table guesses alter column g set masked with null", &[]).unwrap();
+    let r = rows(&db, &mut s, "select count(*) from customers c join guesses g on c.email = g.g");
+    assert_eq!(r, [["0"]]);
 }

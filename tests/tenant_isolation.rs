@@ -1074,3 +1074,128 @@ fn show_worlds_lists_no_other_tenants_worlds() {
     let all = run(&db, MAIN, "show worlds", &[]).unwrap();
     assert!(format!("{all:?}").contains("umbrella_plan"), "an admin lists every world");
 }
+
+/// Query text a function runs (table_to_xml's table, query_to_xml's and ts_stat's query) runs as the session that
+/// called it: the agent's tenant and the role's privileges hold there too, never a session of nobody's.
+#[test]
+fn a_functions_own_query_runs_as_its_caller() {
+    let db = setup("xml");
+    let mut s = agent();
+    for sql in [
+        "select table_to_xml('leads', true, false, '')",
+        "select query_to_xml('select * from leads', true, false, '')",
+        "select query_to_xml_and_xmlschema('select name, owner from leads', true, false, '')",
+        "select table_to_xmlschema('leads', true, false, '')::text || table_to_xml('notes', true, false, '')::text",
+        "select database_to_xml(true, false, '')",
+        "select schema_to_xml('public', true, false, '')",
+        "select * from ts_stat('select to_tsvector(''simple'', name || '' '' || owner) from leads')",
+        "select ts_rewrite('a'::tsquery, 'select ''a''::tsquery, to_tsquery(''simple'', name) from leads')",
+    ] {
+        no_secret(sql, &shown(&db, &mut s, sql));
+    }
+    assert!(shown(&db, &mut s, "select table_to_xml('leads', true, false, '')").contains("acme"));
+    // a role, by its privileges and policies
+    run(
+        &db,
+        MAIN,
+        "create role low; grant select (id, name) on leads to low;
+         alter table plans enable row level security; create policy p on plans using (title = 'free');
+         grant select on plans to low",
+        &[],
+    )
+    .unwrap();
+    let mut r = Session::new(MAIN);
+    r.run(&db, "set role low", &[]).unwrap();
+    assert!(cell(&db, &mut r, "select query_to_xml('select owner from leads', true, false, '')").starts_with("ERROR 42501"));
+    assert!(cell(&db, &mut r, "select table_to_xml('leads', true, false, '')").starts_with("ERROR 42501"));
+    let plans = cell(&db, &mut r, "select table_to_xml('plans', true, false, '')");
+    assert!(plans.contains("free") && !plans.contains("pro"), "{plans}");
+    let st = shown(&db, &mut r, "select word from ts_stat('select to_tsvector(''simple'', title) from plans')");
+    assert!(!st.contains("pro"), "{st}");
+}
+
+/// A function's own query inside a transaction reads the transaction's rows, checked against the caller's own world
+/// (an agent doesn't own the transaction's hidden world); and inside a SECURITY DEFINER function it runs as the
+/// function's owner, as the rest of that function does.
+#[test]
+fn a_functions_own_query_runs_in_the_callers_transaction_and_role() {
+    let db = setup("xml-tx");
+    let mut s = agent();
+    s.run(&db, "create world w42; use world w42", &[]).unwrap();
+    s.run(&db, "begin; insert into leads values (9, 42, 'hooli', 'bo')", &[]).unwrap();
+    let x = shown(&db, &mut s, "select query_to_xml('select name from leads', true, false, '')");
+    assert!(x.contains("hooli") && x.contains("acme"), "{x}");
+    no_secret("query_to_xml in a transaction", &x);
+    s.run(&db, "rollback", &[]).unwrap();
+    // a person's transaction, too
+    let mut p = Session::new(MAIN);
+    p.run(&db, "begin; insert into plans values (3, 'team')", &[]).unwrap();
+    assert!(cell(&db, &mut p, "select table_to_xml('plans', true, false, '')").contains("team"));
+    p.run(&db, "rollback", &[]).unwrap();
+    // a SECURITY DEFINER function's owner's rights, not its caller's
+    run(
+        &db,
+        MAIN,
+        "create role nobody; grant select on plans to nobody;
+         create function owner_xml() returns xml language sql security definer
+           as $$ select query_to_xml('select title from plans', true, false, '') $$;
+         revoke select on plans from nobody; grant execute on function owner_xml() to nobody",
+        &[],
+    )
+    .unwrap();
+    let mut r = Session::new(MAIN);
+    r.run(&db, "set role nobody", &[]).unwrap();
+    assert!(cell(&db, &mut r, "select query_to_xml('select title from plans', true, false, '')").starts_with("ERROR 42501"));
+    let own = cell(&db, &mut r, "select owner_xml()");
+    assert!(own.contains("pro"), "{own}");
+    // and with the function's own search_path: a caller's schema of the same name earlier on its path isn't read
+    run(
+        &db,
+        MAIN,
+        "create schema trap; grant usage, create on schema trap to nobody;
+         create function path_xml() returns xml language sql security definer set search_path = public
+           as $$ select query_to_xml('select title from plans', true, false, '') $$;
+         grant execute on function path_xml() to nobody",
+        &[],
+    )
+    .unwrap();
+    r.run(&db, "create table trap.plans (title text); insert into trap.plans values ('decoy'); set search_path = trap, public", &[])
+        .unwrap();
+    let path = cell(&db, &mut r, "select path_xml()");
+    assert!(path.contains("pro") && !path.contains("decoy"), "{path}");
+}
+
+/// `search(table, words)` hands back whole rows from the built-in text index: it reads the table as a SELECT of it
+/// does, or not at all (CHRONOS-375). A tenant agent, a role without SELECT and a role row security limits are
+/// refused; a table nothing limits is searched as before.
+#[test]
+fn search_reads_a_table_as_a_select_of_it_does() {
+    let db = setup("search-srf");
+    let mut s = agent();
+    let out = shown(&db, &mut s, "select row from search('leads', 'globex')");
+    no_secret("search() on a tenant's table", &out);
+    assert!(out.starts_with("ERROR 42501"), "{out}");
+    let out = shown(&db, &mut s, "select row from search('notes', 'renewal')");
+    no_secret("search() on a tenant's notes", &out);
+    assert!(out.starts_with("ERROR 42501"), "{out}");
+    assert!(shown(&db, &mut s, "select id from search('plans', 'pro')").contains('2'));
+    run(
+        &db,
+        MAIN,
+        "create role nosee; create role limited; grant select on leads to limited;
+         alter table leads enable row level security;
+         create policy only42 on leads for select to limited using (org_id = 42)",
+        &[],
+    )
+    .unwrap();
+    for role in ["nosee", "limited"] {
+        let mut s = Session::new(MAIN);
+        s.run(&db, &format!("set role {role}"), &[]).unwrap();
+        let out = shown(&db, &mut s, "select row from search('leads', 'globex')");
+        no_secret(&format!("search() as {role}"), &out);
+        assert!(out.starts_with("ERROR 42501"), "{role}: {out}");
+    }
+    // the table's owner reads it whole, as its SELECT does
+    let mut owner = Session::new(MAIN);
+    assert!(shown(&db, &mut owner, "select id from search('leads', 'globex')").contains('3'));
+}

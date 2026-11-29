@@ -1,7 +1,7 @@
 //! Behind a connection pooler in transaction mode (PgBouncer, Supavisor, RDS Proxy) one server connection carries
 //! many clients' transactions, so what a session sets for itself reaches whoever gets the connection next. A
-//! transaction names its world with `SET LOCAL chronos.world = 'w'`, its first statement: it runs in w, and the
-//! connection is back in its own world at COMMIT or ROLLBACK. DISCARD ALL (a session-mode pooler's reset) puts a
+//! transaction names its world with `SET LOCAL chronos.world = 'w'` (best as its first statement): it runs in w, and
+//! the connection is back in its own world at COMMIT or ROLLBACK. DISCARD ALL (a session-mode pooler's reset) puts a
 //! SWITCH WORLD back too.
 
 use chronos::sql::Session;
@@ -41,14 +41,21 @@ fn set_local_world_lasts_the_transaction() {
 }
 
 #[test]
-fn set_local_world_comes_first() {
+fn set_local_world_after_a_query_moves_the_transaction() {
     let db = Db::new();
     let mut s = setup(&db);
-    s.run(&db, "begin; select count(*) from t", &[]).unwrap();
-    let e = s.run(&db, "set local chronos.world = 'w'", &[]).unwrap_err();
-    assert_eq!(e.code, "25001", "{}", e.message);
+    // after a query too: the transaction goes on in w, and COMMIT lands what it did in each world
+    s.run(&db, "begin; insert into t values (5); set local chronos.world = 'w'; insert into t values (6)", &[])
+        .unwrap();
+    assert_eq!(s.branch, "w");
+    s.run(&db, "commit", &[]).unwrap();
+    assert_eq!(s.branch, MAIN);
+    assert_eq!((count(&db, MAIN), count(&db, "w")), ("2".into(), "2".into()));
+    s.run(&db, "begin; insert into t values (7); set local chronos.world = 'w'; insert into t values (8)", &[])
+        .unwrap();
     s.run(&db, "rollback", &[]).unwrap();
     assert_eq!(s.branch, MAIN);
+    assert_eq!((count(&db, MAIN), count(&db, "w")), ("2".into(), "2".into()));
 
     // outside a transaction it warns and changes nothing, as any SET LOCAL
     s.run(&db, "set local chronos.world = 'w'", &[]).unwrap();
@@ -69,10 +76,13 @@ fn set_world_for_the_session_is_switch_world() {
     assert_eq!(s.branch, "w");
     s.run(&db, "reset chronos.world", &[]).unwrap();
     assert_eq!(s.branch, MAIN, "RESET: the world it logged in to");
-    // inside a transaction, as SWITCH WORLD: refused
-    s.run(&db, "begin", &[]).unwrap();
-    assert_eq!(s.run(&db, "set chronos.world = 'w'", &[]).unwrap_err().code, "25001");
+    // inside a transaction, as SWITCH WORLD: the transaction goes on in w, and the session stays there after COMMIT
+    s.run(&db, "begin; set chronos.world = 'w'", &[]).unwrap();
+    assert_eq!(s.branch, "w");
     s.run(&db, "rollback", &[]).unwrap();
+    assert_eq!(s.branch, MAIN, "undone by ROLLBACK, as a SET is");
+    s.run(&db, "begin; set chronos.world = 'w'; commit", &[]).unwrap();
+    assert_eq!(s.branch, "w", "kept by COMMIT");
 }
 
 #[test]

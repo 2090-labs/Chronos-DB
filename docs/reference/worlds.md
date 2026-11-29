@@ -58,7 +58,8 @@ History reaches back `history_retention` (1 hour by default for a new database; 
 | [`SHOW METRICS`](#show-metrics) | rows | `read` |
 | [`ALTER SYSTEM SET history_retention`](#history-retention) | tag `ALTER SYSTEM` | `admin` |
 
-- **Not inside a transaction:** `CREATE`/`FORK`/`DROP`/`SWITCH`/`USE`/`MERGE`/`REBASE`/`ALTER WORLD`, `RESTORE`, `UNDO MERGE`, `UNDO AGENT`, `SIMULATE`, `REPLAY` and `ALTER SYSTEM` fail with 25001 between `BEGIN` and `COMMIT`.
+- **Switching inside a transaction:** `SWITCH`/`USE WORLD` and `SET [LOCAL] chronos.world` move the transaction; `COMMIT` lands every world's changes at once or none ([Transactions](../sql.md#transactions)).
+- **Not inside a transaction:** `CREATE`/`FORK`/`DROP`/`MERGE`/`REBASE`/`ALTER WORLD`, `RESTORE`, `UNDO MERGE`, `UNDO AGENT`, `SIMULATE`, `REPLAY` and `ALTER SYSTEM` fail with 25001 between `BEGIN` and `COMMIT`.
 - **Agents:** rights are listed in [concepts](../concepts.md#agents). A refused statement fails with 42501. "Own world" means one the agent forked.
 - **MCP safe mode** refuses every statement above except the `SHOW`s, `DIFF`, `MERGE ... DRY RUN` and `AS OF` reads (see [MCP](mcp.md#safe-mode)).
 
@@ -685,7 +686,7 @@ SHOW AUDIT [FOR [AGENT] name] [LIMIT n]          -- at, agent, world, action, ro
 | `max_query_ms` | ms, or an interval string | 0 (no limit) |
 | `max_concurrent` | statements at once | 0 (no limit) |
 | `max_memory_mb` | working memory per statement | 0 (no limit) |
-| `max_idle_ms` | ms, or an interval string: how long a Postgres connection of its may sit idle inside a transaction | 0 (no limit) |
+| `max_idle_ms` | ms, or an interval string: how long a Postgres connection of its may sit idle inside a transaction | 0 (an hour, unless its own `idle_in_transaction_session_timeout` says otherwise) |
 | `max_threads` | threads one statement's parallel parts run on, its own included (`1`: one core) | 0 (as many as the server lends) |
 | `priority` | `'normal'` or `'low'`: while the database's own users (sessions no agent runs) have statements running, a low-priority agent's statements yield to them (see [security](../security.md)) | `'normal'` |
 | `disabled` | `true` / `false` | `false` |

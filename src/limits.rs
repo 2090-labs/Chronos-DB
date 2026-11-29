@@ -204,6 +204,28 @@ pub fn process_rss_bytes() -> Option<u64> {
     Some(unsafe { info.assume_init() }.resident_size)
 }
 
+/// `process_rss_bytes` as read at most a few milliseconds ago: a statement checks memory before it runs, and
+/// reading it (a file on Linux) costs microseconds a statement would otherwise spend there. A process can grow by
+/// no more than a statement or two's worth in that time, which the cap's headroom is for anyway.
+pub fn recent_rss_bytes() -> Option<u64> {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+    const FRESH_US: u64 = 5_000;
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static AT: AtomicU64 = AtomicU64::new(0); // µs since START of the last read, +1 (0: none yet)
+    static RSS: AtomicU64 = AtomicU64::new(0);
+    let now = START.elapsed().as_micros() as u64 + 1;
+    let at = AT.load(Ordering::Acquire);
+    if at != 0 && now.saturating_sub(at) < FRESH_US {
+        return Some(RSS.load(Ordering::Relaxed));
+    }
+    let rss = process_rss_bytes()?;
+    RSS.store(rss, Ordering::Relaxed);
+    AT.store(now, Ordering::Release);
+    Some(rss)
+}
+
 /// Bytes as people read them: `512 MB`, `1.5 GB`, `64 kB`.
 pub fn show_bytes(n: u64) -> String {
     let (unit, name) = match n {

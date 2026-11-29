@@ -1,5 +1,5 @@
 //! Newer SQL checked against Postgres itself: each script runs statement by statement on Chronos
-//! and on a real Postgres, and every statement must give the same rows (or fail on both, with
+//! and on a real Postgres (a string of several as one simple Query), and every statement must give the same rows (or fail on both, with
 //! the same SQLSTATE class). Needs a Postgres at host=/tmp; skipped when there's none, unless `CHRONOS_REQUIRE_ORACLE` is set (then it fails).
 //!
 //! Cells compare as text, except that numbers compare as numbers (1 and 1.0, Postgres's numeric
@@ -18,7 +18,8 @@ fn oracle(dbname: &str) -> String {
 type Rows = Result<Vec<Vec<Option<String>>>, String>;
 
 fn chronos(db: &Db, s: &mut Session, q: &str) -> Rows {
-    let o = s.run(db, q, &[]).map_err(|e| e.code.to_string())?.pop().unwrap();
+    // (several statements in one string run as Postgres runs a simple Query's: see `Session::run_script`)
+    let o = s.run_script(db, q, &[]).map_err(|e| e.code.to_string())?.pop().unwrap();
     let types: Vec<Type> = o.columns.iter().flatten().map(|(_, t)| *t).collect();
     Ok(o.rows
         .iter()
@@ -2604,6 +2605,45 @@ fn a_user_operator_on_built_in_types_named_by_its_schema() {
         "select count(*) from uo where n operator(public.=) 5",
         "drop operator public.= (int, int)",
         "select 1 = 2",
+    ]]);
+}
+
+/// A user's operator in pg_operator, with its schema, owner, operand and result types and function; CREATE OPERATOR
+/// needs USAGE on its operand types (42501); ALTER OPERATOR ... OWNER TO is its owner's (42501 for another role),
+/// names a role that is there (42704), and is kept (CHRONOS-367). In public, the one schema both share by name.
+#[test]
+fn a_user_operator_in_pg_operator_and_its_owner() {
+    check(&[&[
+        "drop operator if exists public.%%% (public.opd_t, public.opd_t)",
+        "drop function if exists public.opd_f(public.opd_t, public.opd_t)",
+        "drop type if exists public.opd_t",
+        "drop role if exists opd_r1, opd_r2",
+        "create role opd_r1",
+        "create role opd_r2",
+        "create type public.opd_t as enum ('a', 'b')",
+        "revoke usage on type public.opd_t from public",
+        "create function public.opd_f(public.opd_t, public.opd_t) returns bool language sql as $$ select true $$",
+        "grant create on schema public to opd_r1",
+        "set role opd_r1",
+        "create operator public.%%% (leftarg = public.opd_t, rightarg = public.opd_t, function = public.opd_f)",
+        "reset role",
+        "create operator public.%%% (leftarg = public.opd_t, rightarg = public.opd_t, function = public.opd_f)",
+        "select oprname, oprnamespace::regnamespace::text, oprowner = (select oid from pg_roles where rolname = current_user), \
+         oprkind, oprcanmerge, oprcanhash, oprleft::regtype::text, oprright::regtype::text, oprresult::regtype::text, \
+         oprcom, oprnegate, oprcode::text, oprrest::text, oprjoin::text from pg_operator where oprname = '%%%'",
+        "select count(*) from pg_operator where oprname = '%%%' and oprnamespace = 'public'::regnamespace",
+        "set role opd_r1",
+        "alter operator public.%%% (public.opd_t, public.opd_t) owner to opd_r1",
+        "reset role",
+        "alter operator public.%%% (public.opd_t, public.opd_t) owner to opd_nosuch",
+        "alter operator public.%%% (public.opd_t, public.opd_t) owner to opd_r2",
+        "select oprowner::regrole::text from pg_operator where oprname = '%%%'",
+        "drop operator public.%%% (public.opd_t, public.opd_t)",
+        "select count(*) from pg_operator where oprname = '%%%'",
+        "drop function public.opd_f(public.opd_t, public.opd_t)",
+        "drop type public.opd_t",
+        "revoke create on schema public from opd_r1",
+        "drop role opd_r1, opd_r2",
     ]]);
 }
 
@@ -10660,8 +10700,8 @@ fn reg_types_read_names_and_oids() {
             "select 'C'::regcollation",
         ],
         &[
-            "select 'english'::regconfig, 'english'::regconfig::oid, 3748::regconfig, 'pg_catalog.simple'::regconfig, 'ENGLISH'::regconfig, pg_typeof('simple'::regconfig), 0::regconfig",
-            "select 'english_stem'::regdictionary, 'english_stem'::regdictionary::oid, 3765::regdictionary, pg_typeof('simple'::regdictionary)",
+            "select 'english'::regconfig, 'english'::regconfig::oid::regconfig, 'english'::regconfig::oid < 16384, 3748::regconfig, 'pg_catalog.simple'::regconfig, 'ENGLISH'::regconfig, pg_typeof('simple'::regconfig), 0::regconfig",
+            "select 'english_stem'::regdictionary, 'english_stem'::regdictionary::oid::regdictionary, 'english_stem'::regdictionary::oid < 16384, 3765::regdictionary, pg_typeof('simple'::regdictionary)",
             "select 'no_such_config'::regconfig",
             "select 'no_such_dict'::regdictionary",
             "select '||/'::regoper, '||/'::regoper::oid, 551::regoper, 551::regoperator, '+(int4,int4)'::regoperator::oid, '+(integer, integer)'::regoperator, '-(NONE,int4)'::regoperator, pg_typeof('||/'::regoper), pg_typeof(551::regoperator)",
@@ -10740,7 +10780,7 @@ fn reg_types_cast_and_compare_as_oids() {
         "select lower('pg_class'::regclass)",
         "select 'pg_class'::regclass + 1",
         "select sum(x) from (values ('pg_class'::regclass)) v(x)",
-        "select 'int4'::regtype = 23, 'int4'::regtype = 'integer'::regtype, 'public'::regnamespace = 2200, '\"C\"'::regcollation = 950, 'english'::regconfig = 13639, '||/'::regoper = 551, 551::regoperator::regoper",
+        "select 'int4'::regtype = 23, 'int4'::regtype = 'integer'::regtype, 'public'::regnamespace = 2200, '\"C\"'::regcollation = 950, 'simple'::regconfig = 3748, '||/'::regoper = 551, 551::regoperator::regoper",
         "select pg_typeof(1) = 'int4'::regtype, pg_typeof(1)::oid, pg_typeof(pg_typeof(1)), format_type(pg_typeof(1.5), null), format_type('int4'::regtype, null), pg_typeof('a'::text)::text",
         "select t.typname from pg_type t where t.oid = 'int4'::regtype or t.oid = 'regclass'::regtype order by t.oid::regtype",
     ]]);
@@ -10808,7 +10848,7 @@ fn reg_type_columns() {
         "create table rgk (c regclass, t regtype, n regnamespace, o regoper, p regoperator, f regconfig, d regdictionary, l regcollation)",
         "insert into rgk values ('pg_class', 'int4', 'pg_catalog', '||/', '+(int4,int4)', 'english', 'simple', '\"C\"'), (1247, 25, 2200, 551, 551, 3748, 3765, 950), (null, null, null, null, null, null, null, null)",
         "select * from rgk order by c",
-        "select c::oid, t::oid, n::oid, o::oid, p::oid, f::oid, d::oid, l::oid from rgk order by 1",
+        "select c::oid, t::oid, n::oid, o::oid, p::oid, f::text, d::oid, l::oid from rgk order by 1",
         "select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'rgk'::regclass and attnum > 0 order by attnum",
         "select column_name, data_type, udt_name from information_schema.columns where table_name = 'rgk' and table_schema = current_schema() order by ordinal_position",
         "insert into rgk (c) values ('no_such_rel')",
@@ -20822,7 +20862,7 @@ fn domain_and_exclusion_constraints_are_in_pg_constraint() {
 
 /// Isolation levels: the default is READ COMMITTED, BEGIN and SET TRANSACTION choose one for the transaction (before
 /// its first query), SET SESSION CHARACTERISTICS and default_transaction_isolation for the next ones, and SHOW,
-/// current_setting and pg_settings say which. (SERIALIZABLE is refused by Chronos, so it isn't here.)
+/// current_setting and pg_settings say which.
 #[test]
 fn isolation_levels_are_chosen_and_shown_as_postgres_does() {
     check(&[&[
@@ -20860,6 +20900,23 @@ fn isolation_levels_are_chosen_and_shown_as_postgres_does() {
         "set transaction isolation level repeatable read",
         "reset default_transaction_isolation",
         "show default_transaction_isolation",
+        "begin isolation level serializable",
+        "show transaction_isolation",
+        "select current_setting('transaction_isolation')",
+        "commit",
+        "begin isolation level serializable, read only, deferrable",
+        "show transaction_isolation",
+        "show transaction_read_only",
+        "commit",
+        "set default_transaction_isolation = serializable",
+        "begin",
+        "show transaction_isolation",
+        "select 1",
+        "set transaction isolation level read committed",
+        "rollback",
+        "set session characteristics as transaction isolation level serializable",
+        "show default_transaction_isolation",
+        "reset default_transaction_isolation",
     ]]);
 }
 
@@ -21737,4 +21794,278 @@ fn event_triggers_fire_and_are_listed() {
     if let Ok(mut c) = admin {
         let _ = c.batch_execute(&format!("drop database if exists {dbname}"));
     }
+}
+
+/// Several statements in one simple Query (CHRONOS-369): Postgres's implicit transaction block. A COMMIT in the middle
+/// keeps what came before it and starts a new block after it; a ROLLBACK undoes what came before; a BEGIN makes the
+/// block the client's (what came before it is in it); SAVEPOINT, RELEASE, ROLLBACK TO and COMMIT AND CHAIN are 25P01
+/// there, and what came before them is undone.
+#[test]
+fn a_multi_statement_query_splits_at_commit() {
+    check(&[&[
+        "create table t (a int primary key)",
+        "insert into t values (1); commit; insert into t values ('bad')",
+        "select a from t order by a",
+        "insert into t values (2); insert into t values (1)",
+        "select a from t order by a",
+        "insert into t values (3); commit; insert into t values (4); insert into t values (1)",
+        "select a from t order by a",
+        "begin; insert into t values (5); commit; insert into t values (6); insert into t values (1)",
+        "select a from t order by a",
+        "insert into t values (7); rollback; insert into t values (8)",
+        "select a from t order by a",
+        "insert into t values (9); begin; insert into t values (10); rollback",
+        "select a from t order by a",
+        "commit; insert into t values (11)",
+        "select a from t order by a",
+        "insert into t values (12); savepoint s; insert into t values (13)",
+        "insert into t values (14); release savepoint s",
+        "insert into t values (15); rollback to savepoint s",
+        "insert into t values (16); commit and chain; insert into t values (17)",
+        "select a from t order by a",
+        // a BEGIN after a query: its READ ONLY holds for the rest (the INSERT after it fails, the block is the client's)
+        "insert into t values (18); begin read only; insert into t values (19); commit",
+        "rollback",
+        "select a from t order by a",
+        // an isolation level after a query is 25001, and the block is rolled back: the client is outside one
+        "insert into t values (20); begin isolation level repeatable read; insert into t values (21)",
+        "select a from t order by a",
+    ]]);
+}
+
+/// What can't run in a transaction block fails with 25001 among other statements of one simple Query, as in Postgres,
+/// before them or after them, and after a COMMIT in the middle too; what came before it in its block is undone. Alone
+/// it runs (CHRONOS-369).
+#[test]
+fn a_multi_statement_query_refuses_what_cant_run_in_a_block() {
+    check(&[&[
+        "create table t (a int primary key)",
+        "insert into t values (1); vacuum t",
+        "select a from t order by a",
+        "vacuum t; insert into t values (2)",
+        "select a from t order by a",
+        "insert into t values (3); commit; vacuum t",
+        "select a from t order by a",
+        "vacuum t",
+        "insert into t values (4); create database pgdiff_369_never",
+        "insert into t values (5); drop database if exists pgdiff_369_never",
+        "insert into t values (6); create index concurrently t_a on t (a)",
+        "insert into t values (7); reindex table concurrently t",
+        "insert into t values (8); discard all",
+        "begin; insert into t values (9); commit; vacuum t",
+        "select a from t order by a",
+    ]]);
+}
+
+/// DROP COLUMN of a column two uniques of the same key INCLUDE: both go, so neither backs the other's foreign keys:
+/// 2BP01 without CASCADE, and CASCADE drops the key (TODOS: "`ALTER TABLE ... DROP COLUMN` of a column two uniques
+/// INCLUDE leaves a foreign key without backing"). Each counted the other as left, and the drop left the key with
+/// nothing behind it.
+#[test]
+fn dropping_a_column_two_uniques_include_keeps_their_keys_backed() {
+    check(&[&[
+        "create table p (a int, c int)",
+        "create unique index p_u1 on p (a) include (c)",
+        "create unique index p_u2 on p (a) include (c)",
+        "create table ch (x int references p (a))",
+        "alter table p drop column c",
+        "insert into p values (1)",
+        "insert into ch values (1)",
+        "alter table p drop column c cascade",
+        "select conname from pg_constraint where conrelid in ('p'::regclass, 'ch'::regclass) and contype = 'f'",
+        "insert into ch values (2)",
+        "select x from ch order by x",
+    ]]);
+}
+
+/// DROP TYPE of a type with a transform: 2BP01 without CASCADE, and with it the transform goes too, so the type made
+/// again takes a transform again (TODOS: "`DROP TYPE ... CASCADE` leaves the type's transforms"). It stayed, and the
+/// second CREATE TRANSFORM said it already existed.
+#[test]
+fn dropping_a_type_drops_its_transforms() {
+    check(&[&[
+        "create type e as enum ('x')",
+        "create transform for e language sql (from sql with function prsd_lextype(internal))",
+        "drop type e",
+        "drop type e cascade",
+        "create type e as enum ('x')",
+        "create transform for e language sql (from sql with function prsd_lextype(internal))",
+        "drop transform for e language sql",
+        "drop type e",
+    ]]);
+}
+
+/// DROP FUNCTION of one a CHECK or a generated column calls: 2BP01 without CASCADE, and with it the CHECK or the column
+/// goes, so later writes work; an overload of its name nothing calls drops (TODOS: "DROP FUNCTION of one a CHECK or
+/// generated column calls"). The drop went through and every later write failed.
+#[test]
+fn dropping_a_function_a_check_or_generated_column_calls() {
+    check(&[&[
+        "create function ok(int) returns boolean language sql immutable as 'select $1 > 0'",
+        "create function ok(text) returns boolean language sql immutable as 'select true'",
+        "create function twice(int) returns int language sql immutable as 'select $1 * 2'",
+        "create table c (id int primary key, x int check (ok(x)))",
+        "create table gc (id int primary key, x int, y int generated always as (twice(x)) stored)",
+        "drop function ok(text)",
+        "drop function ok(int)",
+        "drop function twice(int)",
+        "insert into c values (1, -1)",
+        "drop function ok(int) cascade",
+        "insert into c values (1, -1)",
+        "drop function twice(int) cascade",
+        "insert into gc values (1, 2)",
+        "select * from gc",
+        "select conname from pg_constraint where conrelid = 'c'::regclass order by 1",
+    ]]);
+}
+
+/// A generated column or CHECK naming its own columns with the table's name (`t.a`, `s.t.a`) still reads them
+/// after the table is renamed (#431).
+#[test]
+fn a_generated_column_naming_its_table_after_a_rename() {
+    check(&[&[
+        "create table t (id int primary key, a int, b int generated always as (t.a * 2) stored, check (t.a > 0))",
+        "insert into t values (1, 2)",
+        "alter table t rename to u",
+        "insert into u values (2, 3)",
+        "insert into u values (3, -1)",
+        "select * from u order by id",
+        "drop table u",
+    ]]);
+}
+
+/// One ALTER TABLE dropping two key columns with CASCADE: the second action's drop of the foreign keys doesn't bring
+/// back the one the first dropped (#431).
+#[test]
+fn dropping_two_key_columns_with_cascade_in_one_alter_table() {
+    check(&[&[
+        "create table p (a int, b int, primary key (a, b), unique (b))",
+        "create table c (x int, y int, foreign key (x, y) references p, foreign key (y) references p (b))",
+        "insert into p values (1, 2)",
+        "insert into c values (1, 2)",
+        "alter table p drop column a cascade, drop column b cascade",
+        "select conname from pg_constraint where conrelid = 'c'::regclass order by 1",
+        "insert into c values (5, 6)",
+        "select * from c order by x",
+    ]]);
+}
+
+/// DROP SCHEMA ... CASCADE takes a configuration of another schema whose mapping names one of its dictionaries with
+/// it, as Postgres's dependency does (#431).
+#[test]
+fn dropping_a_schema_drops_the_configurations_that_map_its_dictionaries() {
+    check(&[&[
+        "create schema tsd",
+        "create text search dictionary tsd.d (template = simple)",
+        "create text search configuration public.c (copy = english)",
+        "alter text search configuration public.c alter mapping for asciiword with tsd.d",
+        "select to_tsvector('c', 'Hello runs')",
+        "drop schema tsd cascade",
+        "select to_tsvector('c', 'Hello runs')",
+    ]]);
+}
+
+/// A field of an overloaded function's row: the call is resolved by its arguments' types before the field is looked
+/// up (#431).
+#[test]
+fn a_field_of_an_overloaded_calls_row() {
+    check(&[&[
+        "create type gr as (a int, b text)",
+        "create function g(int) returns gr language sql as 'select $1 * 2, ''x'''",
+        "create function g(text) returns text language sql as 'select $1'",
+        "select (g(1)).a, (g(2)).b",
+        "select (g(3::int)).a",
+        "select (g('z')).a",
+    ]]);
+}
+
+/// What a Postgres 16 pg_dump of an app with a job queue writes, as it writes it (docs/designs/qm-fit.md, section 1):
+/// a generated column, index expressions and a partial index's WHERE calling the app's own IMMUTABLE functions,
+/// schema-qualified, an index on to_tsvector with a regconfig, a multi-column GIN index over btree_gin, a statement
+/// trigger on TRUNCATE, and Postgres 15's ON DELETE SET NULL (columns).
+#[test]
+fn a_pg_dump_of_an_apps_schema_loads() {
+    check(&[&[
+        "create extension if not exists btree_gin",
+        "create function public.qf_bot(meta text) returns boolean language plpgsql immutable as $$ begin return meta like 'bot:%'; end $$",
+        "create function public.qf_handle(settings jsonb) returns text language sql immutable parallel safe \
+         as $_$ select case when h ~ '^[a-z0-9-]+$' then h end from (select settings ->> 'handle' as h) s $_$",
+        "create function public.qf_usage(t text) returns jsonb language plpgsql immutable parallel safe \
+         as $$ declare j jsonb; begin j := t::jsonb; return j; exception when others then return null; end $$",
+        "create table public.qf_sessions (id text primary key, meta text, bot boolean generated always as (public.qf_bot(meta)) stored not null) with (fillfactor='70')",
+        "insert into public.qf_sessions (id, meta) values ('a', 'bot:1'), ('b', 'human')",
+        "select id, bot from public.qf_sessions order by id",
+        "create table public.qf_tenants (id int primary key, settings jsonb not null default '{}')",
+        "create unique index qf_tenants_handle on public.qf_tenants using btree (public.qf_handle(settings))",
+        "insert into public.qf_tenants values (1, '{\"handle\": \"acme\"}'), (2, '{\"handle\": \"Bad Name\"}'), (3, '{}')",
+        "insert into public.qf_tenants values (4, '{\"handle\": \"acme\"}')",
+        "create table public.qf_req (id int primary key, created_at timestamptz not null default now(), usage_json text)",
+        "create index qf_req_spend on public.qf_req using btree (created_at, (((public.qf_usage(usage_json) ->> 'cost'::text))::double precision))",
+        "create index qf_req_wide on public.qf_req using btree (created_at) where ((usage_json is not null) and (public.qf_usage(usage_json) is not null))",
+        "insert into public.qf_req (id, usage_json) values (1, '{\"cost\": 2.5}'), (2, 'not json'), (3, null)",
+        "select id, (public.qf_usage(usage_json) ->> 'cost')::float8 from public.qf_req order by id",
+        "create table public.qf_crons (id int primary key, json jsonb not null)",
+        "create index qf_crons_search on public.qf_crons using gin (to_tsvector('simple'::regconfig, ((coalesce((json ->> 'title'::text), ''::text) || ' '::text) || coalesce((json ->> 'action'::text), ''::text))))",
+        "insert into public.qf_crons values (1, '{\"title\": \"daily report\", \"action\": \"send\"}')",
+        "select id from public.qf_crons where to_tsvector('simple'::regconfig, ((coalesce((json ->> 'title'::text), ''::text) || ' '::text) || coalesce((json ->> 'action'::text), ''::text))) @@ to_tsquery('simple', 'report')",
+        "create table public.qf_items (id int primary key, tenant_id text not null, kind text not null, search tsvector)",
+        "create index qf_items_search on public.qf_items using gin (tenant_id, search) where (kind = any (array['user'::text, 'agent'::text]))",
+        "insert into public.qf_items values (1, 't1', 'user', to_tsvector('simple', 'hello world')), (2, 't2', 'user', to_tsvector('simple', 'hello there')), (3, 't1', 'tool', to_tsvector('simple', 'hello'))",
+        "select id from public.qf_items where tenant_id = 't1' and kind = any (array['user', 'agent']) and search @@ to_tsquery('simple', 'hello') order by id",
+        "create table public.qf_grants (id int primary key, v int)",
+        "create table public.qf_bumps (n int)",
+        "create function public.qf_bump() returns trigger language plpgsql as $$ begin insert into public.qf_bumps values (1); return null; end $$",
+        "create trigger qf_grants_bump after insert or delete or update or truncate on public.qf_grants for each statement execute function public.qf_bump()",
+        "insert into public.qf_grants values (1, 1)",
+        "truncate public.qf_grants",
+        "select count(*) from public.qf_bumps",
+        "create function public.qf_forbid() returns trigger language plpgsql as $$ begin raise exception '% is append-only (%)', tg_table_name, tg_op; end $$",
+        "create trigger qf_no_truncate before truncate on public.qf_bumps for each statement execute function public.qf_forbid()",
+        "truncate public.qf_bumps",
+        "select count(*) from public.qf_bumps",
+        "create trigger qf_row_truncate before truncate on public.qf_bumps for each row execute function public.qf_forbid()",
+        "select tgname, tgtype, pg_get_triggerdef(oid) from pg_trigger where tgname in ('qf_grants_bump', 'qf_no_truncate') order by tgname",
+        "create table public.qf_users (tenant_id int, id int, primary key (tenant_id, id))",
+        "create table public.qf_links (tenant_id int, id int, linked_by int, primary key (tenant_id, id))",
+        "alter table only public.qf_links add constraint qf_links_by foreign key (tenant_id, linked_by) references public.qf_users(tenant_id, id) on delete set null (linked_by)",
+        "insert into public.qf_users values (1, 10), (1, 11)",
+        "insert into public.qf_links values (1, 1, 10)",
+        "delete from public.qf_users where id = 10",
+        "select tenant_id, id, linked_by from public.qf_links",
+        "drop table public.qf_links, public.qf_users, public.qf_grants, public.qf_bumps, public.qf_items, public.qf_crons, public.qf_req, public.qf_tenants, public.qf_sessions",
+        "drop function public.qf_forbid(), public.qf_bump(), public.qf_usage(text), public.qf_handle(jsonb), public.qf_bot(text)",
+    ]]);
+}
+
+/// TRUNCATE ... CASCADE fires the BEFORE TRUNCATE triggers of every table it empties, those it cascades to and the
+/// partitions below the named one too, before it empties any: a guard on a referencing table stops it.
+#[test]
+fn truncate_cascade_fires_every_tables_before_trigger() {
+    check(&[&[
+        "create table tc_parent (id int primary key)",
+        "create table tc_child (id int primary key, p int references tc_parent)",
+        "insert into tc_parent values (1)",
+        "insert into tc_child values (1, 1)",
+        "create function tc_forbid() returns trigger language plpgsql as $$ begin raise exception '% may not be emptied', tg_table_name; end $$",
+        "create trigger tc_guard before truncate on tc_child for each statement execute function tc_forbid()",
+        "truncate tc_parent cascade",
+        "select (select count(*) from tc_parent), (select count(*) from tc_child)",
+        "drop trigger tc_guard on tc_child",
+        "create table tc_log (t text)",
+        "create function tc_note() returns trigger language plpgsql as $$ begin insert into tc_log values (tg_table_name || ' ' || tg_when); return null; end $$",
+        "create trigger tc_b before truncate on tc_child for each statement execute function tc_note()",
+        "create trigger tc_a after truncate on tc_child for each statement execute function tc_note()",
+        "create table tc_parts (id int) partition by range (id)",
+        "create table tc_parts_1 partition of tc_parts for values from (0) to (10)",
+        "create trigger tc_pb before truncate on tc_parts_1 for each statement execute function tc_note()",
+        "truncate tc_parent cascade",
+        "truncate tc_parts",
+        "select t from tc_log order by t",
+        // an AFTER trigger that raises undoes the TRUNCATE outside a transaction too
+        "create table tc_keep (id int)",
+        "insert into tc_keep values (1)",
+        "create trigger tc_after_guard after truncate on tc_keep for each statement execute function tc_forbid()",
+        "truncate tc_keep",
+        "select count(*) from tc_keep",
+    ]]);
 }

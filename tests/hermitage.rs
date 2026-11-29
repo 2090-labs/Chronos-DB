@@ -1,13 +1,14 @@
 //! Isolation anomalies, as Hermitage (github.com/ept/hermitage) tests them: the same scripts of two or three
-//! interleaved transactions over `test (id, value)`, at READ COMMITTED and at REPEATABLE READ, each step's answer
+//! interleaved transactions over `test (id, value)`, at READ COMMITTED, REPEATABLE READ and SERIALIZABLE, each step's answer
 //! checked, waits included (a step that must wait for another transaction's row doesn't answer until it ends).
 //! The expected answers are Postgres's, and with `CHRONOS_TEST_PG` set (CI sets it) every script also runs on that
-//! Postgres, so they are checked there too. SERIALIZABLE is refused (tests/row_locks.rs), so it has no scripts here.
+//! Postgres, so they are checked there too.
 //!
 //! What Postgres prevents, and so must Chronos: G0 (dirty writes), G1a (aborted reads), G1b (intermediate reads),
 //! G1c (circular information flow), OTV (observed transaction vanishes); and at REPEATABLE READ also PMP (predicate
 //! many preceders), P4 (lost update) and G-single (read skew). What it allows at REPEATABLE READ, and these scripts
-//! show as allowed: G2-item (write skew) and G2 (anti-dependency cycles).
+//! show as allowed: G2-item (write skew) and G2 (anti-dependency cycles), which SERIALIZABLE prevents, as Postgres's
+//! does: the second COMMIT is 40001.
 
 use chronos::sql::{Session, Value};
 use chronos::{Db, MAIN};
@@ -148,7 +149,15 @@ fn differs(name: &str, level: &str, chronos: (&[Step], &'static str), pg: (&[Ste
     let mut start: Vec<Step> = vec![];
     for c in 0..3 {
         start.push((c, "begin", "ok"));
-        start.push((c, if level == "rc" { RC } else { RR }, "ok"));
+        start.push((
+            c,
+            match level {
+                "rc" => RC,
+                "rr" => RR,
+                _ => SER,
+            },
+            "ok",
+        ));
     }
     let script = |steps: &[Step]| -> Vec<Step> { start.iter().chain(steps).copied().collect() };
     let (script, pg_script) = (script(chronos.0), script(pg.0));
@@ -183,6 +192,7 @@ fn cat(a: &[Step], b: &[Step]) -> Vec<Step> {
 
 const RC: &str = "set transaction isolation level read committed";
 const RR: &str = "set transaction isolation level repeatable read";
+const SER: &str = "set transaction isolation level serializable";
 
 // ---- prevented at both levels
 
@@ -349,7 +359,7 @@ fn g_single_with_a_write_predicate() {
     hermitage("G-single (write predicate)", "rr", &cat(&head, rr), "=1|12;2|18");
 }
 
-// ---- allowed at both levels, as in Postgres (SERIALIZABLE would prevent them)
+// ---- allowed at both levels, as in Postgres, and prevented at SERIALIZABLE
 
 #[test]
 fn g2_item_write_skew() {
@@ -379,4 +389,55 @@ fn g2_anti_dependency_cycles() {
         ];
         hermitage("G2", level, &steps, "=1|10;2|20;3|30;4|42");
     }
+}
+
+#[test]
+fn g2_item_write_skew_is_prevented_at_serializable() {
+    let steps = [
+        (0, "select * from test where id in (1, 2) order by id", "=1|10;2|20"),
+        (1, "select * from test where id in (1, 2) order by id", "=1|10;2|20"),
+        (0, "update test set value = 11 where id = 1", "ok"),
+        (1, "update test set value = 21 where id = 2", "ok"),
+        (0, "commit", "ok"),
+        (1, "commit", "err:40001"),
+    ];
+    hermitage("G2-item", "ser", &steps, "=1|11;2|20");
+}
+
+#[test]
+fn g2_anti_dependency_cycles_are_prevented_at_serializable() {
+    let steps = [
+        (0, "select * from test where value % 3 = 0", "="),
+        (1, "select * from test where value % 3 = 0", "="),
+        (0, "insert into test (id, value) values (3, 30)", "ok"),
+        (1, "insert into test (id, value) values (4, 42)", "ok"),
+        (0, "commit", "ok"),
+        (1, "commit", "err:40001"),
+    ];
+    hermitage("G2", "ser", &steps, "=1|10;2|20;3|30");
+}
+
+/// What REPEATABLE READ prevents, SERIALIZABLE does too: a lost update (P4) and read skew (G-single).
+#[test]
+fn p4_and_g_single_are_prevented_at_serializable() {
+    let p4 = [
+        (0, "select * from test where id = 1", "=1|10"),
+        (1, "select * from test where id = 1", "=1|10"),
+        (0, "update test set value = 11 where id = 1", "ok"),
+        (1, "update test set value = 11 where id = 1", "waits"),
+        (0, "commit", "ok"),
+        (1, "", "err:40001"),
+    ];
+    hermitage("P4", "ser", &p4, "=1|11;2|20");
+    let g_single = [
+        (0, "select * from test where id = 1", "=1|10"),
+        (1, "select * from test where id = 1", "=1|10"),
+        (1, "select * from test where id = 2", "=2|20"),
+        (1, "update test set value = 12 where id = 1", "ok"),
+        (1, "update test set value = 18 where id = 2", "ok"),
+        (1, "commit", "ok"),
+        (0, "select * from test where id = 2", "=2|20"),
+        (0, "commit", "ok"),
+    ];
+    hermitage("G-single", "ser", &g_single, "=1|12;2|18");
 }

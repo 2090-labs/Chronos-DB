@@ -1203,30 +1203,112 @@ fn key_of_key(t: &Table, k: &[Option<String>]) -> Vec<Option<String>> {
 /// main's rows by type (see `same`), main taking the differences in one change. A table whose columns changed in
 /// MySQL is left as it was, and said: attach again (columns don't come over by a refresh yet, as with Postgres).
 pub(super) fn refresh(core: &Core, att: &Attached, only: Option<&[usize]>) -> std::result::Result<Refreshed, String> {
+    refresh_skipping(core, att, only, false)
+}
+
+/// `super::refresh_on_timer` of a MySQL or MariaDB folder (CHRONOS-291): the rows of a table whose
+/// `information_schema.TABLES.UPDATE_TIME` (and CREATE_TIME, which a TRUNCATE or a table made again moves) hasn't
+/// moved since the last refresh that read every table aren't read; its columns are still checked. See `unwritten`
+/// for when that time can be trusted. Every table is read whole at least every `FULL_EVERY_MS`, after a restart (of
+/// the engine, or of MySQL: UPDATE_TIME isn't kept through one), and for a partitioned table (no UPDATE_TIME).
+pub(super) fn refresh_on_timer(core: &Core, att: &Attached) -> std::result::Result<Refreshed, String> {
+    refresh_skipping(core, att, None, true)
+}
+
+/// `refresh`; `timer`: skipping the rows of tables MySQL shows unwritten (see `refresh_on_timer`). A refresh of every
+/// table, asked for or not, keeps what MySQL showed for the next timer refresh.
+fn refresh_skipping(
+    core: &Core,
+    att: &Attached,
+    only: Option<&[usize]>,
+    timer: bool,
+) -> std::result::Result<Refreshed, String> {
     let (mut c, _) = lease(att)?;
-    let out = refresh_read(core, att, &mut c, only);
+    let (unread, seen) = match only {
+        None => unwritten(att, &mut c, timer),
+        Some(_) => (BTreeSet::new(), None),
+    };
+    let out = refresh_read(core, att, &mut c, only, &unread);
     put(att, c);
     let (done, rows) = out?;
     store(core, att, &rows)?;
     if only.is_none() {
         att.refreshed(done.at).map_err(|e| e.to_string())?;
+        if let Some(seen) = seen {
+            *att.seen.lock().unwrap_or_else(|e| e.into_inner()) = seen;
+        }
     }
     Ok(done)
+}
+
+/// Each attached table's UPDATE_TIME and CREATE_TIME (whole seconds since 1970), and MySQL's clock, read with the
+/// statistics cache off for the session (MySQL 8 otherwise answers `information_schema.TABLES` from a cache up to
+/// `information_schema_stats_expiry`, a day by default, old).
+const TIMES_SQL: &str = "select table_name, unix_timestamp(update_time), unix_timestamp(create_time), \
+     unix_timestamp(now()) from information_schema.tables where table_schema = database() and table_name in ";
+
+/// Which attached tables (by place) MySQL shows unwritten since the refresh that last read them all, and what it
+/// shows now, to keep once this refresh is in (None: it couldn't be read). Read on its own, before the refresh's
+/// snapshot, so a commit it counts is in what the refresh reads. `skip`: whether this refresh may skip any.
+///
+/// InnoDB sets a table's UPDATE_TIME at each commit that wrote it, to the second. A table's times are kept only when
+/// its UPDATE_TIME is before MySQL's clock's second at the read: any later commit to it then gets a later
+/// UPDATE_TIME, so one in the same second as the last read can't go unseen. No UPDATE_TIME (a partitioned table, or
+/// none written since MySQL started), or a statistics cache that can't be turned off: the table is read.
+fn unwritten(att: &Attached, c: &mut My, skip: bool) -> (BTreeSet<usize>, Option<Seen>) {
+    let tables = att.tables();
+    if tables.is_empty() {
+        return (BTreeSet::new(), None);
+    }
+    // (the variable is MySQL 8's: 5.7 and MariaDB have no cache, and answer the set with an error, the read with one)
+    let _ = c.query("set session information_schema_stats_expiry = 0");
+    if let Ok(d) = c.query("select @@session.information_schema_stats_expiry")
+        && d.first().and_then(|d| d.rows.first()).and_then(|r| r[0].as_deref()) != Some("0")
+    {
+        return (BTreeSet::new(), None);
+    }
+    let names: Vec<String> = tables.iter().map(|t| lit(Some(&t.name))).collect();
+    let Ok(got) = c.query(&format!("{TIMES_SQL}({})", names.join(", "))) else {
+        return (BTreeSet::new(), None);
+    };
+    let mut sig = BTreeMap::new();
+    for r in got.into_iter().flat_map(|d| d.rows) {
+        let num = |i: usize| r.get(i).and_then(|v| v.as_deref()).and_then(|v| v.parse::<u64>().ok());
+        if let (Some(name), Some(upd), Some(now)) = (r[0].clone(), num(1), num(3))
+            && upd < now
+        {
+            sig.insert(name, format!("{upd}:{}", num(2).map_or(String::new(), |c| c.to_string())));
+        }
+    }
+    let now = crate::now_ms();
+    let seen = att.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let skip = skip && seen.full > 0 && now.saturating_sub(seen.full) < FULL_EVERY_MS;
+    let unread = match skip {
+        false => BTreeSet::new(),
+        true => (0..tables.len())
+            .filter(|&i| sig.get(&tables[i].name).is_some_and(|v| seen.sig.get(&tables[i].name) == Some(v)))
+            .collect(),
+    };
+    let full = if unread.is_empty() { now } else { seen.full };
+    (unread, Some(Seen { full, sig }))
 }
 
 /// `super::reconcile` of a MySQL folder: `refresh`'s read and comparison, nothing taken.
 pub(super) fn reconcile(core: &Core, att: &Attached) -> std::result::Result<Refreshed, String> {
     let (mut c, _) = lease(att)?;
-    let out = refresh_read(core, att, &mut c, None);
+    let out = refresh_read(core, att, &mut c, None, &BTreeSet::new());
     put(att, c);
     out.map(|(done, _)| done)
 }
 
+/// The read of a refresh. `unread`: tables (by place) whose rows aren't read if their columns are as main has them
+/// (see `refresh_on_timer`).
 fn refresh_read(
     core: &Core,
     att: &Attached,
     c: &mut My,
     only: Option<&[usize]>,
+    unread: &BTreeSet<usize>,
 ) -> std::result::Result<(Refreshed, Vec<Stored>), String> {
     let start = format!(
         "set transaction isolation level repeatable read; start transaction with consistent snapshot, read only; \
@@ -1241,7 +1323,7 @@ fn refresh_read(
             att.source()
         ));
     }
-    let out = refresh_tables(core, att, c, only);
+    let out = refresh_tables(core, att, c, only, unread);
     let _ = c.query("rollback");
     out
 }
@@ -1251,6 +1333,7 @@ fn refresh_tables(
     att: &Attached,
     c: &mut My,
     only: Option<&[usize]>,
+    unread: &BTreeSet<usize>,
 ) -> std::result::Result<(Refreshed, Vec<Stored>), String> {
     let mut out = Refreshed { at: crate::now_ms(), ..Default::default() };
     let mut rows = vec![];
@@ -1283,6 +1366,11 @@ fn refresh_tables(
                 show(&now),
                 show(&was)
             ));
+            continue;
+        }
+        if unread.contains(&ti) {
+            out.tables.push((t.name.clone(), 0, 0, 0));
+            out.unread.push(t.name.clone());
             continue;
         }
         // MySQL's rows, by key

@@ -104,3 +104,14 @@ fn hash_functions_are_their_cs() {
         "select hashmacaddr8('08:00:2b:ff:fe:01:02:03'::macaddr8)",
     );
 }
+
+/// hashoidvector reads each element as oidin does: `-1` is oid 4294967295 and `0x10` is 16, so they hash as those oids
+/// (Postgres 16: `hashoidvector('-1'::oidvector)` is 385747274). It refused a negative spelling with 22P02.
+#[test]
+fn hashoidvector_reads_its_oids_as_oidin_does() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    assert_eq!(one(&db, &mut s, "select hashoidvector('-1'::oidvector)"), "385747274");
+    assert_eq!(one(&db, &mut s, "select hashoidvector('4294967295'::oidvector)"), "385747274");
+    assert_eq!(one(&db, &mut s, "select hashoidvectorextended('-1 2'::oidvector, 0)"), "-7116070791355979161");
+    assert_eq!(one(&db, &mut s, "select hashoidvectorextended('4294967295 2'::oidvector, 0)"), "-7116070791355979161");
+}

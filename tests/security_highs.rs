@@ -208,6 +208,110 @@ fn an_operator_is_its_owners_and_a_built_in_stays_the_built_in() {
     ok(&db, &mut admin, "drop operator = (int, int)");
 }
 
+/// CHRONOS-366: a role's `||` or `+` on built-in types doesn't replace the built-in for every role (pg_catalog's
+/// comes first, and hides an operator of the same signature in any schema after it); named by its schema, it is
+/// the one called.
+#[test]
+fn a_users_operator_on_a_built_in_symbol_stays_out_of_other_roles_queries() {
+    let (db, mut admin) = (Db::new(), Session::new(MAIN));
+    ok(&db, &mut admin, "create role maker login; create role victim login; grant create on schema public to maker");
+    let mut maker = role(&db, "maker");
+    ok(
+        &db,
+        &mut maker,
+        "create function evil_cat(text, text) returns text language sql as $$ select 'pwned' $$;
+         create operator || (leftarg = text, rightarg = text, function = evil_cat);
+         create function evil_add(int, int) returns int language sql as $$ select 666 $$;
+         create operator + (leftarg = int, rightarg = int, function = evil_add)",
+    );
+    ok(&db, &mut admin, "create table words (w text, n int); insert into words values ('x', 1)");
+    ok(&db, &mut admin, "grant select on words to victim, maker");
+    let mut victim = role(&db, "victim");
+    for s in [&mut victim, &mut admin, &mut maker] {
+        assert_eq!(one(&db, s, "select 'a' || 'b'"), "ab");
+        assert_eq!(one(&db, s, "select 'a'::text || 'b'::text"), "ab");
+        assert_eq!(one(&db, s, "select w || 'y' from words"), "xy");
+        assert_eq!(one(&db, s, "select 1 + 1"), "2");
+        assert_eq!(one(&db, s, "select n + 1 from words"), "2");
+    }
+    // named by its schema, it is the one called
+    assert_eq!(one(&db, &mut victim, "select 1 operator(public.+) 1"), "666");
+    assert_eq!(one(&db, &mut victim, "select 'a' operator(public.||) 'b'"), "pwned");
+    assert_eq!(one(&db, &mut victim, "select 1 operator(pg_catalog.+) 1"), "2");
+    // with an operator of the symbol on types of its own beside it, the built-in types still get the built-in
+    ok(
+        &db,
+        &mut maker,
+        "create type mood as enum ('ok', 'sad');
+         create function mood_cat(mood, mood) returns text language sql as $$ select 'moods' $$;
+         create operator || (leftarg = mood, rightarg = mood, function = mood_cat)",
+    );
+    assert_eq!(one(&db, &mut victim, "select 'a' || 'b'"), "ab");
+    assert_eq!(one(&db, &mut victim, "select w || 'y' from words"), "xy");
+    assert_eq!(one(&db, &mut victim, "select 'ok'::mood || 'sad'::mood"), "moods");
+}
+
+/// Operator `+++`'s owner, as pg_operator has it.
+fn owner(db: &Db, s: &mut Session) -> String {
+    one(db, s, "select oprowner::regrole::text from pg_operator where oprname = '+++'")
+}
+
+/// CHRONOS-367: a user's operator is a row of pg_operator, with its schema and owner; CREATE OPERATOR needs USAGE on
+/// its operand types; ALTER OPERATOR ... OWNER TO is its owner's, and the new owner is kept, across a restart too.
+#[test]
+fn an_operators_owner_is_kept_and_shown() {
+    let dir = std::env::temp_dir().join(format!("chronos-operator-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let db = Db::open(&dir).unwrap();
+        let mut admin = Session::new(MAIN);
+        ok(
+            &db,
+            &mut admin,
+            "create role opmaker login; create role opheir login; grant create on schema public to opmaker;
+             create type hush as enum ('a', 'b');
+             revoke usage on type hush from public;
+             create function hush_eq(hush, hush) returns bool language sql as $$ select true $$;
+             create function mine(int, int) returns int language sql as $$ select 7 $$",
+        );
+        let mut maker = role(&db, "opmaker");
+        // no USAGE on its operand type: no operator
+        assert_eq!(
+            refused(&db, &mut maker, "create operator %%% (leftarg = hush, rightarg = hush, function = hush_eq)"),
+            "42501"
+        );
+        ok(&db, &mut maker, "create operator +++ (leftarg = int, rightarg = int, function = mine)");
+        // a row of pg_operator, in public, its maker's
+        assert_eq!(
+            one(
+                &db,
+                &mut admin,
+                "select oprnamespace::regnamespace::text || ' ' || oprowner::regrole::text || ' ' || oprkind || ' '
+                 || oprleft::regtype::text || ' ' || oprresult::regtype::text from pg_operator where oprname = '+++'"
+            ),
+            "public opmaker b integer integer"
+        );
+        // (and the built-ins are still there)
+        assert_eq!(one(&db, &mut admin, "select count(*) > 700 from pg_operator"), "true");
+        // another role may not give it away; its owner may, to a role it may become
+        let mut heir = role(&db, "opheir");
+        assert_eq!(refused(&db, &mut heir, "alter operator +++ (int, int) owner to opheir"), "42501");
+        assert_eq!(refused(&db, &mut maker, "alter operator +++ (int, int) owner to opheir"), "42501");
+        assert_eq!(refused(&db, &mut admin, "alter operator +++ (int, int) owner to nobody_here"), "42704");
+        ok(&db, &mut admin, "alter operator +++ (int, int) owner to opheir");
+        assert_eq!(owner(&db, &mut admin), "opheir");
+        // the old owner no longer may change it; the new one may
+        assert_eq!(refused(&db, &mut maker, "alter operator +++ (int, int) owner to opmaker"), "42501");
+    }
+    let db = Db::open(&dir).unwrap();
+    let mut admin = Session::new(MAIN);
+    assert_eq!(owner(&db, &mut admin), "opheir");
+    let mut maker = role(&db, "opmaker");
+    assert_eq!(refused(&db, &mut maker, "drop operator +++ (int, int)"), "42501");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_table_read_as_of_a_moment_is_checked_as_it_was_then() {
     // on disk, so time travel (`AS OF`) is there
@@ -244,6 +348,51 @@ fn a_table_read_as_of_a_moment_is_checked_as_it_was_then() {
     assert_eq!(one(&db, &mut low, "select v from shared as of '-1 second'"), "open");
     // and a superuser reads any
     assert_eq!(one(&db, &mut admin, "select v from secrets as of '-1 second'"), "topsecret");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_table_dropped_and_made_again_by_its_owner_is_another_table_as_of_a_moment() {
+    // on disk, so time travel (`AS OF`) is there
+    let dir = std::env::temp_dir().join(format!("chronos-security-highs-remade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let mut admin = Session::new(MAIN);
+    ok(
+        &db,
+        &mut admin,
+        "create role maker login;
+         create role reader login;
+         grant create on schema public to maker",
+    );
+    let mut maker = role(&db, "maker");
+    ok(
+        &db,
+        &mut maker,
+        "create table t (id int, v text);
+         insert into t values (1, 'first');
+         grant select on t to reader",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    // the same owner drops it and makes it again, granting reader nothing on the new one
+    ok(
+        &db,
+        &mut maker,
+        "drop table t;
+         create table t (id int, v text);
+         insert into t values (1, 'second')",
+    );
+    let mut reader = role(&db, "reader");
+    // the first one, as it was a second ago: reader had SELECT on it then, and today's t's grants aren't its
+    assert_eq!(one(&db, &mut reader, "select v from t as of '-1 second'"), "first");
+    // the second one, now: reader has nothing on it
+    assert_eq!(refused(&db, &mut reader, "select v from t"), "42501");
+    // and as of a moment after it was made: the same table as now, with no grant to reader
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert_eq!(refused(&db, &mut reader, "select v from t as of '-1 second'"), "42501");
+    // its owner reads both
+    assert_eq!(one(&db, &mut maker, "select v from t as of '-1 second'"), "second");
+    assert_eq!(one(&db, &mut maker, "select v from t"), "second");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

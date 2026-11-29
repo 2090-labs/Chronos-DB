@@ -36,6 +36,47 @@ fn a_kept_regclass_names_its_table_in_every_world() {
     assert_eq!(rows(&on_main), ["rgf_t|true"]);
 }
 
+/// The text search configurations and dictionaries have Chronos's own oids (CHRONOS-371): `simple` Postgres's
+/// fixed ones (3748, 3765), each snowball language's from 15100 (configuration) and 15000 (dictionary), in the
+/// languages' alphabetical order, whatever Postgres build Chronos is compared with. They are below 16384 (built-in to
+/// a client) and no built-in collation, type, function or relation has one of them. A value kept with the oid Chronos
+/// gave before (one Postgres build's: english 13639, english_stem 13638) still names its object.
+#[test]
+fn text_search_objects_have_chronos_own_oids() {
+    let db = Db::new();
+    let one = |sql: &str| rows(&run(&db, MAIN, sql, &[]).unwrap().pop().unwrap());
+    assert_eq!(
+        one("select 'simple'::regconfig::oid, 'simple'::regdictionary::oid, 'arabic'::regconfig::oid, \
+             'english'::regconfig::oid, 'yiddish'::regconfig::oid, 'arabic_stem'::regdictionary::oid, \
+             'english_stem'::regdictionary::oid, 'yiddish_stem'::regdictionary::oid"),
+        ["3748|3765|15100|15106|15127|15000|15006|15027"]
+    );
+    assert_eq!(
+        one("select 15106::regconfig, 15006::regdictionary, 15127::regconfig::text, 3748::regconfig, \
+             15128::regconfig::text, 15099::regconfig::text"),
+        ["english|english_stem|yiddish|simple|15128|15099"]
+    );
+    // the oids Chronos gave them before still name them, and show their own oids
+    assert_eq!(
+        one("select 13639::regconfig, 13638::regdictionary, 13627::regconfig, 13680::regdictionary, \
+             13639::regconfig::text::regconfig::oid, 13640::regconfig::text"),
+        ["english|english_stem|arabic|yiddish_stem|15106|13640"]
+    );
+    assert_eq!(
+        one("select (select count(*) from pg_collation where oid between 15000 and 15199) \
+             + (select count(*) from pg_type where oid between 15000 and 15199) \
+             + (select count(*) from pg_proc where oid between 15000 and 15199) \
+             + (select count(*) from pg_class where oid between 15000 and 15199) \
+             + (select count(*) from pg_namespace where oid between 15000 and 15199)"),
+        ["0"]
+    );
+    let made = "create table tso_k (c regconfig, d regdictionary); insert into tso_k values ('english', 'danish_stem')";
+    run(&db, MAIN, made, &[]).unwrap();
+    assert_eq!(one("select c, d, c::oid, d::oid, to_tsvector(c, 'running dogs') from tso_k"), [
+        "english|danish_stem|15106|15004|'dog':2 'run':1"
+    ]);
+}
+
 /// The names a result's columns get, as Postgres's FigureColname gives them: a cast of a cast takes the outer type's
 /// name, a cast of a column the column's.
 #[test]

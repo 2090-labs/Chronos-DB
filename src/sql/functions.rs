@@ -875,6 +875,8 @@ pub(super) enum Event {
     Insert,
     Update,
     Delete,
+    /// a statement trigger's only: TRUNCATE has no rows
+    Truncate,
 }
 
 impl Event {
@@ -883,6 +885,7 @@ impl Event {
             Event::Insert => "INSERT",
             Event::Update => "UPDATE",
             Event::Delete => "DELETE",
+            Event::Truncate => "TRUNCATE",
         }
     }
 }
@@ -913,7 +916,7 @@ pub(super) struct Trigger {
     /// REFERENCING OLD TABLE AS / NEW TABLE AS: the names its function reads the statement's rows by
     pub(super) old_table: Option<String>,
     pub(super) new_table: Option<String>,
-    /// ON TRUNCATE was among its events, as written (CREATE TRIGGER refuses it: see `Exec::create_trigger`)
+    /// ON TRUNCATE is among its events (`events` has it too): a statement trigger's, never a row trigger's
     pub(super) truncate: bool,
     /// CREATE CONSTRAINT TRIGGER's: an AFTER ROW trigger that is a constraint too (pg_constraint's contype `t`),
     /// which a transaction may put off to its COMMIT; None for a plain trigger
@@ -990,7 +993,7 @@ impl Trigger {
         })
     }
 
-    /// pg_trigger.tgtype's bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16, INSTEAD 64.
+    /// pg_trigger.tgtype's bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32, INSTEAD 64.
     pub(super) fn tgtype(&self) -> i64 {
         let events: i64 = self
             .events
@@ -999,6 +1002,7 @@ impl Trigger {
                 Event::Insert => 4,
                 Event::Delete => 8,
                 Event::Update => 16,
+                Event::Truncate => 32,
             })
             .sum();
         i64::from(self.row) | i64::from(self.before) << 1 | i64::from(self.instead) << 6 | events
@@ -1018,8 +1022,8 @@ impl Trigger {
 
     /// The trigger as CREATE TRIGGER, its WHEN as stored (what a dump runs again).
     pub(super) fn sql(&self, table: &str, t: &Table) -> String {
-        // (in pg_get_triggerdef's order: INSERT, DELETE, UPDATE)
-        let events: Vec<String> = [Event::Insert, Event::Delete, Event::Update]
+        // (in pg_get_triggerdef's order: INSERT, DELETE, UPDATE, TRUNCATE)
+        let events: Vec<String> = [Event::Insert, Event::Delete, Event::Update, Event::Truncate]
             .iter()
             .filter(|e| self.events.contains(e))
             .map(|e| match e {
@@ -1092,6 +1096,7 @@ impl Trigger {
                         "insert" => Some(Event::Insert),
                         "update" => Some(Event::Update),
                         "delete" => Some(Event::Delete),
+                        "truncate" => Some(Event::Truncate),
                         _ => None,
                     })
                     .collect(),
@@ -1115,7 +1120,7 @@ impl Trigger {
                 instead: t["timing"] == "instead",
                 old_table: t["old_table"].as_str().map(String::from),
                 new_table: t["new_table"].as_str().map(String::from),
-                truncate: false,
+                truncate: strs(&t["events"]).iter().any(|e| e == "truncate"),
                 constraint: t["constraint"].is_object().then(|| ConstraintTrig {
                     deferrable: t["constraint"]["deferrable"] == true,
                     deferred: t["constraint"]["deferred"] == true,
@@ -2114,6 +2119,7 @@ impl Parser {
             } else if self.kw("delete") {
                 events.push(Event::Delete);
             } else if self.kw("truncate") {
+                events.push(Event::Truncate);
                 truncate = true;
             } else {
                 return self.fail("expected INSERT, UPDATE or DELETE");
@@ -2457,6 +2463,63 @@ pub(super) fn retype(v: &View, from: &str, to: &str) -> Result<Vec<(String, Opti
         writes.push((Function::from_json(&j)?.key(), Some(j.to_string())));
     }
     Ok(writes)
+}
+
+/// Whether parsed expression `e`, kept on table `t` (a CHECK's, a generated column's, a per-row default's), calls `f`:
+/// its calls found as `inline_row_calls` finds them (a plain name in the table's schema, else public's), of those that
+/// take as many arguments (the rest from their defaults) those whose parameters have the types of the arguments that
+/// are columns or casts; where that leaves more than one, any of them (Postgres bound it to one of them). A call of a
+/// built-in's name means `f` only where every argument's type is known and is `f`'s.
+pub(super) fn expr_calls(v: &View, e: &Expr, t: &Table, f: &Function) -> Result<bool> {
+    let mut calls: Vec<(String, Vec<Option<Type>>, bool)> = vec![];
+    walk(e, &mut |x| {
+        if let Expr::Call(c) = x {
+            let types = c
+                .args
+                .iter()
+                .map(|a| match a {
+                    _ if !c.names.is_empty() => None, // (named arguments: not in the function's order)
+                    Expr::Col(_, n) => {
+                        t.cols.iter().find(|col| col.name == *n && col.domain.is_none()).map(|col| col.ty)
+                    }
+                    Expr::Cast(_, ty) => Some(*ty),
+                    _ => None,
+                })
+                .collect();
+            calls.push((c.name.clone(), types, c.builtin));
+        }
+    });
+    let (schema, key) = (schema_part(&t.name), f.key());
+    for (name, types, builtin) in calls {
+        if builtin && types.iter().any(Option::is_none) {
+            continue;
+        }
+        let found = match name.strip_prefix(PLAIN) {
+            Some(plain) => {
+                let mut found = named(v, &qualify(schema, plain))?;
+                if found.is_empty() {
+                    found = named(v, &qualify("public", plain))?;
+                }
+                found
+            }
+            None => named(v, &name)?,
+        };
+        let n = types.len();
+        let takes: Vec<&Arc<Function>> = found
+            .iter()
+            .filter(|g| {
+                n == g.args.len()
+                    || (n < g.args.len() && (n..g.args.len()).all(|i| g.defaults.get(i).is_some_and(Option::is_some)))
+            })
+            .collect();
+        let fits = |g: &Function| g.args.iter().zip(&types).all(|(a, ty)| ty.is_none_or(|ty| ty == a.1));
+        let typed: Vec<&Arc<Function>> = takes.iter().copied().filter(|g| fits(g)).collect();
+        let means = if typed.is_empty() && !builtin { takes } else { typed };
+        if means.iter().any(|g| g.key() == key) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The functions named `name` on a branch; for a call's plain name (see `PLAIN`), those of that name in each schema
@@ -3280,8 +3343,9 @@ impl Binder<'_> {
         }
     }
 
-    /// For a call a user's comparison operator made, with these arguments bound: the built-in comparison it is
-    /// instead, when no definition takes the arguments' types (see `userdefs::builtin_comparison`).
+    /// For a call a user's operator of a built-in's symbol made (`=`, `||`, ...), with these arguments bound: the
+    /// built-in operator it is instead, when no definition pg_catalog's doesn't hide takes the arguments' types (see
+    /// `userdefs::builtin_comparison`).
     pub(super) fn builtin_comparison(&self, c: &Call, args: &[Expr]) -> Option<Op> {
         let tys: Vec<Option<Type>> = args.iter().map(|a| self.arg_type(a).flatten()).collect();
         userdefs::builtin_comparison(&c.name, &tys)
@@ -3509,6 +3573,38 @@ pub(super) fn resolve_calls(s: &Stmt, v: &View) -> Result<Stmt> {
                 }
                 if let [(f, _)] = &shaped(&c.name, &found[&c.name], c.args.len(), &[])[..] {
                     c.def = Some(f.clone());
+                }
+            }
+            // `(g(1)).a`, g overloaded: the call whose row's field is read is resolved first, where its arguments'
+            // types are known as written (literals and casts), so the field is looked up in that function's row and
+            // not in text's (as Postgres resolves the call before the field access)
+            if let Expr::Func(Func::FieldOf, a) = e
+                && let Some(Expr::Call(c)) = a.first_mut()
+                && c.def.is_none()
+                && c.names.is_empty()
+                && !c.builtin
+            {
+                let tys: Option<Vec<Option<Type>>> = c
+                    .args
+                    .iter()
+                    .map(|x| match x {
+                        Expr::Lit(Value::Null | Value::Text(_)) => Some(None),
+                        Expr::Lit(l) => value_type(l).map(Some),
+                        Expr::Cast(_, t) => Some(Some(*t)),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(tys) = tys {
+                    if !found.contains_key(&c.name) {
+                        found.insert(c.name.clone(), named(v, &c.name)?);
+                    }
+                    let fs = &found[&c.name];
+                    if fs.len() > 1
+                        && let Ok(f) = pick(&c.name, fs, &tys)
+                        && !f.variadic
+                    {
+                        c.def = Some(f);
+                    }
                 }
             }
             Ok(())
@@ -5033,6 +5129,84 @@ impl Exec<'_> {
                         writes.push((k, None));
                     }
                 }
+                // the CHECKs, generated columns and per-row defaults that call it: refused, or dropped with it
+                // (CASCADE), as their dependencies on it make Postgres's
+                let mut stored: Vec<(String, String, Alter)> = vec![];
+                for t in &tables {
+                    let calls = |text: &str| -> Result<bool> {
+                        match check_expr(text) {
+                            Ok(e) => expr_calls(v, &e, t, &f),
+                            Err(_) => Ok(false),
+                        }
+                    };
+                    // (a partition's or child's copy of its parent's CHECK goes with the parent's)
+                    for c in t.checks.iter().filter(|c| c.local || c.inh == 0) {
+                        if calls(&c.text)? {
+                            stored.push((
+                                format!("constraint {} on table {}", c.name, rel_part(&t.name)),
+                                t.name.clone(),
+                                Alter::DropConstraint(c.name.clone(), true, false),
+                            ));
+                        }
+                    }
+                    for c in &t.cols {
+                        if let Some(g) = &c.generated
+                            && calls(g)?
+                        {
+                            stored.push((
+                                format!("column {} of table {}", c.name, rel_part(&t.name)),
+                                t.name.clone(),
+                                Alter::DropColumn(c.name.clone(), true, false),
+                            ));
+                        } else if let Some(d) = &c.default_sql
+                            && calls(d)?
+                        {
+                            stored.push((
+                                format!("default value for column {} of table {}", c.name, rel_part(&t.name)),
+                                t.name.clone(),
+                                Alter::SetDefault(c.name.clone(), None),
+                            ));
+                        }
+                    }
+                }
+                if !stored.is_empty() {
+                    let it = format!(
+                        "function {}({})",
+                        rel_part(&f.name),
+                        f.args.iter().map(|a| type_named(&a.1)).collect::<Vec<_>>().join(",")
+                    );
+                    if !cascade {
+                        let detail: Vec<String> = stored.iter().map(|(w, ..)| format!("{w} depends on {it}")).collect();
+                        return Err(SqlError {
+                            code: "2BP01",
+                            message: format!("cannot drop {it} because other objects depend on it"),
+                            info: Some(Box::new(Violation {
+                                detail: Some(detail.join("\n")),
+                                hint: Some("Use DROP ... CASCADE to drop the dependent objects too.".into()),
+                                ..Violation::default()
+                            })),
+                        });
+                    }
+                    match &stored[..] {
+                        [(w, ..)] => notice("NOTICE", format!("drop cascades to {w}")),
+                        all => notice_detail(
+                            "NOTICE",
+                            format!("drop cascades to {} other objects", all.len()),
+                            all.iter().map(|(w, ..)| format!("drop cascades to {w}")).collect::<Vec<_>>().join("\n"),
+                        ),
+                    }
+                    // (each table's changes in one ALTER: its schema written once)
+                    let mut by_table: Vec<(String, Vec<Alter>)> = vec![];
+                    for (_, t, a) in stored {
+                        match by_table.iter_mut().find(|(n, _)| *n == t) {
+                            Some((_, alters)) => alters.push(a),
+                            None => by_table.push((t, vec![a])),
+                        }
+                    }
+                    for (t, alters) in by_table {
+                        writes.extend(self.alter_writes(v, &t, &alters)?);
+                    }
+                }
                 writes.push((f.key(), None));
             }
             Ok((writes, ()))
@@ -5188,8 +5362,8 @@ impl Exec<'_> {
                     return err("42P17", "OLD TABLE name and NEW TABLE name cannot be the same");
                 }
             }
-            if x.truncate {
-                return err(UNSUPPORTED, "TRUNCATE triggers aren't supported");
+            if x.truncate && x.row {
+                return err(UNSUPPORTED, "TRUNCATE FOR EACH ROW triggers are not supported");
             }
             trigger_function(v, x)?;
             let mut x = x.clone();
@@ -5519,7 +5693,7 @@ impl Exec<'_> {
             for x in &xs {
                 if self.when(t, x, ev, old, new)? {
                     // a constraint trigger the transaction defers fires at its COMMIT
-                    if super::trigger_defers(x) {
+                    if super::trigger_defers(x, &t.name) {
                         super::defer_trigger(&t.name, &x.name, ev, old, new);
                         continue;
                     }
@@ -5622,7 +5796,7 @@ impl Exec<'_> {
         let mut update_needed = match ev {
             Event::Insert => true,
             Event::Update => false,
-            Event::Delete => return Err(internal("must be fired for INSERT or UPDATE")),
+            Event::Delete | Event::Truncate => return Err(internal("must be fired for INSERT or UPDATE")),
         };
         if x.args.len() < 3 {
             return Err(internal("arguments must be tsvector_field, ts_config, text_field1, ...)"));
@@ -5648,10 +5822,8 @@ impl Exec<'_> {
                 Value::Null => {
                     return err("22004", format!("configuration column \"{}\" must not be null", x.args[1]));
                 }
-                Value::Reg(oid, _) => super::catalog::TS_CONFIGS
-                    .iter()
-                    .find(|(o, _)| o == oid)
-                    .map_or_else(|| oid.to_string(), |(_, n)| (*n).to_string()),
+                Value::Reg(oid, _) => super::catalog::ts_name(&super::catalog::TS_CONFIGS, *oid)
+                    .map_or_else(|| oid.to_string(), str::to_string),
                 v => v.to_text(),
             }
         } else {

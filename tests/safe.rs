@@ -95,7 +95,8 @@ fn safe_mode_over_http_and_postgres() {
 
     let mut admin = pg(port, "ADMIN-ADMIN-ADMIN-ADMIN-0");
     admin.batch_execute("create table g (id int primary key); insert into g values (1)").unwrap();
-    admin.batch_execute("create world w2; alter system set world_idle_ttl = '1 day'").unwrap();
+    admin.batch_execute("create world w2").unwrap();
+    admin.batch_execute("alter system set world_idle_ttl = '1 day'").unwrap();
     admin.batch_execute("merge world w2").unwrap();
     admin.batch_execute("drop world admins").unwrap();
     let n: i64 = guest.query_one("select count(*) from g", &[]).unwrap().get(0);

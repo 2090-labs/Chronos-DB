@@ -3413,7 +3413,8 @@ fn a_tenant_value_with_a_backslash_is_checked_with_standard_strings_off() {
     run(
         &db,
         MAIN,
-        r"create agent esc with (can = 'read,fork,write_own,merge_own', tenant = 'org = ''a\b''', policy = 'p')",
+        // merging its own world into main needs 'write_main' as well as 'merge_own'
+        r"create agent esc with (can = 'read,fork,write_own,merge_own,write_main', tenant = 'org = ''a\b''', policy = 'p')",
         &[],
     )
     .unwrap();

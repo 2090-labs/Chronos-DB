@@ -34,6 +34,3 @@ create merge check no_negative_amounts on tables (deals) as
 -- What the agent's merges are held to: no deletes without a person, and a merge whose reads
 -- changed since its world was forked waits for a person too.
 create merge policy careful with (max_deletes = 0, check_reads = true);
-
--- `main` changes only by merging a world: a mistaken DELETE there is refused, not an incident.
-alter system set protect_main = on;

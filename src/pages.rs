@@ -590,9 +590,26 @@ impl Pages {
 
     /// Forgets every page not in `live`, and rewrites each finished pack that is mostly dead:
     /// its live pages are copied into the current pack and made durable, then it is deleted.
-    /// Returns (pages dropped, bytes freed).
-    pub fn compact(&self, live: &HashSet<Hash>) -> io::Result<(usize, u64)> {
+    /// With `all` (VACUUM FULL), every pack that holds any byte no live page uses is rewritten, the
+    /// one being written included, so no dropped page is left in a pack file here; packs only the
+    /// remote has are downloaded first so theirs are too. Returns (pages dropped, bytes freed).
+    pub fn compact(&self, live: &HashSet<Hash>, all: bool) -> io::Result<(usize, u64)> {
         let mut w = self.w.lock().unwrap(); // no new pages meanwhile
+        if all {
+            // (sealed packs only the remote has, evicted here: each has its index here, and the index names it until
+            // a cleanup drops its last page, so either finds it. Downloaded, its dead pages are rewritten too)
+            let mut away: BTreeSet<usize> = self.index.read().unwrap().values().map(|l| l.pack).collect();
+            for e in fs::read_dir(&self.dir)? {
+                let name = e?.file_name().into_string().unwrap_or_default();
+                if let Some(id) = name.strip_prefix("pack-").and_then(|n| n.strip_suffix(".idx")?.parse().ok()) {
+                    away.insert(id);
+                }
+            }
+            let here: HashSet<usize> = self.packs.read().unwrap().keys().copied().collect();
+            for id in away.into_iter().filter(|id| !here.contains(id)) {
+                self.fetch(id)?;
+            }
+        }
         let (mut live_bytes, mut dead) = (HashMap::<usize, u64>::new(), vec![]);
         for (h, l) in self.index.read().unwrap().iter() {
             if live.contains(h) {
@@ -616,8 +633,15 @@ impl Pages {
             .iter()
             .map(|(id, f)| Ok((*id, f.metadata()?.len())))
             .collect::<io::Result<_>>()?;
-        let victims: Vec<(usize, u64)> =
-            sizes.into_iter().filter(|(id, size)| live_bytes.get(id).copied().unwrap_or(0) * 2 < *size).collect();
+        // (mostly dead; with `all`, dead at all: a pack holds nothing but its records, so live bytes short of its
+        // size are pages dropped now or by an earlier cleanup that left the pack as it was)
+        let victims: Vec<(usize, u64)> = sizes
+            .into_iter()
+            .filter(|(id, size)| {
+                let kept = live_bytes.get(id).copied().unwrap_or(0);
+                if all { kept < *size } else { kept * 2 < *size }
+            })
+            .collect();
         if victims.iter().any(|(id, _)| *id == w.id) {
             self.seal(&mut w)?; // live pages get copied into a fresh pack, not back into this one
         }

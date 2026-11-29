@@ -91,7 +91,7 @@ A merge that would break a constraint, though each side was valid alone, fails w
 
 | Code | Meaning | Typical causes |
 |---|---|---|
-| 25001 | active SQL transaction | a world statement (`CREATE`/`FORK`/`DROP`/`SWITCH`/`MERGE`/`ALTER WORLD`, `RESTORE`, `UNDO`, `SIMULATE`, `REPLAY`) or `ALTER SYSTEM` between `BEGIN` and `COMMIT` |
+| 25001 | active SQL transaction | a world statement (`CREATE`/`FORK`/`DROP`/`MERGE`/`ALTER WORLD`, `RESTORE`, `UNDO`, `SIMULATE`, `REPLAY`) or `ALTER SYSTEM` between `BEGIN` and `COMMIT` |
 | 25006 | read-only SQL transaction | a write to a world as it was (`'name@when'`, and a connection to one as its database) |
 | 25P01 | no active SQL transaction | `SAVEPOINT`, `RELEASE` or `ROLLBACK TO` outside a transaction |
 | 25P02 | in failed SQL transaction | a statement after an error in the same transaction |

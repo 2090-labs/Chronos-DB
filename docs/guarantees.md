@@ -59,13 +59,13 @@ measured score (and how it is counted — the headline line-match number is infl
 statements, so the per-statement figure is the one to use) and the full matrix. The differences
 most likely to surprise you ([Differences that bite](postgres-compatibility.md#differences-that-bite)):
 
-- a multi-statement simple `Query` that contains a world statement (`CREATE WORLD x; USE WORLD x; ...`) is **not** one implicit transaction: each statement commits as it runs (without one, it is, as in Postgres);
+- a multi-statement simple `Query` (or HTTP `sql`) is one implicit transaction, split at `COMMIT`, as in Postgres, but a world statement in it (`CREATE WORLD x; USE WORLD x; ...`) commits what came before it and starts a new one after it;
 - some unique/foreign-key conflicts surface at **COMMIT**, not at the statement;
 - `LOCK TABLE` serializes other `LOCK TABLE`s but does **not** block ordinary writers (it warns);
 - a `GIN` index on `jsonb` is **accepted but finds nothing** — every query scans (index an
   expression instead); `CREATE INDEX` says so in a NOTICE;
 - an equality filter on a column with no B-tree index builds an in-memory index ~85× the table;
-- `SERIALIZABLE` and two-phase commit are refused; there is no replication, `pg_hba.conf`, or
+- two-phase commit is refused; there is no replication, `pg_hba.conf`, or
   tablespaces;
 - the world is connection state: behind a pooler in transaction mode name it per transaction with `SET LOCAL chronos.world` (see [operations](operations.md#behind-a-connection-pooler)), or reset it with `DISCARD ALL` in session mode.
 

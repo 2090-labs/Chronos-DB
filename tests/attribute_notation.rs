@@ -169,3 +169,17 @@ fn attribute_notation_leaves_out_functions_the_search_path_hides() {
     assert_eq!(run(&db, &mut s, "SELECT (p.hobbies).name FROM ONLY person p WHERE p.name = 'joe'"), [["basketball"]]);
     assert_eq!(run(&db, &mut s, "SELECT name(hobbies(p)) FROM ONLY person p WHERE p.name = 'joe'"), [["basketball"]]);
 }
+
+/// `t.f` alone, with no other call in the statement, is attribute notation too (#431).
+#[test]
+fn attribute_notation_alone_in_a_statement() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(
+        &db,
+        &mut s,
+        "CREATE TABLE pt (a int4); INSERT INTO pt VALUES (3);
+         CREATE FUNCTION f(pt) RETURNS int4 AS 'select $1.a * 10' LANGUAGE SQL",
+    );
+    assert_eq!(run(&db, &mut s, "SELECT p.f FROM pt p"), [["30"]]);
+    assert_eq!(run(&db, &mut s, "SELECT p.a FROM pt p WHERE p.f > 5"), [["3"]]);
+}

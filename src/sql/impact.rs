@@ -392,6 +392,7 @@ pub(crate) fn readers(
                 Event::Insert => c.insert,
                 Event::Delete => c.delete,
                 Event::Update => c.update,
+                Event::Truncate => false,
             });
             let of = names_of(&tr.cols);
             let cols = if of.is_empty() { c.cols.iter().cloned().collect() } else { of };

@@ -46,6 +46,14 @@ use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
 use std::time::Instant;
 
 const MAX_MESSAGE: usize = 64 << 20;
+
+/// How long an agent's Postgres connection may sit idle inside a transaction, in ms, when neither its `max_idle_ms`
+/// nor its own `idle_in_transaction_session_timeout` says: an hour. Past it the connection goes, the transaction is
+/// rolled back and its row intents and locks let go, so an agent that stops mid-transaction doesn't hold them for
+/// ever. Generous on purpose: no agent waits an hour between two statements of one transaction. The guest and the
+/// database's own users keep Postgres's default (no limit). See docs/production-checklist.md (engine #399).
+const AGENT_IDLE_IN_TX_MS: u64 = 3_600_000;
+
 /// How long a COPY FROM STDIN waits for its client's next data before dropping it
 /// (CHRONOS_COPY_IDLE, seconds): it holds its world's writes meanwhile.
 static COPY_IDLE: LazyLock<std::time::Duration> =
@@ -753,12 +761,23 @@ impl Conn<'_> {
         let Some(info) = &self.info else { return };
         let (now, status) = (micros(), self.session.status());
         let mut i = info.lock().unwrap_or_else(|p| p.into_inner());
-        (i.world, i.app) = (self.session.branch.clone(), self.session.var("application_name").unwrap_or_default());
+        // (written only when changed, into the strings already there: this runs twice for every statement)
+        if i.world != self.session.branch {
+            i.world.clone_from(&self.session.branch);
+        }
+        let app = self.session.var("application_name");
+        if i.app != app.as_deref().unwrap_or_default() {
+            i.app = app.unwrap_or_default();
+        }
         match query {
             Some(q) => {
                 // (Postgres keeps the first 1024 bytes of it)
                 let end = (0..=q.len().min(1024)).rev().find(|n| q.is_char_boundary(*n)).unwrap_or(0);
-                (i.state, i.query, i.query_start, i.state_change) = ("active", q[..end].to_string(), Some(now), now);
+                if i.query != q[..end] {
+                    i.query.clear();
+                    i.query.push_str(&q[..end]);
+                }
+                (i.state, i.query_start, i.state_change) = ("active", Some(now), now);
                 i.xact_start.get_or_insert(now);
             }
             None if i.state != "active" => {}
@@ -809,6 +828,10 @@ impl Conn<'_> {
         let cap = self.session.agent.as_deref().and_then(|a| self.db.agent(a).ok()).map_or(0, |a| a.max_idle_ms);
         if cap > 0 && (in_tx == 0 || in_tx > cap) {
             in_tx = cap;
+        }
+        // with neither, an agent (not the guest) still lets go of an abandoned transaction, after an hour
+        if in_tx == 0 && self.session.agent.as_deref().is_some_and(|a| a != chronos::GUEST) {
+            in_tx = AGENT_IDLE_IN_TX_MS;
         }
         let (ms, code, what) = match self.session.status() {
             b'I' => (out_of_tx, "57P05", "idle-session"),
@@ -2246,9 +2269,9 @@ impl Conn<'_> {
         answer.transpose()
     }
 
-    /// A simple query: one or more statements, text results. Several, outside a transaction block, run as one
-    /// implicit transaction, as in Postgres (see `Script::one_transaction`): the first error undoes them all and skips
-    /// the rest; one alone, or a script with its own BEGIN or COMMIT or a world's statements, commits each as it runs.
+    /// A simple query: one or more statements, text results. Several run in Postgres's implicit transaction block (see
+    /// `Session::implicit_before`): outside a block the client began, the statements up to the end or a COMMIT are all
+    /// or nothing, the first error undoing them and skipping the rest; one alone commits as it runs.
     fn simple(&mut self, sql: &str) -> io::Result<()> {
         self.activity(Some(sql));
         // psql's catalog queries are answered here only once the checks any statement gets pass (an agent's rights,
@@ -2281,24 +2304,13 @@ impl Conn<'_> {
         if script.is_empty() {
             return self.send(b'I', &[]);
         }
-        let implicit = script.one_transaction() && self.session.status() == b'I';
-        if implicit && let Err(e) = self.session.run(self.db, "begin", &[]) {
-            return self.error(&e);
-        }
-        let failed = self.statements(&script)?;
-        // (the implicit transaction ends here, as Postgres's does after the last statement: committed, or after a
-        // failure rolled back, so the client is left outside a block either way)
-        if implicit && self.session.status() != b'I' {
-            if failed.is_some() {
-                self.session.abort();
-                let _ = self.session.run(self.db, "rollback", &[]);
-            } else if let Err(e) = self.session.run(self.db, "commit", &[]) {
-                self.session.abort();
-                let _ = self.session.run(self.db, "rollback", &[]);
-                return self.error(&e);
-            }
-        }
-        match failed {
+        let mut imp = sql::Implicit::new(&script);
+        let failed = self.statements(&script, &mut imp)?;
+        // (the implicit block ends here, as Postgres's does after the last statement: committed, or after a failure
+        // rolled back, so the client is left outside a block either way)
+        let ended = self.session.implicit_end(self.db, &mut imp, failed.is_none());
+        self.notices()?;
+        match failed.or(ended.err()) {
             Some(e) => self.error(&e),
             None => Ok(()),
         }
@@ -2306,7 +2318,7 @@ impl Conn<'_> {
 
     /// `simple`'s statements, one after another: their results sent, until the first that fails (its error, not sent
     /// yet).
-    fn statements(&mut self, script: &sql::Script) -> io::Result<Option<SqlError>> {
+    fn statements(&mut self, script: &sql::Script, imp: &mut sql::Implicit) -> io::Result<Option<SqlError>> {
         for i in 0..script.len() {
             let s = &match self.session.next_statement(self.db, script, i) {
                 Ok(s) => s,
@@ -2317,6 +2329,19 @@ impl Conn<'_> {
                     return Ok(Some(e));
                 }
             };
+            // (a BEGIN, COMMIT or ROLLBACK the implicit block answers, or a statement it refuses)
+            match self.session.implicit_before(self.db, imp, s) {
+                Ok(Some(out)) => {
+                    self.notices()?;
+                    self.rows(&out, &[])?;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.notices()?;
+                    return Ok(Some(e));
+                }
+            }
             if s.copy_direction().is_some() {
                 match self.copy(s) {
                     Ok(()) => continue,
@@ -2670,8 +2695,11 @@ impl Conn<'_> {
         formats: &[i16],
     ) -> io::Result<()> {
         let mut b = (cols.len() as i16).to_be_bytes().to_vec();
+        // (an enum column's oid is its enum's, as Postgres sends it: none of `Type::oid`'s)
+        let enums = self.session.enum_oids(self.db, cols);
         for (i, (name, ty)) in cols.iter().enumerate() {
-            let (oid, typmod) = typmods.get(i).copied().flatten().unwrap_or((ty.oid(), -1));
+            let own = enums.get(i).copied().flatten().map(|o| (o, -1));
+            let (oid, typmod) = typmods.get(i).copied().flatten().or(own).unwrap_or((ty.oid(), -1));
             cstr(&mut b, name);
             b.extend_from_slice(&0i32.to_be_bytes()); // table
             b.extend_from_slice(&0i16.to_be_bytes()); // column number

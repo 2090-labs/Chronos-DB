@@ -151,14 +151,14 @@ Without any token, anyone who can reach the loopback port can log in as any user
 **ORMs and drivers** connect as they do to Postgres:
 
 - **Set `DATABASE_URL`** (or the driver's host, port 5433, database `main`) as above. Which drivers and ORMs have been run against Chronos, and how far, is under [Clients](postgres-compatibility.md#clients); the others should connect, and what decides whether they work is the SQL they send. Run your migration tool (Rails, Django, Alembic, Prisma Migrate, ...) against a fresh, empty Chronos database once before you move data, to see whether any statement it sends is refused.
-- **Isolation:** `READ COMMITTED` is the default, as in Postgres, and `REPEATABLE READ` is supported. `SERIALIZABLE` is refused (0A000): an ORM or setting that asks for it must ask for `REPEATABLE READ` instead, and code that relied on serializable checks to stop write skew needs explicit locks (`SELECT ... FOR UPDATE`).
+- **Isolation:** `READ COMMITTED` is the default, as in Postgres, and `REPEATABLE READ` is supported. `SERIALIZABLE` is supported and refuses write skew with 40001, as Postgres does; retry on 40001 as with Postgres. It may refuse a few more transactions than Postgres's SSI.
 - **Connection poolers:** a session-level `SWITCH WORLD` stays on that connection. If you use worlds, put the world in the connection string, one pool per world.
 
 ## Known differences to plan for
 
 The full list is on [Postgres compatibility](postgres-compatibility.md#known-gaps). The ones that most often matter in a migration:
 
-- **Not supported:** C-language functions and extensions that ship C code (only the extensions built into Chronos work), custom index access methods, `SERIALIZABLE`, logical replication and publications in use, foreign tables in use.
+- **Not supported:** C-language functions and extensions that ship C code (only the extensions built into Chronos work), custom index access methods, logical replication and publications in use, foreign tables in use.
 - **`ALTER TABLE ... RENAME TO` and `ALTER TABLE ... SET SCHEMA` rewrite every row of the table**: about 6.5 s per million rows, where Postgres changes only the catalog. Run them in a maintenance window on big tables. (Renaming a column, adding or dropping one, and most other `ALTER TABLE` changes write only the catalog, as in Postgres.)
 - **`ALTER TABLE ... ADD COLUMN ... serial`** (or an identity column) is refused (0A000) on a table that has rows: add a `bigint` column with `DEFAULT nextval('a_sequence')` instead, which numbers the rows there. A default that differs per row (`random()`, `gen_random_uuid()`, a sequence's value, a function of your own) fills each row there, as in Postgres (a big table's in parts, in bounded memory); its rows' values aren't checked against a domain the column is of.
 - **History is kept for 1 hour by default.** Chronos keeps old versions of rows for time travel and undo. A new database keeps 1 hour (`alter system set history_retention = '30 days'` keeps more, at the cost of disk); a database made by an earlier release keeps the 30 days it had.

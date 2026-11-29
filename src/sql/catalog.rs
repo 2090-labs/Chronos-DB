@@ -979,6 +979,9 @@ pub(crate) struct Catalog {
     pub(super) extensions: Vec<(String, String, String)>,
     /// the event triggers, by name, with their rows (see `userdefs::event_triggers`)
     pub(super) evts: Vec<(String, Json)>,
+    /// the operators CREATE OPERATOR made, by their keys (`sym/left,right`), with their rows (see
+    /// `userdefs::operator_rows`)
+    pub(super) ops: Vec<(String, Json)>,
     /// the tablespaces, Postgres's two first (see `tablespace`)
     pub(super) spaces: Vec<super::tablespace::Space>,
     /// the access methods CREATE ACCESS METHOD made, by name (see `accessmethod`)
@@ -1043,6 +1046,12 @@ fn named_oids(kind: i64, keys: &[String], pairs: bool) -> Vec<i64> {
     out
 }
 
+/// The oids of the types made here (CREATE TYPE), by their stored names in `_sonos_types/`'s order (see `Named`):
+/// what `pg_type.oid` and `Catalog::enum_oid` say, without building the catalog.
+pub(super) fn type_oids(names: &[String]) -> Vec<i64> {
+    named_oids(4, names, true)
+}
+
 /// The oids of the relations stored with these names (see `Named`): what `tableoid` and `pg_class.oid` say.
 pub(super) fn rel_oids(names: &[String]) -> Vec<i64> {
     named_oids(0, names, false)
@@ -1063,7 +1072,7 @@ impl Named {
             false,
         );
         let schemas = named_oids(3, &c.schemas, false);
-        let enums = named_oids(4, &c.enums.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), true);
+        let enums = type_oids(&c.enums.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
         let colls = named_oids(5, &c.colls.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), false);
         let rows = named_oids(6, &rel_names, true);
         // (a composite type's relation has an oid of a kind of its own, so making one moves no table's; kinds 7 to 10
@@ -1193,6 +1202,7 @@ impl Catalog {
         let colls = super::collation::all(&v)?;
         let extensions = super::pgcrypto::extensions(&v)?;
         let evts = super::userdefs::event_triggers(&v)?;
+        let ops = super::userdefs::operator_rows(&v)?;
         let spaces = super::tablespace::load(&v)?;
         let ams = super::accessmethod::all(&v)?;
         let mut cat = Catalog {
@@ -1222,6 +1232,7 @@ impl Catalog {
             reg,
             extensions,
             evts,
+            ops,
             spaces,
             ams,
             named: Named::default(),
@@ -1259,6 +1270,7 @@ impl Catalog {
             colls: vec![],
             extensions: vec![],
             evts: vec![],
+            ops: vec![],
             spaces: vec![],
             ams: vec![],
             named: Named::default(),
@@ -1789,6 +1801,16 @@ pub(super) fn world_owner() -> Result<(Arc<crate::Core>, String)> {
         return err(UNSUPPORTED, "the catalog's functions need a database");
     };
     Ok((core, world))
+}
+
+/// A dotted name's parts without its first when it is three and that first is the database the statement reads:
+/// `"main"."public"."t"` in main is `public.t`, as Postgres reads it (TypeORM names its tables so). Another
+/// database's name stays, for the refusal.
+fn local_parts(mut parts: Vec<String>) -> Vec<String> {
+    if parts.len() == 3 && world_owner().is_ok_and(|(_, w)| w == parts[0]) {
+        parts.remove(0);
+    }
+    parts
 }
 
 /// Runs `f` with a view of the world the running statement reads.
@@ -2587,6 +2609,12 @@ pub(super) fn builtin_type_shown(typname: &str) -> Option<&'static str> {
     PG_TYPES.iter().find(|(_, _, names)| names.contains(&typname)).map(|t| t.1)
 }
 
+/// Whether `w` is a built-in type's own `typname` (`int4`, `regtype`; not `integer`, which only the grammar reads):
+/// the name a quoted identifier may give it, as in `x::"regtype"` (TypeORM's column query) or `"int4"`.
+pub(super) fn is_builtin_typname(w: &str) -> bool {
+    PG_TYPES.iter().any(|t| t.2.first() == Some(&w))
+}
+
 /// Whether `typname` names one of Postgres's built-in types (as `typname` or another name it reads).
 pub(super) fn is_builtin_type_name(typname: &str) -> bool {
     PG_TYPES.iter().any(|(_, _, names)| names.contains(&typname))
@@ -2785,71 +2813,97 @@ const PG_ARRAYS: &[(i64, i64)] = &[
     (5069, 271),
 ];
 
-/// Postgres 16's text search configurations (`pg_ts_config`), all in pg_catalog: what regconfig reads and shows.
+/// The text search configurations every database has (`pg_ts_config`), all in pg_catalog: what regconfig reads and
+/// shows. `simple` has Postgres's own oid (3748, from pg_ts_config.dat, the same in every Postgres build). The
+/// snowball languages' have Chronos's own: Postgres's initdb gives them whatever oids are next when it runs
+/// snowball_create.sql (13639 for english in one 16.x build, other numbers in others), so no fixed number is
+/// "Postgres's". Chronos's are 15100 up, one per language in this order: below 16384 (FirstNormalObjectId), so clients
+/// take them as built-in, and clear of every other built-in oid Chronos hands out (Postgres's genbki ones below 10000,
+/// the libc collations and system views from 12000, information_schema and plpgsql's 13xxx, C.UTF-8's 13990, the ICU
+/// collations from 14000, the extensions' from 16000). They never change: a language added later takes the next one.
 pub(super) const TS_CONFIGS: [(i64, &str); 29] = [
     (3748, "simple"),
-    (13627, "arabic"),
-    (13629, "armenian"),
-    (13631, "basque"),
-    (13633, "catalan"),
-    (13635, "danish"),
-    (13637, "dutch"),
-    (13639, "english"),
-    (13641, "finnish"),
-    (13643, "french"),
-    (13645, "german"),
-    (13647, "greek"),
-    (13649, "hindi"),
-    (13651, "hungarian"),
-    (13653, "indonesian"),
-    (13655, "irish"),
-    (13657, "italian"),
-    (13659, "lithuanian"),
-    (13661, "nepali"),
-    (13663, "norwegian"),
-    (13665, "portuguese"),
-    (13667, "romanian"),
-    (13669, "russian"),
-    (13671, "serbian"),
-    (13673, "spanish"),
-    (13675, "swedish"),
-    (13677, "tamil"),
-    (13679, "turkish"),
-    (13681, "yiddish"),
+    (15100, "arabic"),
+    (15101, "armenian"),
+    (15102, "basque"),
+    (15103, "catalan"),
+    (15104, "danish"),
+    (15105, "dutch"),
+    (15106, "english"),
+    (15107, "finnish"),
+    (15108, "french"),
+    (15109, "german"),
+    (15110, "greek"),
+    (15111, "hindi"),
+    (15112, "hungarian"),
+    (15113, "indonesian"),
+    (15114, "irish"),
+    (15115, "italian"),
+    (15116, "lithuanian"),
+    (15117, "nepali"),
+    (15118, "norwegian"),
+    (15119, "portuguese"),
+    (15120, "romanian"),
+    (15121, "russian"),
+    (15122, "serbian"),
+    (15123, "spanish"),
+    (15124, "swedish"),
+    (15125, "tamil"),
+    (15126, "turkish"),
+    (15127, "yiddish"),
 ];
 
-/// Postgres 16's text search dictionaries (`pg_ts_dict`), all in pg_catalog: what regdictionary reads and shows.
+/// The text search dictionaries every database has (`pg_ts_dict`), all in pg_catalog: what regdictionary reads and
+/// shows. `simple` has Postgres's own oid (3765, from pg_ts_dict.dat); each snowball language's `<language>_stem` has
+/// Chronos's own, 15000 up in the order of `TS_CONFIGS`'s (see there).
 pub(super) const TS_DICTS: [(i64, &str); 29] = [
     (3765, "simple"),
-    (13626, "arabic_stem"),
-    (13628, "armenian_stem"),
-    (13630, "basque_stem"),
-    (13632, "catalan_stem"),
-    (13634, "danish_stem"),
-    (13636, "dutch_stem"),
-    (13638, "english_stem"),
-    (13640, "finnish_stem"),
-    (13642, "french_stem"),
-    (13644, "german_stem"),
-    (13646, "greek_stem"),
-    (13648, "hindi_stem"),
-    (13650, "hungarian_stem"),
-    (13652, "indonesian_stem"),
-    (13654, "irish_stem"),
-    (13656, "italian_stem"),
-    (13658, "lithuanian_stem"),
-    (13660, "nepali_stem"),
-    (13662, "norwegian_stem"),
-    (13664, "portuguese_stem"),
-    (13666, "romanian_stem"),
-    (13668, "russian_stem"),
-    (13670, "serbian_stem"),
-    (13672, "spanish_stem"),
-    (13674, "swedish_stem"),
-    (13676, "tamil_stem"),
-    (13678, "turkish_stem"),
-    (13680, "yiddish_stem"),
+    (15000, "arabic_stem"),
+    (15001, "armenian_stem"),
+    (15002, "basque_stem"),
+    (15003, "catalan_stem"),
+    (15004, "danish_stem"),
+    (15005, "dutch_stem"),
+    (15006, "english_stem"),
+    (15007, "finnish_stem"),
+    (15008, "french_stem"),
+    (15009, "german_stem"),
+    (15010, "greek_stem"),
+    (15011, "hindi_stem"),
+    (15012, "hungarian_stem"),
+    (15013, "indonesian_stem"),
+    (15014, "irish_stem"),
+    (15015, "italian_stem"),
+    (15016, "lithuanian_stem"),
+    (15017, "nepali_stem"),
+    (15018, "norwegian_stem"),
+    (15019, "portuguese_stem"),
+    (15020, "romanian_stem"),
+    (15021, "russian_stem"),
+    (15022, "serbian_stem"),
+    (15023, "spanish_stem"),
+    (15024, "swedish_stem"),
+    (15025, "tamil_stem"),
+    (15026, "turkish_stem"),
+    (15027, "yiddish_stem"),
 ];
+
+/// Where the oids Chronos gave the snowball dictionaries and configurations before it had its own begin (one
+/// Postgres 16 build's): language `i` of `TS_CONFIGS`'s order had dictionary 13626 + 2i and configuration
+/// 13627 + 2i. A regconfig or regdictionary value stored then still names its object.
+const TS_OLD_OIDS: i64 = 13626;
+
+/// The name of the text search configuration (`all` is `TS_CONFIGS`) or dictionary (`TS_DICTS`) of this oid, its own
+/// or the one Chronos gave it before (see `TS_OLD_OIDS`).
+pub(super) fn ts_name(all: &[(i64, &'static str)], oid: i64) -> Option<&'static str> {
+    if let Some((_, n)) = all.iter().find(|(o, _)| *o == oid) {
+        return Some(*n);
+    }
+    let configs = all.first() == TS_CONFIGS.first();
+    let k = oid - TS_OLD_OIDS - i64::from(configs);
+    let lang = usize::try_from(k).ok().filter(|_| k % 2 == 0)? / 2;
+    all.get(lang + 1).map(|(_, n)| *n)
+}
 
 /// A built-in operator (see `builtin_opers.tsv`): oid, name, left and right operand types' oids (0: none), and those
 /// types' names as format_type writes them (`NONE`).
@@ -2953,7 +3007,7 @@ fn procs_named(cat: &Catalog, kind: Reg, text: &str) -> Result<Vec<i64>> {
         (Reg::Procedure, None) => return err("22P02", "expected a left parenthesis"),
         _ => (text, None),
     };
-    let parts = name_parts(name);
+    let parts = local_parts(name_parts(name));
     let (schema, bare) = match parts.as_slice() {
         [n] => (None, n.as_str()),
         [s, n] => (Some(s.as_str()), n.as_str()),
@@ -3169,7 +3223,7 @@ pub(super) fn reg_oid(cat: &Catalog, kind: Reg, text: &str) -> Result<i64> {
     if text == if matches!(kind, Reg::Oper | Reg::Operator) { "0" } else { "-" } {
         return Ok(0);
     }
-    let parts = name_parts(text);
+    let parts = local_parts(name_parts(text));
     let missing = |code: &'static str, what: &str| SqlError { code, message: what.to_string(), info: None };
     // a name of one part, or of two in pg_catalog: what the kinds that live only in pg_catalog read
     let catalog_name = || match parts.as_slice() {
@@ -3456,8 +3510,8 @@ pub(super) fn reg_shown(cat: &Catalog, kind: Reg, oid: i64) -> String {
         },
         Reg::Role => cat.reg.by_oid(oid).map(|r| super::collation::quoted(&r.name)),
         Reg::Collation => cat.collation_shown(oid),
-        Reg::Config => TS_CONFIGS.iter().find(|(o, _)| *o == oid).map(|(_, n)| ident(n)),
-        Reg::Dictionary => TS_DICTS.iter().find(|(o, _)| *o == oid).map(|(_, n)| ident(n)),
+        Reg::Config => ts_name(&TS_CONFIGS, oid).map(ident),
+        Reg::Dictionary => ts_name(&TS_DICTS, oid).map(ident),
         // (an operator's name alone where no other built-in one has it, else with its schema)
         Reg::Oper => opers().iter().find(|o| o.0 == oid).map(|o| match opers().iter().filter(|x| x.1 == o.1).count() {
             1 => o.1.to_string(),

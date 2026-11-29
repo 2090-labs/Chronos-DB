@@ -114,8 +114,10 @@ chronos --anchor /var/lib/chronos-anchors/mydb serve mydb   # or CHRONOS_ANCHOR=
 
 ## Limits and cleanup
 
-Settings for a server shared by agents, all off by default (`chronos serve` names those still off as it starts; the
-[production checklist](production-checklist.md) has a starting value for each):
+Settings for a server shared by agents, off by default (`chronos serve` names those still off as it starts; the
+[production checklist](production-checklist.md) has a starting value for each). One is on: an agent's Postgres
+connection idle inside a transaction for an hour is dropped and the transaction rolled back, unless its `max_idle_ms`
+or its own `idle_in_transaction_session_timeout` says otherwise.
 
 - **`ALTER SYSTEM SET statement_timeout = '30s'`:** every SQL session starts with it (a session may change its own).
 - **Per agent** (`CREATE AGENT` / `ALTER AGENT`, or HTTP `create_agent` / `alter_agent`): `max_query_ms`, `max_concurrent`, `max_memory_mb`. See [concepts](concepts.md#agents).
@@ -184,7 +186,7 @@ What the database has done since it opened: each kind of operation's count and l
 - **In SQL:** `SHOW METRICS;` (also in the shell).
 - **For Prometheus:** `GET /metrics` on `chronos serve`, with the server's token (the guest may read them) or the admin token (agents' tokens get 403). Latencies are a summary, `chronos_op_seconds{op="...",quantile="..."}`.
 - **Operations timed:** `select`, `insert`, `update`, `delete`, `schema` (CREATE, ALTER, DROP), `other_sql`, `commit` (a transaction going into its world), `log_sync` (waiting for the log to reach disk), `fork`, `diff`, `merge`, `search`, `checkpoint`, `gc`, `simulate` (SIMULATE and REPLAY WORLD).
-- **Counters:** `rows_written`, `errors`, `conflicts`, `agent_yield_ms` (time low-priority agents' statements gave way to the database's own users; see [agent limits](security.md)), `spilled_bytes`, `cache_hits`, `cache_misses` (since opening); `worlds`, `pages_bytes`, `log_bytes`, `history_bytes`, `cache_bytes`, `uptime_seconds` (now); `disk_bytes` and `disk_limit_bytes` (the folder as its cap counts it, and the cap; see [limits the operator sets](#limits-the-operator-sets)); `last_statement_unix_ms`, when a client's last statement or operation started or ended (ms since 1970, 0 for none since opening; background checkpoints and cleanups don't count).
+- **Counters:** `rows_written`, `errors`, `conflicts`, `agent_yield_ms` (time low-priority agents' statements gave way to the database's own users; see [agent limits](security.md)), `spilled_bytes`, `cache_hits`, `cache_misses` (since opening); `worlds`, `pages_bytes`, `log_bytes`, `history_bytes`, `cache_bytes`, `uptime_seconds` (now); `disk_bytes` and `disk_limit_bytes` (the folder as its cap counts it, and the cap; see [limits the operator sets](#limits-the-operator-sets)); `last_statement_unix_ms`, when a client's last statement or operation started or ended (ms since 1970, 0 for none since opening; background checkpoints and cleanups don't count); `scrub_last_run`, `scrub_errors`, `scrub_pages` and `scrub_running`, the [background scrub](#the-background-scrub)'s last run.
 - **Idle:** `GET /metrics` also gives `chronos_connections_open`, the HTTP and Postgres connections open now, not counting the one asking. With `chronos_last_statement_unix_ms`, a host tells an idle database from these two without reading its logs.
 - **Cost:** a few atomic adds per operation, no locks. Quantiles are within 6% of the true value.
 - **Search graphs:** `chronos_search_graphs_building` is 1 while an HNSW graph builds in the background (searches scan until it's done).
@@ -210,15 +212,33 @@ What the database has done since it opened: each kind of operation's count and l
 2. If you have a backup from before the damage, restore it (`chronos restore`): that is the only way to get every row back.
 3. Otherwise salvage what can still be read: `chronos verify mydb --salvage mydb-salvaged`. It copies the folder, reads
    every world's rows round the pages that can't be read, and writes them into the new folder, world by world (their
-   metadata too; not their owners). It prints each world's rows and the key ranges lost (`lost: the keys after
+   metadata, owners, expiry and scope too). It prints each world's rows and the key ranges lost (`lost: the keys after
    t/1200, up to t/1340`), and exits with status 1 if anything was lost. The damaged folder is only read. An
    encrypted folder needs its key (`CHRONOS_KEY`), and the salvaged one is encrypted with it.
 4. Check the salvaged folder before using it: `chronos verify mydb-salvaged`, and `SELECT count(*)` the tables you
    know. A lost range can hold a table's schema row or its index entries as well as rows.
 
 Salvage can't read round a damaged manifest or log record (the database doesn't open at all): restore a backup. It
-holds every world's readable rows in memory at once. A scrub that re-reads pages in the background isn't built yet:
-run `chronos verify` (or `VERIFY DATABASE`) on a schedule.
+holds every world's readable rows in memory at once.
+
+### The background scrub
+
+A bad page is found when something reads it. To find one before then, turn on the scrub:
+`ALTER SYSTEM SET scrub_interval = '7 days'` (off by default). Every interval the running database re-reads every
+page any world, reader or kept history still needs, checking each against its hash, and every log record against its
+checksum, as `VERIFY DATABASE` does, but at `scrub_mb_per_sec` (10 MB a second by default) and without holding up
+checkpoints or writers. It only reports:
+
+- `SHOW METRICS` (and `GET /metrics`): `scrub_last_run` (when the last run ended, ms since 1970; 0 for never),
+  `scrub_errors` (the bad pages and log records it found), `scrub_pages` (the pages it read), `scrub_running` (1
+  while one runs). Alert on `scrub_errors` above 0.
+- The log: `event=scrub_corrupt` for each bad page or record (the first 20 of a run) and `event=scrub_done` per run.
+
+When it finds something, follow the steps above. The schedule is kept in the folder (`scrub_last`), so restarts don't
+put a run off; a database closed mid-run scrubs again at its next open. `Db::scrub()` runs one now from Rust. Not
+scrubbed: a cloud-backed database (reading every page would download the bucket), and the log segment being written,
+which is checked once sealed. A page cleanup frees while the scrub reads isn't reported; one that went bad at that
+moment waits for the next run.
 
 ## Upgrading and going back
 
@@ -281,14 +301,15 @@ clients, so a world one client switched to must not reach the next:
 
   ```sql
   begin;
-  set local chronos.world = 'agent_7';   -- first, before anything reads or writes
+  set local chronos.world = 'agent_7';   -- best first; anywhere in the transaction works
   update orders set status = 'shipped' where id = 42;
   commit;                                -- the connection is back in its own world
   ```
 
   The transaction runs in that world, with the same checks as `SWITCH WORLD` (CONNECT on it; an agent must be
-  allowed to read it), and ends there. After a statement has read or written, it is refused (25001); outside a
-  transaction it warns and does nothing, as any `SET LOCAL`. Never use `SWITCH WORLD` or a plain `SET
+  allowed to change it, or only to read it in a `READ ONLY` transaction). After a statement has read or written,
+  it moves the transaction to that world, and `COMMIT` lands the changes of every world the transaction wrote at
+  once. Outside a transaction it warns and does nothing, as any `SET LOCAL`. Never use `SWITCH WORLD` or a plain `SET
   chronos.world` in transaction mode: they last past the transaction, on a connection someone else gets next.
 - **One pool per world** also works in any mode: put the world in the connection string's database name.
 

@@ -938,6 +938,11 @@ fn main() {
                 Err(e) => eprintln!("chronos: warning: {e}; worlds work, merges into main are refused until it does"),
             }
         }
+        // started by a Chronos Gateway leading several (high availability): the epoch of its lease, said so the log
+        // names the leader whose engine this is (CHRONOS-320). Only said: writes aren't checked against it yet
+        if let Some(epoch) = leader_epoch(std::env::var("CHRONOS_LEADER_EPOCH").ok().as_deref()) {
+            eprintln!("chronos: started by the gateway leading at epoch {epoch}");
+        }
         // --refresh-every: main takes Postgres's rows on a timer (see chronos::attach::refresh_on_timer, which skips
         // the rows of tables Postgres's statistics show unwritten)
         if let Some(every) = &refresh_every {
@@ -1025,6 +1030,15 @@ fn main() {
                  worlds, and can't write main, merge, or manage agents. For the database's own user over the network \
                  pass --admin-token (CHRONOS_ADMIN_TOKEN); --unsafe makes the server token the database's own user, \
                  as before 0.4"
+            );
+        }
+        // no token at all (loopback only): trust, as Postgres's `trust` line is; said at start, so it's never a surprise
+        if checked.is_ok() && mode == Mode::Default && token.is_none() && admin.is_none() {
+            eprintln!(
+                "chronos: warning: no --token: every process on this machine that connects (a browser page's request \
+                 included) is the database's own user, a superuser, with no password; a role's own password guards only \
+                 that role's name. Pass --token (CHRONOS_TOKEN) and --admin-token, or --safe, wherever an agent or \
+                 anything untrusted runs on this machine (see docs/security.md)"
             );
         }
         if studio_api {
@@ -1492,6 +1506,12 @@ fn said(r: &chronos::attach::Refreshed, from: &str) {
 /// The replication slot `serve --follow` reads for attached folder `db` (see chronos::attach::follow).
 fn slot(db: &Db) -> String {
     db.attached().map_or_else(String::new, |a| a.slot())
+}
+
+/// `CHRONOS_LEADER_EPOCH`, as a Chronos Gateway leading several sets it for the engines it starts: a whole number,
+/// else nothing (said in the log only; see `serve`).
+fn leader_epoch(v: Option<&str>) -> Option<u64> {
+    v?.trim().parse().ok()
 }
 
 fn every_of(s: &str) -> Option<std::time::Duration> {
@@ -2307,5 +2327,17 @@ fn msg(e: Error) -> String {
         e @ Error::Stale { .. } => e.to_string(),
         e @ (Error::Conflicts(_) | Error::Constraint { .. }) => e.to_string(),
         Error::Io(e) => format!("storage error: {e}; the database folder may be damaged"),
+    }
+}
+
+#[cfg(test)]
+mod leader_epoch_tests {
+    #[test]
+    fn a_gateways_epoch_is_a_whole_number_or_nothing() {
+        assert_eq!(super::leader_epoch(Some("7")), Some(7));
+        assert_eq!(super::leader_epoch(Some(" 12 ")), Some(12));
+        assert_eq!(super::leader_epoch(Some("")), None);
+        assert_eq!(super::leader_epoch(Some("seven")), None);
+        assert_eq!(super::leader_epoch(None), None);
     }
 }

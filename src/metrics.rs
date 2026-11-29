@@ -134,6 +134,14 @@ pub struct Metrics {
     /// when an operation a client asked for last started or ended (ms since 1970; 0: none yet)
     last: AtomicU64,
     started: Instant,
+    /// cleanups run since opening: a page the scrub can't find after one may only have been freed (see `scrub`)
+    pub(crate) gcs: AtomicU64,
+    /// the background scrub's last finished run (see `scrub`): when it ended (ms since 1970; 0: none yet), the bad
+    /// pages and log records it found, and the pages it read; and 1 while one runs
+    pub(crate) scrub_last_ms: AtomicU64,
+    pub(crate) scrub_errors: AtomicU64,
+    pub(crate) scrub_pages: AtomicU64,
+    pub(crate) scrub_running: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -146,6 +154,11 @@ impl Default for Metrics {
             agent_yield_us: AtomicU64::new(0),
             last: AtomicU64::new(0),
             started: Instant::now(),
+            gcs: AtomicU64::new(0),
+            scrub_last_ms: AtomicU64::new(0),
+            scrub_errors: AtomicU64::new(0),
+            scrub_pages: AtomicU64::new(0),
+            scrub_running: AtomicU64::new(0),
         }
     }
 }

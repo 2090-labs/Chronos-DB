@@ -265,3 +265,59 @@ fn a_blocks_rows_go_back_whatever_its_worlds_budget() {
     );
     assert_eq!(run(&db, &mut w, "SELECT id FROM two ORDER BY id"), [["1"], ["2"]]);
 }
+
+/// A serial counter a block's TRUNCATE ... RESTART IDENTITY or DROP TABLE restarted is as it was once the block is
+/// rolled back, outside a transaction and inside one, as in Postgres (TODOS: "A body's `TRUNCATE ... RESTART
+/// IDENTITY` undone with its block leaves the counter restarted" and "A body's DROP TABLE in a transaction, undone
+/// with its block, keeps its queued counter restart"). The next insert took id 1 again.
+#[test]
+fn a_blocks_counter_restarts_go_back_with_it() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(&db, &mut s, "CREATE TABLE sr (id serial PRIMARY KEY, v text); INSERT INTO sr (v) VALUES ('a'), ('b')");
+    run(
+        &db,
+        &mut s,
+        "DO $$ BEGIN
+           BEGIN TRUNCATE sr RESTART IDENTITY; RAISE EXCEPTION 'no'; EXCEPTION WHEN OTHERS THEN NULL; END;
+         END $$",
+    );
+    run(&db, &mut s, "INSERT INTO sr (v) VALUES ('c')");
+    assert_eq!(run(&db, &mut s, "SELECT id FROM sr WHERE v = 'c'"), [["3"]]);
+    // in a transaction, where the restart waits for COMMIT
+    run(&db, &mut s, "BEGIN");
+    run(
+        &db,
+        &mut s,
+        "DO $$ BEGIN
+           BEGIN DROP TABLE sr; RAISE EXCEPTION 'no'; EXCEPTION WHEN OTHERS THEN NULL; END;
+         END $$",
+    );
+    run(
+        &db,
+        &mut s,
+        "DO $$ BEGIN
+           BEGIN TRUNCATE sr RESTART IDENTITY; RAISE EXCEPTION 'no'; EXCEPTION WHEN OTHERS THEN NULL; END;
+         END $$",
+    );
+    run(&db, &mut s, "COMMIT");
+    run(&db, &mut s, "INSERT INTO sr (v) VALUES ('d')");
+    assert_eq!(run(&db, &mut s, "SELECT id FROM sr WHERE v = 'd'"), [["4"]]);
+}
+
+/// A body's DDL is undone when the statement's own rows are refused as they are written, after the body ran (a
+/// world's row budget), as when the body itself fails (TODOS: "Body DDL survives a statement whose final batch write
+/// fails"). The table it made stayed.
+#[test]
+fn a_bodys_ddl_goes_when_the_statements_rows_are_refused() {
+    let db = Db::new();
+    let mut s = Session::new(MAIN);
+    run(&db, &mut s, "CREATE WORLD tight WITH (budget_rows = 4)");
+    let mut w = Session::new("tight");
+    let e = w.run(
+        &db,
+        "DO $$ BEGIN CREATE TABLE made_here (x int); INSERT INTO made_here SELECT generate_series(1, 50); END $$",
+        &[],
+    );
+    assert!(e.is_err(), "{e:?}");
+    assert_eq!(run(&db, &mut w, "SELECT count(*) FROM pg_class WHERE relname = 'made_here'"), [["0"]]);
+}

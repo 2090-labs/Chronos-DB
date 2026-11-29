@@ -134,7 +134,10 @@ impl Guard {
         let me = db.as_agent(agent).map_err(|e| e.to_string())?;
         let branch = a.get("branch").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(MAIN);
         let r = match name {
-            "put" | "delete" => me.may_write(branch, 1),
+            "put" | "delete" | "memory_update" | "memory_forget" => me.may_write(branch, 1),
+            // its answer shows the near memories it found: reading too
+            "memory_add" => me.may_read(branch).and_then(|_| me.may_write(branch, 1)),
+            "memory_history" => me.may_see_changes(branch),
             "rebase" => me.may_write(branch, 0),
             "merge" => match a.get("into").and_then(Value::as_str) {
                 Some(into) => me.may_merge_into(branch, into),
@@ -183,7 +186,7 @@ impl Guard {
         }
         let writes = match name {
             "put" | "delete" | "set_meta" | "discard" | "checkpoint" | "rollback" | "rebase" | "propose"
-            | "attach_evidence" => true,
+            | "attach_evidence" | "memory_add" | "memory_update" | "memory_forget" => true,
             "sql" => match chronos::sql::parse(a["sql"].as_str().unwrap_or("")) {
                 // a statement that doesn't parse never runs: the engine reports it
                 Err(_) => false,
@@ -409,6 +412,14 @@ fn call(sh: &mut Shell, g: &mut Guard, name: &str, a: &Value) -> Result<String, 
             sh.sql_as(opt("sql").ok_or("'sql' is required")?, &params, g.agent.as_deref())
         }
         "branches" => sh.exec("branches"),
+        n if n.starts_with("memory_") => {
+            let op = &n["memory_".len()..];
+            if !chronos::memory::OPS.contains(&op) {
+                return Err(format!("unknown tool {n}"));
+            }
+            let out = chronos::memory::call(&db, &sh.branch, op, a).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&out).unwrap_or_default())
+        }
         "fork" => {
             let from = opt("from").unwrap_or(MAIN);
             let name = word("name")?;
@@ -1416,7 +1427,8 @@ fn tools(hidden: &[&str]) -> Value {
             &["branch"],
         ),
     ]);
-    let Value::Array(all) = all else { unreachable!() };
+    let Value::Array(mut all) = all else { unreachable!() };
+    all.extend(memory_tools(&branch));
     all.into_iter().filter(|t| !hidden.contains(&t["name"].as_str().unwrap_or(""))).collect()
 }
 
@@ -1461,3 +1473,110 @@ mod tests {
         );
     }
 }
+
+/// The memory tools (see `chronos::memory`): long-term facts an agent stores, finds, corrects and forgets.
+fn memory_tools(branch: &Value) -> Vec<Value> {
+    let scope = json!({
+        "user_id": { "type": "string", "description": "Whose memory: a user" },
+        "agent_id": { "type": "string", "description": "An agent's own memory" },
+        "session_id": { "type": "string", "description": "One session or run" },
+        "app_id": { "type": "string", "description": "An app or tenant" },
+    });
+    let words = |d: &str| json!({ "type": "array", "items": { "type": "string" }, "description": d });
+    let vector = json!({ "type": "array", "items": { "type": "number" }, "description": "The text's embedding from your embedding model (same model and size for every memory of a table). Without one, matching is by words only" });
+    let with = |extra: Value| {
+        let mut p = scope.clone();
+        p["branch"] = branch.clone();
+        p["table"] = json!({ "type": "string", "description": "Memory table (default agent_memory)" });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let id = json!({ "type": "string", "description": "The memory's id" });
+    let as_of = json!({ "type": "string", "description": "Read as it was at a time ('2026-11-20 10:00') or a time ago ('-2 days')" });
+    let tool = |name: &str, desc: &str, props: Value, required: &[&str]| {
+        json!({ "name": name, "description": desc, "inputSchema": { "type": "object", "properties": props, "required": required } })
+    };
+    vec![
+        tool(
+            "memory_search",
+            "Search long-term memory: the memories of a scope (give user_id, agent_id, session_id and/or app_id) best \
+             matching a query and/or vector, best first, each with a score and the signals behind it (text rank, \
+             vector rank and similarity, recency, importance). Rank them yourself for the task at hand. Call before \
+             answering anything that may depend on what you were told before.",
+            with(json!({
+                "query": { "type": "string", "description": "What to recall, in words" },
+                "vector": vector.clone(),
+                "k": { "type": "integer", "description": "How many (default 10, at most 200)" },
+                "tags": words("Only memories with every one of these tags"),
+                "entities": words("Memories naming these people or things rank higher"),
+                "kind": { "type": "string", "description": "Only this kind (fact, preference, event, instruction, ...)" },
+                "since_ms": { "type": "integer" }, "until_ms": { "type": "integer" },
+                "min_importance": { "type": "number" },
+                "include_forgotten": { "type": "boolean" },
+                "as_of": as_of.clone(),
+            })),
+            &[],
+        ),
+        tool(
+            "memory_add",
+            "Remember one fact, preference or event, in a short self-contained sentence ('Alice is vegetarian', not \
+             'she is vegetarian'). The reply lists near memories and suggests add, update:<id> (an old memory says \
+             nearly this: update it instead if the new fact replaces it) or duplicate:<id>. Use dry_run to look \
+             before writing.",
+            with(json!({
+                "content": { "type": "string", "description": "The fact, in one sentence" },
+                "vector": vector.clone(),
+                "kind": { "type": "string", "description": "fact, preference, event, instruction, ..." },
+                "source": { "type": "string", "description": "Where it came from (a message, a document)" },
+                "tags": words("Topics, to filter by later"),
+                "entities": words("People and things it names"),
+                "importance": { "type": "number", "description": "0 to 1 (default 0.5)" },
+                "dry_run": { "type": "boolean", "description": "Only show near memories and the suggestion" },
+                "on_conflict": { "type": "string", "enum": ["add", "skip"], "description": "skip: write only when the suggestion is add" },
+            })),
+            &["content"],
+        ),
+        tool(
+            "memory_update",
+            "Change a memory when a fact changed or was wrong. Its old versions stay in memory_history. Send a new \
+             vector with new content (else the old vector is dropped). restore: true brings back a forgotten memory.",
+            with(json!({
+                "id": id.clone(), "content": { "type": "string" }, "vector": vector.clone(),
+                "tags": words("Replaces its tags"), "entities": words("Replaces its entities"),
+                "importance": { "type": "number" }, "kind": { "type": "string" }, "source": { "type": "string" },
+                "restore": { "type": "boolean" },
+            })),
+            &["id"],
+        ),
+        tool(
+            "memory_forget",
+            "Forget a memory that is no longer true or that the user asked you to forget: hidden from search, kept \
+             in history, restorable. hard: true deletes it.",
+            with(json!({ "id": id.clone(), "reason": { "type": "string" }, "hard": { "type": "boolean" } })),
+            &["id"],
+        ),
+        tool(
+            "memory_get",
+            "One memory by id, now or as_of a past time.",
+            with(json!({ "id": id.clone(), "as_of": as_of.clone(), "with_vector": { "type": "boolean" } })),
+            &["id"],
+        ),
+        tool(
+            "memory_profile",
+            "What is known about a scope (a user, an agent), most important first: load it at the start of a \
+             session.",
+            with(json!({ "limit": { "type": "integer", "description": "How many (default 50)" }, "kind": { "type": "string" }, "as_of": as_of.clone() })),
+            &[],
+        ),
+        tool(
+            "memory_history",
+            "Every version of a memory: when, in which branch, by whom, and what changed (added, updated, forgotten, \
+             restored, deleted).",
+            with(json!({ "id": id.clone(), "limit": { "type": "integer" } })),
+            &["id"],
+        ),
+    ]
+}
+

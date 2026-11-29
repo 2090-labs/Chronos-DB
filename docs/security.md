@@ -250,7 +250,7 @@ All are off (`0`) by default, for agents and for the guest.
 | `max_query_ms` | how long one of its SQL statements runs. It may lower its `statement_timeout`, never raise it past this | stopped, `57014` | 400, with `"code": "57014"` |
 | `max_concurrent` | its statements and HTTP requests running at once | refused, `53300` | 429 |
 | `max_memory_mb` | rows one of its statements holds (joined rows, a join's other side, its result); its sorts, groups and joins spill at a quarter of it | stopped, `53200` | 413 |
-| `max_idle_ms` | how long a Postgres connection of its sits idle inside a transaction. It may lower its `idle_in_transaction_session_timeout`, never raise it past this | connection dropped (FATAL `25P03`), its transaction rolled back and its locks let go | |
+| `max_idle_ms` | how long a Postgres connection of its sits idle inside a transaction. It may lower its `idle_in_transaction_session_timeout`, never raise it past this. Unset (0) and with no timeout of its own, an hour | connection dropped (FATAL `25P03`), its transaction rolled back and its locks let go | |
 | `max_threads` | threads one of its statements runs on, its own included: a big scan is split into parts run at once, by default on as many cores as the server's pool lends; `1` runs them one after another on one core, leaving the rest to everyone else | slower, never refused | |
 | `priority` | `'normal'` (the default) or `'low'`: while any statement of the database's own users (sessions no agent runs) is running, a low-priority agent's statements yield to them. Each of its threads runs at most a quarter of the time (it sleeps three times as long as it ran, up to 50 ms at a time), and its parallel scans borrow no helper threads. When nobody else's statement runs, it runs at full speed | slower while others run, never refused; the time yielded counts toward its `max_query_ms`, and in `agent_yield_ms` (`SHOW METRICS`) | |
 
@@ -392,9 +392,9 @@ database you run yourself; Chronos Cloud is a different service and not covered 
 | Queries, now | at once | |
 | History (`AS OF`, `RESTORE`, `UNDO`) | at the first checkpoint after `history_retention` has passed | `disk::prune`, `src/disk.rs:1292`, run by every checkpoint (`:1209`) |
 | The log on disk | the same checkpoint: segments older than the oldest history kept are deleted | `src/disk.rs:1299` |
-| Pages on disk | maybe never: see below | `Pages::compact`, `src/pages.rs:594` |
+| Pages on disk | at the next `VACUUM FULL` once nothing above keeps the row; without one, maybe never: see below | `Core::vacuum_full`, `src/lib.rs:2742`; `Pages::compact`, `src/pages.rs:596` |
 | Backups | only when you delete the backup | `src/backup.rs:1`, `src/disk.rs:1469` |
-| The bucket (`--remote`) | a rewritten pack and old log objects are deleted from it; history isn't promised to leave it | `src/pages.rs:640`, `src/wal_ship.rs:572` |
+| The bucket (`--remote`) | `VACUUM FULL` deletes every pack it rewrites from it, and its second checkpoint the old log chunks; see below for what stays | `src/pages.rs:666`, `src/wal_ship.rs:572` |
 
 - **The history window.** `history_retention` is one hour for a new database and 30 days for a folder made before
   that default (`src/disk.rs:1308`, `:1322`); the server's `history_retention_ms` limit caps it
@@ -405,16 +405,37 @@ database you run yourself; Chronos Cloud is a different service and not covered 
 - **Checkpoints** run when the log passes 64 MB, after many rows or worlds are dropped, or near the disk cap
   (`src/lib.rs:1282`, `src/disk.rs:29`). A quiet database may not checkpoint for a long time: run `CHECKPOINT` to
   apply the window now.
-- **Pages on disk are not scrubbed.** Pages are shared between versions and worlds, and a page no version or kept
-  history reaches is only dropped from the index (`src/pages.rs:604`). The bytes go when the cleanup rewrites their
-  pack, and it rewrites a pack only once less than half of it is still in use (`src/pages.rs:618`). So a deleted
-  row's bytes can stay in a pack file with no time limit. Nothing overwrites them in place. With encryption at rest
-  they are unreadable without the key.
+- **Pages on disk are not scrubbed by the automatic cleanup.** Pages are shared between versions and worlds, and a
+  page no version or kept history reaches is only dropped from the index (`src/pages.rs:625`). The bytes go when a
+  cleanup rewrites their pack, and the automatic one rewrites a pack only once less than half of it is still in use
+  (`src/pages.rs:642`). So without `VACUUM FULL` a deleted row's bytes can stay in a pack file with no time limit.
+  Nothing overwrites them in place. With encryption at rest they are unreadable without the key.
+- **`VACUUM FULL`** takes them out. It checkpoints twice (the first folds every world's recent changes into its tree and
+  cuts history to `history_retention`; the second lets the bucket's shipped log drop what the first still needed), then
+  rewrites every pack that holds a page nothing needs: the pages still in use are copied into a new pack, made durable,
+  and the old pack file is deleted. Packs evicted to the bucket are downloaded first so theirs are rewritten too. Pages
+  are shared by every table and world, so it is always the whole database's page files: `VACUUM FULL t` accepts a table
+  list (and records its statistics, as `VACUUM` does), but rewrites the same. What it takes is only what nothing needs:
+  a row history still keeps (inside `history_retention`, or a checkpoint pinned with `CHECKPOINT WORLD ... PIN`), and a
+  row a world still has (one forked before the `DELETE`), stay. It rewrites every pack holding a dead page however
+  little of it is dead, so it can copy most of the database: run it when you need the bytes gone, not on a schedule.
+  Checkpoints, cleanup, backups' checkpoints and statements big enough to write pages themselves wait while it runs (and
+  a commit that fills the log waits for its checkpoint); other commits go on, into the log. It runs outside a
+  transaction block only (25001). Only a superuser or the database's owner may run it (another role gets 42501), and an
+  agent needs `admin` (42501). Plain `VACUUM` doesn't rewrite anything.
+- **What stays in the bucket after `VACUUM FULL`.** The bucket holds the current manifest, `folder-settings`, the packs
+  and their indexes, and the shipped log (`wal-*` chunks). `VACUUM FULL` deletes every pack it rewrites from the bucket,
+  and its second checkpoint deletes the log chunks from before its first one; the history folder is never uploaded. What
+  it doesn't remove: log chunks written after its first checkpoint (rows written while it ran), until a later
+  checkpoint; earlier object versions, if the bucket keeps them (versioning, soft delete or retention lock: delete those
+  versions with the bucket's own tools, `aws s3api delete-object --version-id` or `gcloud storage rm --all-versions`);
+  and copies other folders made (another machine that opened the bucket, a `stale-<ms>` folder set aside at a takeover),
+  which you delete by hand.
 - **A discarded world** stays readable through history (`AS OF`) until its history copies are cut, then it is the
   same as a deleted row.
-- **To purge sooner:** lower `history_retention` (or set it to `'0'`), run `CHECKPOINT`, delete the backups and
-  bucket copies that hold the old data, and, to take the bytes off disk, copy the rows you keep into a new database
-  and delete the old folder. `CHECKPOINT WORLD ... PIN` keeps history past the window until the pin runs out.
+- **To purge now:** set `history_retention` to `'0'` (`ALTER SYSTEM SET history_retention = '0'`; history, undo and
+  time travel before that moment go), let any pinned checkpoint run out or drop the worlds that still have the row,
+  run `VACUUM FULL`, then delete the backups and the bucket's old object versions that hold the old data.
 - **Residency.** The data is wherever you run the server, its folder, its backups and its bucket. Nothing is sent
   anywhere else: the bucket is the one you name with `--remote`.
 - **Keys.** The encryption key is yours (`CHRONOS_KEY` or `CHRONOS_KEY_FILE`), never stored in the folder, only a

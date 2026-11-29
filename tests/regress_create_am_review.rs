@@ -584,14 +584,16 @@ fn a_retyped_column_takes_the_new_types_made_default() {
         "3"
     );
     let d = detail(&db, &mut s, "drop operator class int8_ops using btree2").unwrap_or_default();
-    for i in ["rti", "tti"] {
+    // (an expression part's default is kept too, and follows the expression's new type: #431)
+    for i in ["rti", "rtx", "tti"] {
         assert!(d.contains(&format!("index {i} depends on operator class int8_ops for access method btree2")), "{d}");
     }
-    // (an expression part's default is resolved late and isn't found as a dependency yet: see TODOS)
-    assert!(!d.contains("rtx"), "{d}");
     run(&db, &mut s, "drop table tt");
+    // (and a type with no default for the method is refused, for an expression's part as for a column's)
+    assert_eq!(fails(&db, &mut s, "alter table rt alter column a type text").0, "42704");
+    run(&db, &mut s, "drop index rti");
     run(&db, &mut s, "drop index rtx");
-    // (and a type with no default for the method is refused)
+    run(&db, &mut s, "create index rtc on rt using btree2 ((coalesce(a, a)))");
     assert_eq!(fails(&db, &mut s, "alter table rt alter column a type text").0, "42704");
 }
 
@@ -618,4 +620,25 @@ fn drop_function_cascade_sees_a_temporary_table_hashing_with_its_class() {
     run(&db, &mut s, "drop table th");
     run(&db, &mut s, "drop function myhash(int4, int8) cascade");
     assert!(s.run(&db, "drop operator class myops using hash", &[]).is_err()); // (the class went with it)
+}
+
+/// A partition key's operator class has to be one its method has: Postgres's own, or one made here (for a temporary
+/// table too); a missing one is 42704, as is DROP OPERATOR CLASS of a missing class (TODOS: "A hash partition key takes
+/// an operator class that doesn't exist"). The key took any name, and the drop said 42883.
+#[test]
+fn a_partition_keys_operator_class_has_to_exist() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    let (code, message) = fails(&db, &mut s, "create table hx (a int) partition by hash (a nosuchops)");
+    assert_eq!((code, message.as_str()), ("42704", "operator class \"nosuchops\" does not exist for access method \"hash\""));
+    let (code, message) = fails(&db, &mut s, "create table lx (a int) partition by list (a nosuchops)");
+    assert_eq!((code, message.as_str()), ("42704", "operator class \"nosuchops\" does not exist for access method \"btree\""));
+    run(&db, &mut s, "create table hb (a int) partition by hash (a int4_ops)");
+    run(&db, &mut s, "create function myhash(int4, int8) returns int8 language sql immutable as $$ select $1::int8 $$");
+    run(&db, &mut s, "create operator class myops for type int4 using hash as operator 1 =, function 2 myhash(int4, int8)");
+    run(&db, &mut s, "create table hm (a int) partition by hash (a myops)");
+    run(&db, &mut s, "create temp table hmt (a int) partition by hash (a myops)");
+    let (code, message) = fails(&db, &mut s, "drop operator class nosuch using hash");
+    assert_eq!((code, message.as_str()), ("42704", "operator class \"nosuch\" does not exist for access method \"hash\""));
+    let (code, _) = fails(&db, &mut s, "drop operator family nosuch using hash");
+    assert_eq!(code, "42704");
 }

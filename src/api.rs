@@ -368,7 +368,14 @@ pub fn call_as(db: &Db, me: &chronos::Acting, op: &str, a: &Value) -> Result<Val
             Some(to) => me.may_see_between(branch, to)?,
             None => me.may_see_changes(branch)?,
         },
-        "put" | "delete" => me.may_write(branch, 1)?,
+        "put" | "delete" | "memory_update" | "memory_forget" => me.may_write(branch, 1)?,
+        // its answer shows the near memories it found: reading too
+        "memory_add" => {
+            me.may_read(branch)?;
+            me.may_write(branch, 1)?
+        }
+        "memory_history" => me.may_see_changes(branch)?,
+        "memory_get" | "memory_search" | "memory_profile" => me.may_read(branch)?,
         "batch" => me.may_write(branch, a.get("rows").and_then(Value::as_array).map_or(0, Vec::len))?,
         "fork" => {
             let from = s("from").unwrap_or(chronos::MAIN);
@@ -558,6 +565,8 @@ pub fn row_security(db: &Db, agent: Option<&str>, op: &str, a: &Value) -> Result
     let target: Option<String>;
     let (tables, worlds): (Vec<String>, Vec<&str>) = match op {
         "get" | "put" | "delete" | "find" => (s("table").map(String::from).into_iter().collect(), vec![branch]),
+        // the memory ops read and write their table's rows as they are, as the row ops do
+        op if op.starts_with("memory_") => (vec![s("table").unwrap_or(chronos::memory::TABLE).to_string()], vec![branch]),
         "batch" => {
             let rows = a.get("rows").and_then(Value::as_array).into_iter().flatten();
             (rows.filter_map(|r| r.get("table").and_then(Value::as_str)).map(String::from).collect(), vec![branch])
@@ -581,7 +590,7 @@ pub fn row_security(db: &Db, agent: Option<&str>, op: &str, a: &Value) -> Result
     let shows_rows = op != "merge" || a.get("dry_run").and_then(Value::as_bool) == Some(true);
     // (a table shared by every tenant reads whole for an agent held to one, and isn't written: see
     // `sql::tenant_refuses`)
-    let writes = matches!(op, "put" | "delete" | "batch");
+    let writes = matches!(op, "put" | "delete" | "batch" | "memory_add" | "memory_update" | "memory_forget");
     for w in worlds {
         let refused = match agent {
             Some(agent) if rows_as_they_are => match sql::tenant_refuses(db, agent, w, &names, writes) {
@@ -668,7 +677,8 @@ fn sql_in(db: &Db, a: &Value, mut session: crate::Closing<'_>) -> Result<Value, 
         Some(Value::Array(ps)) => ps.iter().map(sql::Value::from_json).collect(),
         Some(_) => return Err(bad("'params' must be an array of values for $1, $2, ...")),
     };
-    let outs = session.0.run(db, need("sql")?, &params);
+    // (several statements are one implicit transaction, as a simple Query over the Postgres port: all or nothing)
+    let outs = session.0.run_script(db, need("sql")?, &params);
     drop(session);
     let outs = outs.map_err(sql_fail)?;
     // writes return the branch version, like put (clients pass it to merge)
@@ -885,6 +895,10 @@ fn call_op(db: &Db, op: &str, a: &Value) -> Result<Value, Fail> {
     // (a row's id, which may be the empty text)
     let id = || s("id").ok_or_else(|| bad("'id' is required (a string)"));
     match op {
+        // agent memory (see `chronos::memory`): the op's JSON answer as it is
+        op if op.strip_prefix("memory_").is_some_and(|m| chronos::memory::OPS.contains(&m)) => {
+            Ok(chronos::memory::call(db, branch, &op["memory_".len()..], a)?)
+        }
         "get" => {
             let (t, id) = (need("table")?, id()?);
             match db.get(branch, &chronos::sql::row_key_of(db, branch, &key(t, id)?))? {
@@ -1399,6 +1413,7 @@ fn call_op(db: &Db, op: &str, a: &Value) -> Result<Value, Fail> {
                 // "operation": the caller's id for this merge into main; the same id and request again returns what
                 // the first did (see the merge ledger)
                 operation: a.get("operation").and_then(Value::as_str).map(String::from),
+                serial_read: false,
             };
             if a.get("dry_run").and_then(Value::as_bool) == Some(true) {
                 let plan = db.merge_preview(b, &o)?;

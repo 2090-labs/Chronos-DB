@@ -248,3 +248,59 @@ fn diff_as_sql_keeps_a_uniques_deferral() {
     run(&other, &mut o, "BEGIN; UPDATE dq SET pos = 2 WHERE id = 1; UPDATE dq SET pos = 1 WHERE id = 2; COMMIT");
     assert_eq!(run(&other, &mut o, "SELECT pos FROM dq ORDER BY id"), [["2"], ["1"]]);
 }
+
+/// A unique check put off after a savepoint goes with ROLLBACK TO it, with the rows that needed it; one from before
+/// stays, and RELEASE keeps them, as Postgres's pending trigger events (TODOS: "Deferred UNIQUE checks and
+/// savepoints"). The check stayed queued, so ALTER TABLE of the table was 55006 though the duplicate was gone.
+#[test]
+fn rollback_to_a_savepoint_takes_its_put_off_checks() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(&db, &mut s, "CREATE TABLE du (id int PRIMARY KEY, k int UNIQUE DEFERRABLE INITIALLY DEFERRED)");
+    run(&db, &mut s, "INSERT INTO du VALUES (1, 1)");
+    run(&db, &mut s, "BEGIN; INSERT INTO du VALUES (3, 3); SAVEPOINT s; INSERT INTO du VALUES (2, 1); ROLLBACK TO s");
+    run(&db, &mut s, "ALTER TABLE du ADD COLUMN z int");
+    run(&db, &mut s, "COMMIT");
+    assert_eq!(run(&db, &mut s, "SELECT id, k FROM du ORDER BY id"), [["1", "1"], ["3", "3"]]);
+    // one put off before the savepoint is still checked at COMMIT
+    run(&db, &mut s, "BEGIN; INSERT INTO du VALUES (4, 1); SAVEPOINT s; INSERT INTO du VALUES (5, 5); ROLLBACK TO s");
+    assert_eq!(fails(&db, &mut s, "COMMIT").0, "23505");
+    // and one RELEASE keeps
+    run(&db, &mut s, "BEGIN; SAVEPOINT s; INSERT INTO du VALUES (6, 1); RELEASE s");
+    assert_eq!(fails(&db, &mut s, "COMMIT").0, "23505");
+    assert_eq!(run(&db, &mut s, "SELECT count(*) FROM du"), [["2"]]);
+}
+
+/// SET CONSTRAINTS schema.name reaches that schema's constraint only, and a partitioned table's UNIQUE reaches its
+/// partitions' copies of it, which have names of their own, as in Postgres (TODOS: "SET CONSTRAINTS schema.name keeps
+/// its schema" and "SET CONSTRAINTS of a partitioned table's UNIQUE"). The first made `b.c` immediate too; the second
+/// didn't reach rows routed to a partition.
+#[test]
+fn set_constraints_keeps_its_schema_and_reaches_partitions() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(
+        &db,
+        &mut s,
+        "CREATE SCHEMA a; CREATE SCHEMA b;
+         CREATE TABLE a.t (id int PRIMARY KEY, k int, CONSTRAINT c UNIQUE (k) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TABLE b.t (id int PRIMARY KEY, k int, CONSTRAINT c UNIQUE (k) DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO a.t VALUES (1, 1); INSERT INTO b.t VALUES (1, 1)",
+    );
+    run(&db, &mut s, "BEGIN; SET CONSTRAINTS a.c IMMEDIATE");
+    run(&db, &mut s, "INSERT INTO b.t VALUES (2, 1)"); // (still deferred)
+    run(&db, &mut s, "SAVEPOINT s");
+    assert_eq!(fails(&db, &mut s, "INSERT INTO a.t VALUES (2, 1)").0, "23505");
+    run(&db, &mut s, "ROLLBACK");
+    // a partitioned table's
+    run(
+        &db,
+        &mut s,
+        "CREATE TABLE pp (id int, k int, CONSTRAINT pp_key UNIQUE (id, k) DEFERRABLE INITIALLY IMMEDIATE)
+           PARTITION BY LIST (id);
+         CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1);
+         INSERT INTO pp VALUES (1, 1)",
+    );
+    run(&db, &mut s, "BEGIN; SET CONSTRAINTS pp_key DEFERRED; INSERT INTO pp VALUES (1, 1)");
+    assert_eq!(fails(&db, &mut s, "SET CONSTRAINTS pp_key IMMEDIATE").0, "23505");
+    run(&db, &mut s, "ROLLBACK");
+    assert_eq!(run(&db, &mut s, "SELECT count(*) FROM pp"), [["1"]]);
+}

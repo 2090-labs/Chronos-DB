@@ -10,7 +10,7 @@
 ![attach](https://img.shields.io/badge/beside-Postgres%20%C2%B7%20MySQL%20%C2%B7%20MariaDB%20%C2%B7%20MongoDB-2c2c2c?style=flat-square&labelColor=050505)
 ![mcp](https://img.shields.io/badge/MCP-ready-2c2c2c?style=flat-square&labelColor=050505)
 ![rust](https://img.shields.io/badge/rust-1.90%2B-2c2c2c?style=flat-square&labelColor=050505&logo=rust&logoColor=f2f2ee)
-![license](https://img.shields.io/badge/license-BUSL--1.1%20engine%20%2B%20MIT-2c2c2c?style=flat-square&labelColor=050505)
+![license](https://img.shields.io/badge/license-FSL--1.1--ALv2%20engine%20%2B%20MIT-2c2c2c?style=flat-square&labelColor=050505)
 
 [**Docs site**](https://chronosdb-docs.vercel.app/) ·
 [**Install**](#install) ·
@@ -406,5 +406,5 @@ What changed in each release: [CHANGELOG.md](CHANGELOG.md). The newest build is 
 
 ## License
 
-- **The engine** (`src/`, `tests/`, the Cargo build, `examples/*.rs`) **and the `chronos` binaries:** [Business Source License 1.1](LICENSE). You may use, change and redistribute it free of charge, including in production and inside commercial products. The one limit: you may not offer Chronos DB to others as a hosted or managed database service. Running it as your own application's database is fine. Each version becomes Apache 2.0 four years after it is published. It is source-available, not open source by the OSI's definition. Plain-language summary: [TERMS.md](TERMS.md).
+- **The engine** (`src/`, `tests/`, the Cargo build, `examples/*.rs`) **and the `chronos` binaries:** [Functional Source License 1.1, ALv2 Future License](LICENSE) (FSL-1.1-ALv2). You may use, change, build on and redistribute it free of charge, including in production, inside your company and in free or open projects. The one limit: you may not make it available to others in a commercial product or service that substitutes for Chronos DB, such as a hosted or managed database service. Running it as your own application's database is fine. Each version becomes Apache 2.0 two years after it is published; versions up to 0.7.0 stay under the Business Source License 1.1 they were published under. It is source-available, not open source by the OSI's definition. Plain-language summary: [TERMS.md](TERMS.md).
 - **The Studio, the clients, the docs site and the guides' examples:** [MIT License](licenses/MIT.txt).

@@ -49,6 +49,9 @@ pub(crate) const PINNED: &str = "_sonos_pinned";
 pub(crate) const ACTIVE: &str = "_sonos_active";
 /// Why a world's merge waits for a person (see `Core::reviews`).
 pub(crate) const REVIEW: &str = "_sonos_review";
+/// The merge policy a world keeps to whoever owns it now: its owner's when an agent gave it away (TRANSFER WORLD), so
+/// handing a world to an agent with no policy, or a laxer one, doesn't let its rows merge unchecked (see `world_policies`)
+pub(crate) const HELD_POLICY: &str = "_sonos_held_policy";
 /// The channel a merge held for review is said on (LISTEN chronos_review_held): a JSON payload with the world, its
 /// policy, the policy's reviewer, the version it was held at, and whether a person must decide it.
 pub const REVIEW_CHANNEL: &str = "chronos_review_held";
@@ -2781,6 +2784,43 @@ impl Core {
         a.policy.as_deref().map(|p| self.policy(p)).transpose()
     }
 
+    /// The merge policies an agent's merge of world `b` keeps to: first the world's, the one it was given away under
+    /// (see `HELD_POLICY`), else its owning agent's, else the acting agent's; second, the acting agent's own when it
+    /// is another, whose rules the merge keeps to as well (a transfer to a stricter agent doesn't loosen it either).
+    /// The rows are the owner's work, so its rules judge them, whoever merges; a person's merge, or an admin agent's,
+    /// keeps to the acting policy alone, as before.
+    pub(crate) fn world_policies(&self, b: &str) -> Result<(Option<MergePolicy>, Option<MergePolicy>)> {
+        let acting = self.acting_policy()?;
+        let actor = disk::actor();
+        // (an admin agent merges as a person would: by its own policy, if any)
+        if actor.is_empty() || self.agent(&actor).is_ok_and(|a| a.may(Can::Admin)) {
+            return Ok((acting, None));
+        }
+        let Ok(w) = self.world(b) else { return Ok((acting, None)) };
+        let worlds = if let Some(name) = w.meta.get(HELD_POLICY).and_then(Json::as_str) {
+            match self.policy(name) {
+                Ok(p) => Some(p),
+                // (dropped since: refused, not let through unchecked)
+                Err(_) => {
+                    return Err(refused(format!(
+                        "world {} keeps to merge policy {name}, which no longer exists; a person merges it",
+                        w.name
+                    )));
+                }
+            }
+        } else {
+            match w.owner.as_deref().filter(|o| *o != actor).map(|o| self.agent(o)) {
+                Some(Ok(a)) => self.policy_of(&a)?,
+                _ => None,
+            }
+        };
+        Ok(match (worlds, acting) {
+            (Some(w), Some(a)) if a.name != w.name => (Some(w), Some(a)),
+            (Some(w), _) => (Some(w), None),
+            (None, a) => (a, None),
+        })
+    }
+
     /// The merge policy of the agent this thread acts for, if any: checked inside every merge
     /// (see `Core::merge_locked`). An agent dropped while it acts is refused, not let through
     /// unchecked. (A session's temporary tables merge acting for no one: see `sql`'s `temp_end`.)
@@ -3193,6 +3233,24 @@ impl Acting<'_> {
             )));
         }
         self.may_write_rows(w, rows)
+    }
+
+    /// Whether the agent may take a transaction into world `w` (SWITCH WORLD or SET chronos.world inside one): what
+    /// the transaction does there lands at its COMMIT, so it must be a world the agent may change, as `may_write` says
+    /// (main only with `write_main`, never for an agent held to a tenant or a merge policy); a READ ONLY transaction
+    /// changes nothing, so one it may read.
+    pub fn may_enter(&self, w: &str, read_only: bool) -> Result<()> {
+        self.may_read(w)?;
+        if read_only {
+            return Ok(());
+        }
+        let world = self.core.world(w)?;
+        if world.name == MAIN && (self.agent.tenant.is_some() || self.agent.policy.is_some()) {
+            return self.may_write(w, 0); // (its refusal says why)
+        }
+        self.held(&world.name, "change")?;
+        self.may_change(&world.name)?;
+        self.core.frozen(&world.name)
     }
 
     /// `may_write` without the merge policy's rule: for merges, which check the policy themselves.

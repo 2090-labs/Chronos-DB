@@ -1250,3 +1250,72 @@ fn a_transform_is_its_types_owners() {
     let builtin = fails(&db, &mut s, "create transform for int language sql (from sql with function prsd_lextype(internal))");
     assert_eq!(builtin.0, "42501", "{builtin:?}");
 }
+
+/// DROP OWNED BY a role that was given a built-in function refuses, as Postgres's does (2BP01, the function is
+/// required by the database system), and the role still owns it (TODOS: "DROP OWNED BY a role that owns a built-in
+/// function"). It reported success and left the ownership behind, so DROP ROLE failed after it.
+#[test]
+fn drop_owned_of_a_built_in_functions_owner_refuses() {
+    let db = Db::new();
+    let mut s = Session::new(chronos::MAIN);
+    ok(&db, &mut s, "create role r_lo");
+    ok(&db, &mut s, "alter function pg_catalog.lo_export(oid, text) owner to r_lo");
+    let (code, message, _) = fails(&db, &mut s, "drop owned by r_lo");
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("2BP01", "cannot drop function lo_export(oid,text) because it is required by the database system")
+    );
+    assert_eq!(fails(&db, &mut s, "drop role r_lo").0, "2BP01");
+}
+
+/// pg_proc shows the owner and grants kept for a built-in function, as Postgres's row has them (#431).
+#[test]
+fn pg_proc_shows_a_built_in_functions_kept_owner_and_grants() {
+    let db = Db::new();
+    let mut s = Session::new(chronos::MAIN);
+    ok(&db, &mut s, "create role r_pp");
+    let owner = "select proowner::regrole::text from pg_proc where oid = 'pg_catalog.lo_export(oid, text)'::regprocedure";
+    let bootstrap = rows(&db, &mut s, "select 10::regrole::text");
+    assert_eq!(rows(&db, &mut s, owner), bootstrap);
+    ok(&db, &mut s, "alter function pg_catalog.lo_export(oid, text) owner to r_pp");
+    assert_eq!(rows(&db, &mut s, owner), [["r_pp"]]);
+    ok(&db, &mut s, "grant execute on function pg_catalog.md5(text) to r_pp");
+    let acl = rows(&db, &mut s, "select proacl::text from pg_proc where oid = 'pg_catalog.md5(text)'::regprocedure");
+    assert!(acl[0][0].contains("r_pp=X/"), "{acl:?}");
+}
+
+#[test]
+fn set_role_to_a_login_that_is_no_role_is_the_session_as_it_is() {
+    let (_server, port) = start("self", None);
+    // Flyway puts a connection back with SET ROLE <the login>, which Postgres takes from anyone
+    let mut c = connect(port, "tester").unwrap();
+    c.batch_execute("set role tester").unwrap();
+    assert_eq!(text(&mut c, "select current_user::text"), "tester");
+    c.batch_execute("set role 'tester'").unwrap();
+    assert_eq!(text(&mut c, "select set_config('role', 'tester', false)"), "tester");
+    assert_eq!(text(&mut c, "select session_user::text || ' ' || current_user::text"), "tester tester");
+    // another name that is no role is still refused
+    let e = c.batch_execute("set role r1_nosuch").unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::INVALID_PARAMETER_VALUE), "{e}");
+    assert_eq!(message(&e), "role \"r1_nosuch\" does not exist");
+}
+
+#[test]
+fn a_quoted_catalog_type_name_is_that_type() {
+    let db = Db::new();
+    let mut s = Session::new(chronos::MAIN);
+    ok(&db, &mut s, "create table t (id int primary key)");
+    // TypeORM reads its columns with ('"' || udt_schema || '"."' || udt_name || '"')::"regtype"
+    assert_eq!(
+        rows(&db, &mut s, r#"select '1'::"int4" + 1, 'int4'::"regtype"::text, 't'::"regclass"::text"#),
+        [["2", "integer", "t"]]
+    );
+    assert_eq!(rows(&db, &mut s, r#"select pg_typeof('x'::"text")::text, pg_typeof(true::"bool")::text"#), [["text", "boolean"]]);
+    // and its tables by the database's name too: this database's, not another's
+    assert_eq!(rows(&db, &mut s, r#"select '"main"."public"."t"'::regclass::text"#), [["t"]]);
+    assert_eq!(fails(&db, &mut s, "select 'other.public.t'::regclass").0, "0A000");
+    // a name only the grammar reads is no type when quoted, as in Postgres
+    let (code, m, _) = fails(&db, &mut s, r#"select 1::"integer""#);
+    assert_eq!(code, "42704");
+    assert!(m.starts_with("type \"integer\" does not exist"), "{m}");
+}

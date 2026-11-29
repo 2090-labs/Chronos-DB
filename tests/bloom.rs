@@ -93,3 +93,24 @@ fn its_classes_are_the_defaults_and_it_drops() {
     assert_eq!(code(&mut s, "CREATE INDEX ON d USING bloom (b int4_ops)"), "42804");
     run(&db, &mut s, "DROP EXTENSION bloom; DROP EXTENSION IF EXISTS bloom");
 }
+
+/// ALTER COLUMN TYPE of a column a bloom index is on: refused where bloom has no class for the new type (its defaults
+/// are int4_ops and text_ops), as Postgres refuses making the index again, and taken where it has (TODOS: "A bloom
+/// index's column changing type"). The index stayed on a bigint column, one CREATE INDEX would refuse.
+#[test]
+fn a_column_it_is_on_changes_type_only_to_one_it_has_a_class_for() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(&db, &mut s, "CREATE EXTENSION bloom; CREATE TABLE r (a int4, b int4); CREATE INDEX r_a ON r USING bloom (a)");
+    let (code, message) = fails(&db, &mut s, "ALTER TABLE r ALTER COLUMN a TYPE bigint");
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("42704", "data type bigint has no default operator class for access method \"bloom\"")
+    );
+    assert_eq!(run(&db, &mut s, "SELECT data_type FROM information_schema.columns WHERE table_name = 'r' AND column_name = 'a'"), [["integer"]]);
+    // a class named, its old type's default: the same
+    run(&db, &mut s, "CREATE INDEX r_b ON r USING bloom (b int4_ops)");
+    assert_eq!(fails(&db, &mut s, "ALTER TABLE r ALTER COLUMN b TYPE bigint").0, "42704");
+    // text has one
+    run(&db, &mut s, "ALTER TABLE r ALTER COLUMN a TYPE text");
+    assert_eq!(run(&db, &mut s, "SELECT pg_get_indexdef('r_a'::regclass) LIKE '%USING bloom (a)%'"), [["true"]]);
+}

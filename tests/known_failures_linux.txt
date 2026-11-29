@@ -1,0 +1,29 @@
+# Known test failures on the Linux gate only (tools/linux-gate.sh), on top of tests/known_failures.txt: tests that
+# fail against its reference Postgres, Ubuntu's postgresql-16 (16.16 from apt.postgresql.org, Debian packaging,
+# OpenSSL 3, the C locale, UTC, pg_trgm, port 5416), and pass against the Mac's (Homebrew's 16.14), whose answers
+# Chronos follows. ctest doesn't read this file. Change it only by a reviewed commit.
+# Format: <nextest binary id><TAB><test name>, one per line.
+#
+# Why each fails (checked 2026-11-29 on the 0.7.0 gate, run 46194903302 in 2090-labs/Chronos-DB):
+# - OpenSSL 3 leaves out the legacy algorithms, so Postgres's pgcrypto refuses what Chronos (and the Mac) accept:
+#   pgcrypto_digests_and_hmacs: digest('abc', 'ssl3-md5') and other old names (22023).
+#   pgcrypto_pgp_symmetric: pgp_sym_encrypt(..., 'cipher-algo=bf'), Blowfish (39000).
+# - Oids that initdb hands out differ by build: 'english'::regconfig is 13215 there, 13639 in Chronos and on the Mac:
+#   reg_type_columns, reg_types_cast_and_compare_as_oids, reg_types_read_names_and_oids.
+# - Ubuntu's cluster has no collation named "C.UTF-8" (42704); Chronos and the Mac have one:
+#   collations_through_subqueries_matviews_and_ordered_sets, icu_locales_postgres_refuses_or_rewrites.
+# - The packaged 16.16 has three settings and one built-in function more than Chronos (365 against 362 in
+#   pg_settings, 3287 against 3286 in pg_proc), among them Debian's extension_destdir (#451). Not traced one by one:
+#   settings, builtin_functions_in_pg_proc.
+# - Its libxml writes a namespace node from xpath() as the bare URI, the Mac's as ` xmlns:foo="uri"`, which #454
+#   follows: xml_functions_as_postgres_writes_them.
+chronos::all	pgdiff::builtin_functions_in_pg_proc
+chronos::all	pgdiff::collations_through_subqueries_matviews_and_ordered_sets
+chronos::all	pgdiff::icu_locales_postgres_refuses_or_rewrites
+chronos::all	pgdiff::pgcrypto_digests_and_hmacs
+chronos::all	pgdiff::pgcrypto_pgp_symmetric
+chronos::all	pgdiff::reg_type_columns
+chronos::all	pgdiff::reg_types_cast_and_compare_as_oids
+chronos::all	pgdiff::reg_types_read_names_and_oids
+chronos::all	pgdiff::settings
+chronos::all	pgdiff::xml_functions_as_postgres_writes_them

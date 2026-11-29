@@ -1,8 +1,8 @@
 # Production checklist
 
-Every limit below is **off** when a database is made. That keeps a laptop, a test and an embedded database working
-without setup, and nothing is discarded or refused that you didn't ask for. A server that agents share needs most of
-them on. `chronos serve` says which are still off as it starts:
+Almost every limit below is **off** when a database is made. That keeps a laptop, a test and an embedded database
+working without setup, and nothing is discarded or refused that you didn't ask for. A server that agents share needs
+most of them on. `chronos serve` says which are still off as it starts:
 
 ```
 chronos: warning: limits off: statement_timeout, max_worlds, world_idle_ttl, CHRONOS_MAX_DISK_BYTES, CHRONOS_MAX_MEMORY_BYTES. See docs/production-checklist.md ...
@@ -18,6 +18,8 @@ raise them.
 |---|---|---|---|---|
 | `statement_timeout` | a runaway query holding a thread and memory | `'30s'` | `ALTER SYSTEM SET statement_timeout = '30s'` (each session starts with it; one may change its own) | `SHOW statement_timeout` |
 | per agent: `max_query_ms`, `max_concurrent`, `max_memory_mb` | one agent taking the whole server | `max_query_ms = 30000`, `max_concurrent = 4`, `max_memory_mb = 512` | `CREATE AGENT ... WITH (...)` / `ALTER AGENT ...` | `SHOW AGENTS` |
+| per agent: `max_idle_ms` | an agent on the Postgres protocol that stops mid-transaction, holding its rows' locks (**on by default: an hour**) | `'30s'`, or a little more than its model's longest call | `ALTER AGENT bot SET (max_idle_ms = '30s')`: past it the connection is dropped (`25P03`) and the transaction rolled back | `SHOW AGENTS` |
+| `idle_in_transaction_session_timeout`, `idle_session_timeout` | the guest's and people's connections left open: inside a transaction (locks), or outside one (a connection slot) | `'5min'` inside, `'1h'` outside | per session (`SET`, or `options=-c idle_session_timeout=1h` in the connection string); there's no database-wide default for them yet | `SHOW idle_in_transaction_session_timeout` |
 | `max_worlds` | forks piling up without end (each pins the pages it was forked from) | a few times the worlds you expect live at once, e.g. `1000` | `ALTER SYSTEM SET max_worlds = 1000`: forks past it are refused (`53400`) | `SHOW max_worlds`, `SHOW WORLDS` |
 | `world_idle_ttl` | worlds nobody merges or drops, kept forever | `'7 days'` | `ALTER SYSTEM SET world_idle_ttl = '7 days'`: the background worker discards worlds unused that long (their unmerged work goes with them), logged and audited as `system` | `SHOW world_idle_ttl` |
 | `CHRONOS_MAX_DISK_BYTES` | the disk filling up | what the volume can spare, less a margin | in the server's environment: writes past it are refused (`53100`, HTTP `507`); reads, deletes, drops and merges go on | `SHOW DISK` (`total`, `limit`) |
@@ -25,9 +27,32 @@ raise them.
 | `CHRONOS_LIMITS` | a database's admin raising the limits above, on a host that runs databases for others | a file of ceilings (`max_worlds`, `statement_timeout_ms`, `world_idle_ttl_ms`, `history_retention_ms`) | in the server's environment | `ALTER SYSTEM SET` past a ceiling is refused |
 | `history_retention` | history growing without end (on by default: `1 hour`) | as far back as you need to time travel or undo | `ALTER SYSTEM SET history_retention = '7 days'` | `SHOW history_retention` |
 
-None of these has a default that is on, on purpose: a disk or memory cap has no right value without the host's size,
-and discarding idle worlds by default would lose work nobody merged yet. See [operations](operations.md#limits-and-cleanup)
-for each in detail.
+## What is on by default, and why the rest is not
+
+On by default, because no ordinary workload, test or example comes near it:
+
+- **An agent's idle transaction: an hour.** An agent's Postgres connection (not the guest's, not the database's own
+  users') that sits idle inside a transaction for an hour, with no `max_idle_ms` and no
+  `idle_in_transaction_session_timeout` of its own, is dropped and its transaction rolled back. An agent's own
+  `SET idle_in_transaction_session_timeout = 0` doesn't turn it off; a `max_idle_ms` or a longer timeout of its own
+  does change it. Over HTTP and MCP nothing is held between calls, so this is the Postgres protocol only.
+
+Off by default, each for a reason; turn them on with the values above:
+
+- **`statement_timeout`:** a default other than Postgres's `0` would change what `SHOW statement_timeout` and
+  `pg_settings` say to every client and tool, and stop a long migration, `COPY` or index build nobody expected to
+  stop. Pick it for your workload.
+- **`idle_in_transaction_session_timeout` and `idle_session_timeout` for everyone:** the same: Postgres shows `0`, and
+  a person's `psql` left in a transaction would lose it.
+- **`max_worlds`:** while it is set, every fork counts the live worlds, and there's no value that is a limit for one
+  database and not in another's way (a test, a simulation or a benchmark forks thousands). `0` is also the way to say
+  "no limit", so a default needs a new way to say that first.
+- **`world_idle_ttl` (and an agent's `world_ttl`):** discarding a world discards its unmerged work, including a world
+  held for a person's review. Nothing should go without someone choosing how long to wait.
+- **`CHRONOS_MAX_DISK_BYTES`, `CHRONOS_MAX_MEMORY_BYTES`:** neither has a right value without the host's size; a wrong
+  one refuses writes or statements on a healthy server.
+
+See [operations](operations.md#limits-and-cleanup) for each in detail.
 
 ## Access
 

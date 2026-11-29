@@ -254,15 +254,11 @@ pub(super) fn call(f: Scalar, a: &[Value]) -> Result<Value> {
             };
             out(hash_bytes(&bytes, seed))
         }
-        // hashoidvector: hash_any of its oids' bytes
+        // hashoidvector: hash_any of its oids' bytes, each read as oidin reads it (`-1` is 4294967295, `0x10` 16)
         "hashoidvector" => {
             let mut bytes = vec![];
             for o in a[0].to_text().split_whitespace() {
-                let o: u32 = o.parse().map_err(|_| SqlError {
-                    code: "22P02",
-                    message: format!("invalid input syntax for type oid: \"{o}\""),
-                    info: None,
-                })?;
+                let o = super::oid_in(o)? as u32;
                 bytes.extend(o.to_le_bytes());
             }
             out(hash_bytes(&bytes, seed))

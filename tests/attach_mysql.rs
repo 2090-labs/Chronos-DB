@@ -815,3 +815,74 @@ fn reconciliation_scan_beside_mysql() {
     drop(my);
     admin.query(&format!("drop database {name}")).unwrap();
 }
+
+/// CHRONOS-291: a refresh on the timer doesn't read the rows of a table whose UPDATE_TIME hasn't moved since the last
+/// refresh that read them all; one with a commit since (a TRUNCATE too) it reads; an asked-for refresh reads every
+/// table. On a server that keeps no UPDATE_TIME for InnoDB tables, every refresh reads them all, as before.
+#[test]
+fn a_timer_refresh_skips_tables_mysql_shows_unwritten() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((mut admin, mut my, name)) = throwaway("unwritten") else {
+        eprintln!("skipped: set CHRONOS_TEST_MYSQL to a MySQL URL");
+        return;
+    };
+    my.query(
+        "create table a (id int primary key, v varchar(20)) engine = InnoDB; \
+         create table b (id int primary key, v varchar(20)) engine = InnoDB; \
+         insert into a values (1, 'a1'), (2, 'a2'), (3, 'a3'); insert into b values (1, 'b1'), (2, 'b2')",
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("chronos-attach-mysql-unwritten-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out =
+        Command::new(env!("CARGO_BIN_EXE_chronos")).arg("attach").arg(&dir).args(["--tables", "a,b"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let db = Db::open(&dir).unwrap();
+    let kept = my_cell(
+        &mut my,
+        "set session information_schema_stats_expiry = 0; select update_time is not null from information_schema.tables \
+         where table_schema = database() and table_name = 'a'",
+    ) == "1";
+    // (a table's times are trusted from the second after its last commit: see mysql::unwritten)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // the first refresh reads every table (none seen yet), the next none
+    let r = chronos::attach::refresh_on_timer(&db).unwrap();
+    assert!(r.unread.is_empty() && r.changed() == 0, "{r:?}");
+    let r = chronos::attach::refresh_on_timer(&db).unwrap();
+    assert_eq!(r.changed(), 0, "{r:?}");
+    if !kept {
+        assert!(r.unread.is_empty(), "no UPDATE_TIME, yet a table went unread: {r:?}");
+        eprintln!("this server keeps no UPDATE_TIME for InnoDB tables: every refresh reads them all");
+    } else {
+        assert_eq!(r.unread, ["a", "b"], "no commit, yet the timer refresh read the tables");
+    }
+    // asked for: every table read
+    let r = chronos::attach::refresh(&db).unwrap();
+    assert!(r.unread.is_empty(), "{r:?}");
+
+    // a commit to a: read at once (InnoDB sets UPDATE_TIME at the commit), b still not
+    my.query("update a set v = 'changed' where id = 2").unwrap();
+    let r = chronos::attach::refresh_on_timer(&db).unwrap();
+    assert_eq!(r.tables.iter().find(|t| t.0 == "a").map(|t| t.2), Some(1), "{r:?}");
+    assert!(!r.unread.contains(&"a".to_string()), "{r:?}");
+    if kept {
+        assert_eq!(r.unread, ["b"], "{r:?}");
+    }
+    assert_eq!(cell(&db, MAIN, "select v from a where id = 2"), "changed");
+    // a second commit to a within the second of that refresh: still seen by the next
+    my.query("update a set v = 'again' where id = 3").unwrap();
+    let r = chronos::attach::refresh_on_timer(&db).unwrap();
+    assert_eq!(r.tables.iter().find(|t| t.0 == "a").map(|t| t.2), Some(1), "{r:?}");
+    assert_eq!(cell(&db, MAIN, "select v from a where id = 3"), "again");
+
+    // a truncate makes the table again (a new CREATE_TIME, no UPDATE_TIME): read too
+    my.query("truncate table b").unwrap();
+    let r = chronos::attach::refresh_on_timer(&db).unwrap();
+    assert_eq!(r.tables.iter().find(|t| t.0 == "b").map(|t| t.3), Some(2), "{r:?}");
+    assert_eq!(cell(&db, MAIN, "select count(*) from b"), "0");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(my);
+    admin.query(&format!("drop database {name}")).unwrap();
+}

@@ -1874,6 +1874,11 @@ pub(crate) fn set_role(
 ) -> Result<Option<i64>> {
     let Some(name) = name else { return Ok(None) };
     let reg = registry(core)?;
+    // the login's own name when it is no role (a trusted login, as `tester`): the session as it is, as RESET ROLE.
+    // Postgres takes SET ROLE to the session user from anyone; Flyway does it to put a connection back.
+    if agent.is_none() && ident.auth.is_none() && name == login && reg.named(name).is_none() {
+        return Ok(None);
+    }
     let r = set_target(&reg, name)?;
     let (_, session) = who(core, ident, agent, login)?;
     if !(session.superuser || reg.can_set(session.oid, r.oid)) {
@@ -1891,6 +1896,10 @@ pub(crate) fn may_set_role(core: &crate::Core, session_user: &str, name: &str) -
         return Ok(());
     }
     let reg = registry(core)?;
+    // (the session user's own name when it is no role, as `set_role` takes it)
+    if name == session_user && reg.named(name).is_none() {
+        return Ok(());
+    }
     let r = set_target(&reg, name)?;
     let may = match reg.named(session_user) {
         Some(s) => s.superuser || reg.can_set(s.oid, r.oid),

@@ -113,11 +113,17 @@ pub(super) struct Ran<'a> {
 /// it took, and the rows it gave or changed. The shape is worked out once per text (kept in `seen`), and a
 /// statement that ran before is found by that and counted with one more lookup.
 pub(super) fn record(by: &Ran, sql: &Arc<str>, ms: f64, rows: u64) {
+    // (everything that allocates or lexes is done outside the lock: every statement of every session takes it)
+    let user: Arc<str> = if by.userid == BOOTSTRAP { by.user.into() } else { Arc::from("") };
+    let world: Arc<str> = by.world.into();
     let mut s = STATS.lock().unwrap_or_else(|p| p.into_inner());
     let shape = match s.seen.get(sql) {
         Some(k) => k.clone(),
         None => {
+            // (a text not seen before is lexed with the lock let go)
+            drop(s);
             let k = normalized(sql);
+            s = STATS.lock().unwrap_or_else(|p| p.into_inner());
             if s.seen.len() >= MAX * 4 {
                 s.seen.clear();
             }
@@ -127,8 +133,7 @@ pub(super) fn record(by: &Ran, sql: &Arc<str>, ms: f64, rows: u64) {
     };
     let Some(query) = shape else { return };
     // (a role is its oid; only the bootstrap superuser's oid, which every login that is no role shares, keeps the name)
-    let user: Arc<str> = if by.userid == BOOTSTRAP { by.user.into() } else { Arc::from("") };
-    let key = Key { core: by.core, userid: by.userid, user, world: by.world.into(), query };
+    let key = Key { core: by.core, userid: by.userid, user, world, query };
     // (one lookup for a statement that ran before)
     if let Some(st) = s.by_query.get_mut(&key) {
         st.add(ms, rows);

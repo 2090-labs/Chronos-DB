@@ -41,6 +41,9 @@ def rows(world, sql):
 step("Set up: a CRM, a merge check, a merge policy, and an agent that keeps to it")
 with open(os.path.join(os.path.dirname(__file__), "crm.sql")) as f:
     person.sql(f.read())
+# `main` changes only by merging a world: a mistaken DELETE there is refused, not an incident. (Its own request: ALTER
+# SYSTEM can't run inside a script's implicit transaction, as in Postgres.)
+person.sql("alter system set protect_main = on")
 token = person.sql(
     "create agent crm_bot with (can = 'read,fork,write_own,write_main,merge_own', policy = 'careful')"
 )["rows"][0]["token"]

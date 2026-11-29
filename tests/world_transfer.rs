@@ -85,3 +85,99 @@ fn transfer_survives_restart() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A merge keeps to the world's merge policy, not to whoever merges it: an agent held to max_rows = 2 can't hand its
+/// 10-row world to an agent with no policy (or a laxer one) and have that agent merge it into main unchecked.
+#[test]
+fn a_transferred_world_keeps_its_owners_merge_policy() {
+    let db = Db::new();
+    setup(&db);
+    run(
+        &db,
+        MAIN,
+        "create merge policy small with (max_rows = 2); create merge policy big with (max_rows = 1000);
+         create agent ruled with (can = 'read,fork,write_own,merge_own,write_main', policy = 'small');
+         create agent free with (can = 'read,fork,write_own,merge_own,write_main');
+         create agent lax with (can = 'read,fork,write_own,merge_own,write_main', policy = 'big')",
+        &[],
+    )
+    .unwrap();
+    let count = |db: &Db| run(db, MAIN, "select count(*) from t", &[]).unwrap().pop().unwrap().rows[0][0].to_text();
+    for (to, w) in [("free", "w1"), ("lax", "w2")] {
+        let mut r = agent("ruled", MAIN);
+        r.run(
+            &db,
+            &format!("create world {w}; use world {w}; insert into t select g, 'x' from generate_series(10, 19) g"),
+            &[],
+        )
+        .unwrap();
+        r.run(&db, &format!("use world main; transfer world {w} to {to}"), &[]).unwrap();
+        let mut f = agent(to, MAIN);
+        let e = f.run(&db, &format!("merge world {w} into main"), &[]).expect_err(to);
+        assert!(e.message.contains("small") || e.message.contains("at most 2"), "{to}: {}", e.message);
+        assert_eq!(count(&db), "1", "{to}: nothing merged");
+    }
+    // a person merges it, as always
+    run(&db, MAIN, "merge world w1 into main", &[]).unwrap();
+    assert_eq!(count(&db), "11");
+}
+
+/// The other way: a world given to an agent under a stricter policy keeps to every rule of that one too, not only its
+/// row limits: `review_every` still sends its merge to a person.
+#[test]
+fn a_transferred_world_keeps_its_new_owners_whole_policy_too() {
+    let db = Db::new();
+    setup(&db);
+    run(
+        &db,
+        MAIN,
+        "create merge policy big with (max_rows = 1000); create merge policy every with (review_every = true);
+         create agent lax with (can = 'read,fork,write_own,merge_own,write_main', policy = 'big');
+         create agent strict with (can = 'read,fork,write_own,merge_own,write_main', policy = 'every')",
+        &[],
+    )
+    .unwrap();
+    let mut l = agent("lax", MAIN);
+    l.run(&db, "create world w3; use world w3; insert into t select g, 'x' from generate_series(10, 19) g", &[])
+        .unwrap();
+    l.run(&db, "use world main; transfer world w3 to strict", &[]).unwrap();
+    let mut s = agent("strict", MAIN);
+    let e = s.run(&db, "merge world w3 into main", &[]).expect_err("held for review");
+    assert!(e.message.contains("review_every"), "{}", e.message);
+    let n = run(&db, MAIN, "select count(*) from t", &[]).unwrap().pop().unwrap().rows[0][0].to_text();
+    assert_eq!(n, "1", "nothing merged");
+}
+
+/// A transferred world's merge counts toward the merging agent's own policy's shared hourly limit too, so a stream of
+/// worlds handed over under another policy can't go past it.
+#[test]
+fn a_transferred_worlds_merge_counts_toward_the_mergers_shared_limit() {
+    let db = Db::new();
+    setup(&db);
+    run(
+        &db,
+        MAIN,
+        "create merge policy big with (max_rows = 1000); create merge policy capped with (all_rows_per_hour = 12);
+         create agent lax with (can = 'read,fork,write_own,merge_own,write_main', policy = 'big');
+         create agent capper with (can = 'read,fork,write_own,merge_own,write_main', policy = 'capped')",
+        &[],
+    )
+    .unwrap();
+    let count = |db: &Db| run(db, MAIN, "select count(*) from t", &[]).unwrap().pop().unwrap().rows[0][0].to_text();
+    let mut l = agent("lax", MAIN);
+    let mut c = agent("capper", MAIN);
+    for (w, from) in [("w4", 10), ("w5", 20)] {
+        l.run(
+            &db,
+            &format!("create world {w}; use world {w}; insert into t select g, 'x' from generate_series({from}, {from} + 9) g"),
+            &[],
+        )
+        .unwrap();
+        l.run(&db, &format!("use world main; transfer world {w} to capper"), &[]).unwrap();
+    }
+    c.run(&db, "merge world w4 into main", &[]).unwrap();
+    assert_eq!(count(&db), "11");
+    // 10 more would make 20 in the hour, past capped's 12
+    c.run(&db, "merge world w5 into main", &[]).expect_err("past the shared hourly limit");
+    assert_eq!(count(&db), "11");
+}

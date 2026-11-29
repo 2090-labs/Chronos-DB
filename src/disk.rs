@@ -528,7 +528,7 @@ pub(crate) struct Log {
 }
 
 pub(crate) struct Inner {
-    file: File,
+    file: Arc<File>, // shared with a sync running outside the lock (an Arc, not a `dup` each commit)
     pub(crate) seg: u64,
     pending: Vec<u8>,
     end: u64,      // bytes ever appended by this process: the position `sync` waits for
@@ -700,7 +700,7 @@ impl Log {
         Ok(Log {
             dir: dir.into(),
             inner: Mutex::new(Inner {
-                file,
+                file: Arc::new(file),
                 seg,
                 pending: vec![],
                 end: 0,
@@ -741,6 +741,28 @@ impl Log {
             }
         });
         self.frame(g, payload)
+    }
+
+    /// Appends `payloads` back to back, under the one hold of the log's lock `g`: nothing else goes between them (the
+    /// Clock or Actor record `append` may put first goes before the first). Returns the position after the last. In
+    /// debug and test builds each record reaches the file before the next, with a crash point between (see
+    /// `crash_point`), so a crash test can end the log part way through them.
+    pub(crate) fn append_all(&self, g: &mut Inner, payloads: &[Vec<u8>]) -> u64 {
+        let mut pos = g.end;
+        for (i, p) in payloads.iter().enumerate() {
+            if i > 0 {
+                #[cfg(any(debug_assertions, feature = "test-hooks"))]
+                {
+                    g.flush().unwrap_or_else(|e| fatal(e));
+                    crash_point();
+                }
+            }
+            pos = match i {
+                0 => self.append(g, p),
+                _ => self.frame(g, p),
+            };
+        }
+        pos
     }
 
     /// Logs `w`'s writes as one record, as the agent that made them, and empties it. Their own
@@ -802,16 +824,20 @@ impl Log {
         if *synced >= upto {
             return;
         }
+        let mode = self.sync_commit();
         let (file, end, seg, off) = {
             let mut g = self.inner.lock().unwrap();
             g.flush().unwrap_or_else(|e| fatal(e));
-            (g.file.try_clone().unwrap_or_else(|e| fatal(e)), g.end, g.seg, g.off)
+            // not durable yet, so `synced` stays put: the next Full or Normal sync covers it
+            if mode == SyncCommit::Off {
+                return;
+            }
+            (g.file.clone(), g.end, g.seg, g.off)
         };
-        match self.sync_commit() {
+        match mode {
             SyncCommit::Full => file.sync_data().unwrap_or_else(|e| fatal(e)),
             SyncCommit::Normal => plain_fsync(&file).unwrap_or_else(|e| fatal(e)),
-            // not durable yet, so `synced` stays put: the next Full or Normal sync covers it
-            SyncCommit::Off => return,
+            SyncCommit::Off => unreachable!("returned above"),
         }
         *synced = end;
         // buffered, so it costs no write of its own: the next flush takes it
@@ -887,7 +913,7 @@ impl Log {
         crash_point();
         // the segment number moves on only with the file: records are sealed to their segment
         let (file, len) = open_seg(&self.dir, g.seg + 1)?;
-        (g.file, g.seg, g.off, g.alloc) = (file, g.seg + 1, len, len);
+        (g.file, g.seg, g.off, g.alloc) = (Arc::new(file), g.seg + 1, len, len);
         sync_dir(&self.dir).unwrap_or_else(|e| fatal(e));
         crash_point();
         self.seg_bytes.store(0, Ordering::Relaxed);
@@ -1527,6 +1553,51 @@ pub(crate) fn check_log(dir: &Path, c: Option<&Crypt>) -> io::Result<u64> {
         }
     }
     Ok(records)
+}
+
+/// The scrub's read of the log (see `scrub`): every record checked as `check_log` checks it, but beside a running
+/// database, so a segment a checkpoint removed meanwhile is skipped and the last one (maybe being written) is read only
+/// up to its first frame that doesn't read whole. `pace` is told each segment's bytes once read; false stops. Returns
+/// the records read and each segment's fault (the first, in a segment that has one).
+pub(crate) fn scrub_log(
+    dir: &Path,
+    c: Option<&Crypt>,
+    pace: &mut dyn FnMut(u64) -> bool,
+) -> io::Result<(u64, Vec<String>)> {
+    let segs = segments(dir)?;
+    let (mut records, mut bad) = (0, vec![]);
+    for (i, &s) in segs.iter().enumerate() {
+        let path = seg_path(dir, s);
+        let buf = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // (checkpointed and removed meanwhile)
+            Err(e) => {
+                bad.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        let last = i + 1 == segs.len();
+        let mut off = 0;
+        while off < buf.len() {
+            match frame_at(&buf, s, off, c) {
+                Some(Ok((p, next))) if decode_all(&p).is_some() => off = next,
+                _ if last => break,
+                Some(Err(e)) => {
+                    bad.push(format!("{}: {e}", path.display()));
+                    break;
+                }
+                _ => {
+                    bad.push(corrupt(&path, off).to_string());
+                    break;
+                }
+            }
+            records += 1;
+        }
+        if !pace(buf.len() as u64) {
+            break;
+        }
+    }
+    Ok((records, bad))
 }
 
 /// The log segment the folder's manifest starts replay at (1 with no manifest yet).

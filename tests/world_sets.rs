@@ -443,3 +443,22 @@ fn set_members_take_the_bases_tenant_identity() {
     }
     assert_eq!(db.world("t_1").or_else(|_| db.world("t_0")).unwrap().scope.unwrap()["tenant"]["value"], 3);
 }
+
+/// ADOPT WORLD keeps a set's max_live as FORK WORLD SET does: a full set refuses another world with 53400, and one
+/// with room takes it (TODOS: "World sets: ADOPT ignores max_live").
+#[test]
+fn adopt_keeps_max_live() {
+    let db = Db::new();
+    setup(&db, 3);
+    run(&db, MAIN, "create world set one from world plan with (max_live = 1)");
+    db.fork("plan", "first").unwrap();
+    db.fork("plan", "second").unwrap();
+    run(&db, MAIN, "adopt world first into set one");
+    let e = sql::run(&db, MAIN, "adopt world second into set one", &[]).unwrap_err();
+    assert_eq!(e.code, "53400", "{e:?}");
+    assert!(db.world("second").unwrap().meta.get("_sonos_set").is_none());
+    // a set with no limit takes it
+    run(&db, MAIN, "create world set roomy from world plan");
+    run(&db, MAIN, "adopt world second into set roomy");
+    assert_eq!(db.world("second").unwrap().meta["_sonos_set"], "roomy");
+}

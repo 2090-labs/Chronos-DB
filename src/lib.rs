@@ -24,6 +24,7 @@ mod ledger;
 mod lifecycle;
 pub mod limits;
 pub mod metrics;
+pub mod memory;
 mod migrate;
 pub mod myclient;
 pub mod obs;
@@ -36,6 +37,7 @@ mod reads;
 mod remote;
 pub mod salvage;
 mod scope;
+pub mod scrub;
 pub mod search;
 pub mod secaudit;
 mod simulate;
@@ -275,8 +277,13 @@ struct Branch {
     active: AtomicU64,         // last write, fork, merge into it or read (ms since 1970): see `world_idle_ttl`
     batch: Mutex<disk::Batch>, // its writes not logged yet (see `log_write`)
     retired: AtomicBool,       // taken out of the branch map (merged, discarded or reloaded)
-    /// what it read, when it checks its reads (see `stale`); a transaction shares its world's
+    /// what it read, when it checks its reads (see `stale`); a transaction shares its world's, unless it is
+    /// SERIALIZABLE (`serializable`): then it has its own, which passes its reads on to the world's
     reads: RwLock<Option<Recorder>>,
+    /// a SERIALIZABLE transaction's world: `reads` is its own, checked at its commit (see `Core::read_serializably`)
+    serializable: AtomicBool,
+    /// a SERIALIZABLE transaction's place among the commits of others (see `Serial`)
+    serial_open: Mutex<Option<SerialOpen>>,
     /// rows it locked with SELECT ... FOR ..., by key, with the strongest mode (see `RowLock`):
     /// its merge fails if another merge changed or locked one since `start`; nothing fills it now: SELECT ... FOR UPDATE takes row intents (see `Core::claim`), which make others wait instead
     locked: Mutex<std::collections::BTreeMap<String, u8>>,
@@ -301,6 +308,47 @@ struct Branch {
 
 /// A world's read set, shared by the views of it that record into it (see `stale`).
 pub(crate) type Recorder = Arc<Mutex<stale::ReadSet>>;
+
+/// What SERIALIZABLE transactions committed, kept while another one is open, for its commit to be checked against
+/// (see `Core::read_serializably`): a row changed and changed back between a transaction's start and its commit reads
+/// the same at its fork point and in the world, which comparing the two can't see.
+#[derive(Default)]
+pub(crate) struct Serial {
+    next: u64,
+    /// the `next` each open SERIALIZABLE transaction began at, counted
+    open: std::collections::BTreeMap<u64, usize>,
+    /// (its place, the world it went into, what it changed), oldest first
+    log: std::collections::VecDeque<(u64, String, Arc<Vec<Change>>)>,
+}
+
+impl Serial {
+    /// Lets go of what no open transaction began before.
+    fn trim(&mut self) {
+        let oldest = self.open.keys().next().copied().unwrap_or(u64::MAX);
+        while self.log.front().is_some_and(|(at, ..)| *at < oldest) {
+            self.log.pop_front();
+        }
+    }
+}
+
+/// An open SERIALIZABLE transaction's place in `Serial`: let go when its world is.
+pub(crate) struct SerialOpen {
+    serial: Arc<Mutex<Serial>>,
+    from: u64,
+}
+
+impl Drop for SerialOpen {
+    fn drop(&mut self) {
+        let mut s = self.serial.lock().unwrap();
+        if let Some(n) = s.open.get_mut(&self.from) {
+            *n -= 1;
+            if *n == 0 {
+                s.open.remove(&self.from);
+            }
+        }
+        s.trim();
+    }
+}
 
 /// Who a branch is apart from its data: its world's ID, when it was made, and what it's for.
 #[derive(Clone)]
@@ -454,6 +502,8 @@ impl Branch {
             retired: AtomicBool::new(false),
             info: RwLock::new(info),
             reads: RwLock::new(None),
+            serializable: AtomicBool::new(false),
+            serial_open: Mutex::new(None),
             locked: Mutex::new(Default::default()),
             start: AtomicU64::new(0),
             synced: Mutex::new(synced),
@@ -511,8 +561,9 @@ struct Bulk {
 struct Entry {
     parent: Option<String>,
     br: Arc<Branch>,
-    kids: usize,  // live worlds forked from this one: it can't go while it has any
-    depth: usize, // forks between it and main
+    kids: usize,   // live worlds forked from this one: it can't go while it has any
+    depth: usize,  // forks between it and main
+    worlds: usize, // of `kids`, those that are no transaction's own (what a world's limit on forks counts)
 }
 
 /// The live branches by name, and their names by world ID. Changed only through `add` and
@@ -521,6 +572,8 @@ struct Entry {
 struct Branches {
     by_name: HashMap<String, Entry>,
     ids: HashMap<String, String>,
+    /// live worlds besides main and transactions' own (what max_worlds counts), kept so a fork doesn't count them
+    worlds: usize,
 }
 
 impl std::ops::Deref for Branches {
@@ -533,24 +586,41 @@ impl std::ops::Deref for Branches {
 impl Branches {
     /// Adds `name`, forked from `parent` (None: main).
     fn add(&mut self, name: String, parent: Option<String>, br: Arc<Branch>) {
+        let world = name != MAIN && !name.starts_with("_tx_");
         let depth = match parent.as_deref().and_then(|p| self.by_name.get_mut(p)) {
             Some(p) => {
                 p.kids += 1;
+                p.worlds += usize::from(world);
                 p.depth + 1
             }
             None => 0,
         };
+        self.worlds += usize::from(world);
         self.ids.insert(br.info.read().unwrap().id.clone(), name.clone());
-        self.by_name.insert(name, Entry { parent, br, kids: 0, depth });
+        self.by_name.insert(name, Entry { parent, br, kids: 0, depth, worlds: 0 });
+    }
+
+    /// Live worlds besides main and transactions' own.
+    fn worlds(&self) -> usize {
+        self.worlds
+    }
+
+    /// Live worlds forked from `name` that are no transaction's own.
+    fn world_kids(&self, name: &str) -> usize {
+        self.by_name.get(name).map_or(0, |e| e.worlds)
     }
 
     /// Drops `name`, which must have no forks.
     fn take(&mut self, name: &str) -> Option<Entry> {
         let e = self.by_name.remove(name)?;
         e.br.retired.store(true, Ordering::Release);
+        e.br.serial_open.lock().unwrap().take();
         debug_assert_eq!(e.kids, 0, "{name} still has forks");
+        let world = name != MAIN && !name.starts_with("_tx_");
+        self.worlds -= usize::from(world);
         if let Some(p) = e.parent.as_deref().and_then(|p| self.by_name.get_mut(p)) {
             p.kids -= 1;
+            p.worlds -= usize::from(world);
         }
         let id = e.br.info.read().unwrap().id.clone();
         if self.ids.get(&id).is_some_and(|n| n == name) {
@@ -625,6 +695,8 @@ struct Worker {
     thread: sync::thread::JoinHandle<()>,
     /// Ships the log to the remote (see `wal_ship`); stopped after the closing checkpoint.
     shipper: Option<std::thread::JoinHandle<()>>,
+    /// The background scrub (see `scrub`): stops with `stop`, joined before the folder closes.
+    scrubber: Option<std::thread::JoinHandle<()>>,
 }
 
 impl std::ops::Deref for Db {
@@ -662,6 +734,8 @@ pub struct Core {
     forks: AtomicU64,
     /// merges that brought row locks, counted (see `keep_locks`)
     lock_clock: AtomicU64,
+    /// what SERIALIZABLE transactions committed while others were open (see `Serial`)
+    serial: Arc<Mutex<Serial>>,
     /// world -> row key -> `lock_clock` of the last merges into it that locked the row FOR UPDATE,
     /// and FOR NO KEY UPDATE
     row_locks: Mutex<HashMap<String, (RowLocks, usize)>>, // and the size that prunes them next
@@ -670,7 +744,7 @@ pub struct Core {
     /// bumped, and waiters woken, whenever intents are let go (std's, not shuttle's: nothing in the simulations waits)
     intent_wake: (std::sync::Mutex<u64>, std::sync::Condvar),
     metrics: Metrics,
-    settings: Mutex<[u64; 10]>, // by `Setting`: loaded from the folder after replay, so replay never applies them
+    settings: Mutex<[u64; 12]>, // by `Setting`: loaded from the folder after replay, so replay never applies them
     replay_clock: AtomicU64,    // while replaying the log: the time it has reached (0 otherwise)
     running: Mutex<HashMap<String, u64>>, // agents' statements in flight (see `slot`)
     dropped: (AtomicU64, AtomicU64), // worlds discarded since the last cleanup, and the rows they changed
@@ -706,6 +780,9 @@ pub struct Core {
     /// CHRONOS_MAX_MEMORY_BYTES: resident memory past which new statements are refused (0: no cap;
     /// see `guard_memory`). Process-wide in effect, held per database so tests stay isolated.
     mem_limit: AtomicU64,
+    /// While replaying the log: the merges of a commit of several worlds read so far (see `merge_all`), applied once
+    /// the last of them is read, and dropped if anything else comes first (the log ended in the middle of them)
+    replay_group: Mutex<Vec<Op<String>>>,
 }
 
 /// What `Core::disk_bytes` needs besides the running counts of pages and the log.
@@ -748,10 +825,15 @@ pub enum Setting {
     /// How long the security audit keeps its months, in ms (0: the default, 365 days). Apart from
     /// `history_retention`; only the database's own user may lower it. See `secaudit`.
     AuditRetention = 9,
+    /// How often the background scrub re-reads every page and log record to check its checksum, in ms (0: never, the
+    /// default). It only reports what it finds (`SHOW METRICS`, the log); it never repairs. See `scrub`.
+    ScrubInterval = 10,
+    /// How fast the scrub reads, in MB a second (0: the default, `scrub::DEFAULT_MB_PER_SEC`).
+    ScrubMbPerSec = 11,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 10] = [
+    pub const ALL: [Setting; 12] = [
         Setting::StatementTimeout,
         Setting::MaxWorlds,
         Setting::WorldIdleTtl,
@@ -762,6 +844,8 @@ impl Setting {
         Setting::AgentDefaultRead,
         Setting::DurableWorlds,
         Setting::AuditRetention,
+        Setting::ScrubInterval,
+        Setting::ScrubMbPerSec,
     ];
 
     pub fn name(self) -> &'static str {
@@ -776,6 +860,8 @@ impl Setting {
             Setting::AgentDefaultRead => "agent_default_read",
             Setting::DurableWorlds => "durable_worlds",
             Setting::AuditRetention => "audit_retention",
+            Setting::ScrubInterval => "scrub_interval",
+            Setting::ScrubMbPerSec => "scrub_mb_per_sec",
         }
     }
 
@@ -886,6 +972,9 @@ pub struct MergeOptions {
     /// the caller's id for this merge into main (see `ledger`): the same id and request again returns what the
     /// first did and merges nothing; the same id with another request is refused
     pub operation: Option<String>,
+    /// a SERIALIZABLE transaction's fork of a world it only read, merged with the forks of the worlds it wrote (see
+    /// `Core::merge_all`): what it read there is checked as a writing transaction's is, under the same locks
+    pub serial_read: bool,
 }
 
 /// What a merge would do, row by row (see `Core::merge_preview`).
@@ -1329,7 +1418,8 @@ impl Db {
             })
         };
         let shipper = wal_ship::start(core.clone());
-        Db::of(core, Some(Worker { stop, kick, thread, shipper }))
+        let scrubber = scrub::start(core.clone(), stop.clone());
+        Db::of(core, Some(Worker { stop, kick, thread, shipper, scrubber }))
     }
 }
 
@@ -1342,6 +1432,9 @@ impl Drop for Db {
         w.stop.store(true, Ordering::Relaxed);
         let _ = w.kick.send(()); // waits out a pending wake-up, then this one stops the loop
         let _ = w.thread.join();
+        if let Some(t) = w.scrubber {
+            let _ = t.join(); // (it sees `stop` between pages: it holds the folder no longer than one read)
+        }
         if let Err(e) = self.save_reads() {
             obs::log_line("WARN", "persist_failed", &[("what", "recorded reads".into()), ("error", format!("{e}"))]);
         }
@@ -1449,11 +1542,12 @@ impl Core {
             gate: RwLock::new(()),
             forks: AtomicU64::new(1),
             lock_clock: AtomicU64::new(0),
+            serial: Arc::new(Mutex::new(Serial::default())),
             row_locks: Mutex::new(HashMap::new()),
             intents: Mutex::new(Intents::default()),
             intent_wake: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
             metrics: Metrics::default(),
-            settings: Mutex::new([0; 10]),
+            settings: Mutex::new([0; 12]),
             replay_clock: AtomicU64::new(0),
             running: Mutex::new(HashMap::new()),
             dropped: (AtomicU64::new(0), AtomicU64::new(0)),
@@ -1472,6 +1566,7 @@ impl Core {
             ceilings: limits::Ceilings::default(),
             secaudit: secaudit::Log::default(),
             mem_limit: AtomicU64::new(0),
+            replay_group: Mutex::new(vec![]),
         }
     }
 
@@ -1615,6 +1710,8 @@ impl Core {
         }
         db.log = Some(log);
         db.replay_clock.store(0, Ordering::Relaxed);
+        // (a commit of several worlds the log ended part way through: none of it, as if the crash came before it)
+        db.replay_group.get_mut().unwrap().clear();
         // after replay: the log holds what was accepted then, whatever the limits are now
         *db.reads.get_mut().unwrap() = reads::load(dir, crypt.as_deref());
         stale::load(&mut db, dir, crypt.as_deref(), clean)?; // what worlds read, if it closed cleanly
@@ -1854,6 +1951,49 @@ impl Core {
 
     /// Applies one logged op again, without logging it: at recovery, and to rebuild the past.
     fn replay(&self, op: Op<String>) -> bool {
+        // a commit of several worlds (see `merge_all`): its merges apply together, once the last is read; anything
+        // else first means the log ended part way through them (a crash), and none of them applies
+        let grouped = match &op {
+            Op::Merge(b, ..) | Op::MergeWith(b, ..) => self.group_of(b),
+            _ => None,
+        };
+        let aside = matches!(op, Op::Clock(_) | Op::Actor(_) | Op::Synced(_) | Op::Meta(..));
+        match grouped {
+            Some(names) => {
+                let mut pending = lock(&self.replay_group);
+                let same = |o: &Op<String>| matches!(o, Op::Merge(x, ..) | Op::MergeWith(x, ..) if names.contains(x));
+                if !pending.iter().all(same) {
+                    pending.clear();
+                }
+                pending.push(op);
+                if pending.len() < names.len() {
+                    return true;
+                }
+                let all = std::mem::take(&mut *pending);
+                drop(pending);
+                return all.into_iter().fold(true, |ok, op| self.replay_one(op) && ok);
+            }
+            None if aside => {}
+            None => lock(&self.replay_group).clear(),
+        }
+        self.replay_one(op)
+    }
+
+    /// The forks of a commit of several worlds that transaction fork `b` was merged with (see `merge_all`), in the
+    /// order they were merged; None for any other branch.
+    fn group_of(&self, b: &str) -> Option<Vec<String>> {
+        if !b.starts_with("_tx_") {
+            return None;
+        }
+        let br = self.branch(b).ok()?;
+        let info = br.info.read().unwrap();
+        let names: Vec<String> =
+            info.meta.get(TX_GROUP)?.as_array()?.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        (names.len() > 1 && names.iter().any(|n| n == b)).then_some(names)
+    }
+
+    /// `replay`, of one op.
+    fn replay_one(&self, op: Op<String>) -> bool {
         // as nobody: these were accepted when they happened, so no agent's rights or quota apply
         // now (an agent rebuilding the past, for time travel or an undo, must get it exactly)
         let _nobody = disk::acting_as("");
@@ -2209,7 +2349,9 @@ impl Core {
             | Setting::MaxChildren
             | Setting::AgentDefaultRead
             | Setting::DurableWorlds
-            | Setting::AuditRetention => 0,
+            | Setting::AuditRetention
+            | Setting::ScrubInterval
+            | Setting::ScrubMbPerSec => 0,
         }
     }
 
@@ -2731,14 +2873,35 @@ impl Core {
         self.gc_now(pages)
     }
 
+    /// VACUUM FULL: takes every deleted row's bytes out of the page files. Checkpoints twice (the first folds every
+    /// world's recent changes into its tree and cuts history to `history_retention`; the second lets a shipped log
+    /// drop the chunks the first manifest still needed, see `wal_ship::Ship::collect`), then cleans up as `gc` does,
+    /// but rewrites every pack holding a page nothing needs, not only the mostly dead ones. Rows history still keeps
+    /// (within the retention window, or a pinned checkpoint) and rows a world still has are needed, and stay.
+    /// Holds the checkpoint lock throughout, and the page writer's while the packs are rewritten: checkpoints,
+    /// cleanup and statements that write pages wait. Returns (pages dropped, bytes freed).
+    pub fn vacuum_full(&self) -> io::Result<(usize, u64)> {
+        let (Some(log), Some(pages)) = (&self.log, &self.pages) else { return Ok((0, 0)) };
+        let _one = log.ckpt.lock().unwrap();
+        self.checkpoint_now(log, false)?;
+        self.checkpoint_now(log, false)?;
+        self.gc_with(pages, true)
+    }
+
     fn gc_now(&self, pages: &Pages) -> io::Result<(usize, u64)> {
+        self.gc_with(pages, false)
+    }
+
+    /// Cleanup; with `all`, VACUUM FULL's (see `Pages::compact`).
+    fn gc_with(&self, pages: &Pages, all: bool) -> io::Result<(usize, u64)> {
         let _t = self.metrics.time(metrics::Op::Gc);
+        self.metrics.gcs.fetch_add(1, Ordering::Relaxed);
         self.dropped.0.store(0, Ordering::Relaxed); // what was discarded so far is dead from here on
         self.dropped.1.store(0, Ordering::Relaxed);
         let (mut roots, history) = self.roots()?;
         roots.extend(history);
         let live = prolly::reachable(pages, &roots)?;
-        let freed = pages.compact(&live);
+        let freed = pages.compact(&live, all);
         self.measure_folder(std::time::Duration::ZERO);
         freed
     }
@@ -2921,7 +3084,7 @@ impl Core {
         if limit == 0 || self.replaying() || RECOVERING.get() {
             return Ok(());
         }
-        match limits::process_rss_bytes() {
+        match limits::recent_rss_bytes() {
             Some(rss) if rss > limit => Err(Error::Constraint {
                 code: "53200",
                 message: format!(
@@ -3662,33 +3825,40 @@ impl Core {
             (Some(ta), Some(tb), Some(p)) => Some(prolly::diff_from(p, &ta.0, &tb.0, after)?),
             _ => None,
         };
-        let mut held: Option<String> = None; // the tree side's next key
-        // both sides' keys, merged in order without repeats
-        let keys = std::iter::from_fn(move || -> Option<Result<String>> {
+        let mut held: Option<Change> = None; // the tree side's next change
+        // both sides' keys, merged in order without repeats; a key only the tree side has comes with the values the
+        // tree diff already read, so it isn't looked up again
+        let keys = std::iter::from_fn(move || -> Option<Result<(String, Option<Change>)>> {
             if held.is_none()
                 && let Some(t) = tree.as_mut()
             {
                 match t.next() {
-                    Some(Ok(c)) => held = Some(c.key),
+                    Some(Ok(c)) => held = Some(c),
                     Some(Err(e)) => return Some(Err(e.into())),
                     None => tree = None,
                 }
             }
             match (over.peek(), &held) {
                 (None, None) => None,
-                (Some(k), Some(t)) if k.as_ref() == t.as_str() => {
+                (Some(k), Some(t)) if k.as_ref() == t.key.as_str() => {
                     over.next();
-                    held.take().map(Ok)
+                    held.take().map(|c| Ok((c.key, None)))
                 }
-                (Some(k), t) if t.as_ref().is_none_or(|t| k.as_ref() < t.as_str()) => {
-                    over.next().map(|k| Ok(k.to_string()))
+                (Some(k), t) if t.as_ref().is_none_or(|t| k.as_ref() < t.key.as_str()) => {
+                    over.next().map(|k| Ok((k.to_string(), None)))
                 }
-                _ => held.take().map(Ok),
+                _ => held.take().map(|c| Ok((c.key.clone(), Some(c)))),
             }
         });
         let it = keys.filter_map(move |key| {
-            let r = key.and_then(|key| {
-                let (before, after) = (self.val(a, &key)?, self.val(b, &key)?);
+            let r = key.and_then(|(key, tree)| {
+                // the tree's values stand unless an overlay holds the key (one may hold it without differing)
+                let (before, after) = match tree {
+                    Some(c) if !a.over.contains_key(key.as_str()) && !b.over.contains_key(key.as_str()) => {
+                        (c.before, c.after)
+                    }
+                    _ => (self.val(a, &key)?, self.val(b, &key)?),
+                };
                 Ok((before != after).then_some(Change { key, before, after }))
             });
             r.transpose()
@@ -4364,6 +4534,27 @@ impl Core {
         self.branch(b).ok()?.recorder()
     }
 
+    /// Transaction world `b` (`_tx_*`) is SERIALIZABLE: from now what is read through it goes in a read set of its
+    /// own, and on to its world's if that one checks its reads, and its commit is refused (40001) when a transaction
+    /// that committed since it began changed any of that. Called before its first query; a second call does nothing.
+    pub(crate) fn read_serializably(&self, b: &str) -> Result<()> {
+        let br = self.branch(b)?;
+        let mut reads = br.reads.write().unwrap();
+        if br.serializable.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let world = reads.take();
+        *reads = Some(Arc::new(Mutex::new(stale::ReadSet::serializable(world))));
+        let from = {
+            let mut s = self.serial.lock().unwrap();
+            let from = s.next;
+            *s.open.entry(from).or_default() += 1;
+            from
+        };
+        *br.serial_open.lock().unwrap() = Some(SerialOpen { serial: self.serial.clone(), from });
+        Ok(())
+    }
+
     /// What world `b` (one that checks its reads: see `stale`) read that changed since its fork, without merging or
     /// changing anything: `CHECK READS`. An agent runs it between steps, to re-read and decide again before writing on
     /// facts that are gone, instead of finding out at its merge; the world's own view stays as it was (no rebase:
@@ -4634,6 +4825,146 @@ impl Core {
         Ok(out)
     }
 
+    /// The versions of row `k` that world `b` holds or held, as far back as the retained log reaches (see `retention`),
+    /// oldest first: each with the time, the world it was written in, the actor that wrote it and the row as written
+    /// (`None`: deleted), shown as `get` shows rows. A world holds what it was forked with, what it writes itself, and
+    /// what a merge brought into it: a version written in another world counts only once a merge carried it into
+    /// `b`'s line, so a world never merged, and a transaction rolled back, shows nothing (a transaction's committed
+    /// writes show as its world's). A merge that settled the row another way (its parent's side, or a value of its
+    /// own) brings that instead. Bulk loads and rebases aren't followed.
+    // ponytail: reads the whole retained log per call, like `history`
+    pub fn key_history(&self, b: &str, k: &str) -> Result<Vec<KeyVersion>> {
+        not_tx(b)?;
+        let Some(log) = &self.log else {
+            return Err(no_history("an in-memory database keeps no history".into()));
+        };
+        let now = self.view(b)?; // the schemas packed rows are shown with
+        let b = self.world(b)?.name; // by ID too: the log names worlds
+        let b = b.as_str();
+        let k = self.typed(&now.s, k)?.into_owned();
+        let table = k.split('/').next().unwrap_or_default().to_string();
+        let hist = disk::history(&log.dir)?;
+        let Some((seg, cut, path)) = hist.first() else { return Ok(vec![]) };
+        let (_, _, man) = disk::read_manifest_at(path, log.crypt.as_deref())?
+            .ok_or_else(|| no_history("history is missing".into()))?;
+        let mut parents: HashMap<String, Option<String>> = man.into_iter().map(|m| (m.name, m.parent)).collect();
+        // every version seen, and per world the versions it holds, in the order they came
+        let mut versions: Vec<(u64, String, String, Option<String>)> = vec![];
+        let mut held: HashMap<String, Vec<usize>> = HashMap::new();
+        // a merge of `from` into `into` that set the row: what `from` holds comes too; `settled` is how the merge
+        // settled the row when it did (0 the target's side, 1 the merged world's, 2 this value)
+        let carry = |held: &mut HashMap<String, Vec<usize>>,
+                     versions: &mut Vec<(u64, String, String, Option<String>)>,
+                     from: &str,
+                     into: &str,
+                     settled: Option<(u8, Option<String>)>,
+                     at: u64,
+                     who: &str| {
+            match settled {
+                Some((0, _)) => {}
+                // the merge set its own value: only that reaches the target, never what the merged world had
+                Some((2, v)) => {
+                    versions.push((at, into.to_string(), who.to_string(), v));
+                    held.entry(into.to_string()).or_default().push(versions.len() - 1);
+                }
+                _ => {
+                    let theirs = held.get(from).cloned().unwrap_or_default();
+                    let mine = held.entry(into.to_string()).or_default();
+                    for i in theirs {
+                        if !mine.contains(&i) {
+                            mine.push(i);
+                        }
+                    }
+                }
+            }
+        };
+        let (mut at, mut who) = (*cut, String::new());
+        self.flush_log(log);
+        disk::read_log(&log.dir, log.crypt.as_deref(), *seg, |_, op| {
+            match op {
+                Op::Clock(c) => at = c,
+                Op::Actor(a) => who = a,
+                Op::Write(w, rows) => {
+                    if let Some((_, v)) = rows.into_iter().rev().find(|(key, _)| *key == k) {
+                        // a transaction's write is its world's (it shows only if the transaction commits)
+                        let mut of = w.clone();
+                        while of.starts_with("_tx_")
+                            && let Some(Some(p)) = parents.get(&of)
+                        {
+                            of = p.clone();
+                        }
+                        versions.push((at, of, who.clone(), v));
+                        held.entry(w).or_default().push(versions.len() - 1);
+                    }
+                }
+                Op::Fork(from, name) | Op::World(from, name, ..) => {
+                    let inherited = held.get(&from).cloned().unwrap_or_default();
+                    held.insert(name.clone(), inherited);
+                    parents.insert(name, (!from.is_empty()).then_some(from));
+                }
+                Op::Merge(w, ..) => {
+                    if let Some(Some(p)) = parents.remove(&w) {
+                        carry(&mut held, &mut versions, &w, &p, None, at, &who);
+                    }
+                    held.remove(&w);
+                }
+                Op::MergeWith(w, _, _, rows) => {
+                    let settled = rows.into_iter().find(|(key, ..)| *key == k).map(|(_, how, v)| (how, v));
+                    if let Some(Some(p)) = parents.remove(&w) {
+                        carry(&mut held, &mut versions, &w, &p, settled, at, &who);
+                    }
+                    held.remove(&w);
+                }
+                Op::MergeSome { branch: w, into, tables, keys, rows, .. } => {
+                    let into = if into.is_empty() { parents.get(&w).cloned().flatten() } else { Some(into) };
+                    let all = tables.is_empty() && keys.is_empty();
+                    if let Some(into) = into
+                        && (all || tables.contains(&table) || keys.contains(&k))
+                    {
+                        let settled = rows.into_iter().find(|(key, ..)| *key == k).map(|(_, how, v)| (how, v));
+                        carry(&mut held, &mut versions, &w, &into, settled, at, &who);
+                    }
+                }
+                Op::Applied(a) => {
+                    let a = *a;
+                    // the rows the merge set in its target: the row's version there, if it set it
+                    let set = a.rows.into_iter().find(|(key, _)| *key == k).map(|(_, v)| v);
+                    match a.kind {
+                        disk::AppliedKind::Rebase => {}
+                        kind => {
+                            if let Some(v) = set {
+                                let theirs = held.get(&a.source).and_then(|h| h.last()).map(|&i| &versions[i].3);
+                                // as the merged world had it: its versions come; otherwise the merge settled it
+                                let settled = if theirs == Some(&v) { None } else { Some((2, v)) };
+                                carry(&mut held, &mut versions, &a.source, &a.target, settled, at, &who);
+                            }
+                            if kind == disk::AppliedKind::Whole {
+                                parents.remove(&a.source);
+                                held.remove(&a.source);
+                            }
+                        }
+                    }
+                }
+                Op::Discard(w) => {
+                    parents.remove(&w);
+                    held.remove(&w);
+                }
+                _ => {}
+            }
+            true
+        })?;
+        let mut mine: Vec<usize> = held.remove(b).unwrap_or_default();
+        mine.sort_by_key(|&i| (versions[i].0, i)); // a batch of writes is logged after records from later
+        let mut schemas = HashMap::new();
+        mine.into_iter()
+            .map(|i| {
+                let (at, world, actor, v) = versions[i].clone();
+                let value = v.map(|v| self.show(&now.s, &k, Val::from(v), &mut schemas)).transpose()?;
+                Ok(KeyVersion { at, world, actor, value })
+            })
+            .collect()
+    }
+
     /// Undoes the latest merge of world `child` (within the history window): puts back, in the
     /// world it merged into, every row the merge changed, as an ordinary write. Rows changed since
     /// the merge are left alone with `skip_changed`; otherwise their names come back as an error
@@ -4836,7 +5167,7 @@ impl Core {
             let mut put = with_owned(&put);
             let keys: Vec<String> = put.keys().cloned().collect();
             let mut next = state(&put);
-            for (k, val) in sql::reindex(&View { s: next.clone(), ..v.clone() }, v, &keys).map_err(undone)? {
+            for (k, val) in sql::reindex(&View { s: next.clone(), ..v.clone() }, v, &keys, b).map_err(undone)? {
                 next.set(&k, val.clone());
                 put.insert(k, val);
             }
@@ -5158,6 +5489,12 @@ impl Core {
             ("disk_limit_bytes", self.folder.limit),
             // when a client's last statement or operation ran (ms since 1970; 0: none since opening)
             ("last_statement_unix_ms", m.last_op_ms()),
+            // the background scrub's last finished run (see `scrub`): when (ms since 1970; 0: none), the bad pages
+            // and log records it found, the pages it read; and 1 while one runs
+            ("scrub_last_run", m.scrub_last_ms.load(Ordering::Relaxed)),
+            ("scrub_errors", m.scrub_errors.load(Ordering::Relaxed)),
+            ("scrub_pages", m.scrub_pages.load(Ordering::Relaxed)),
+            ("scrub_running", m.scrub_running.load(Ordering::Relaxed)),
         ];
         if let Some(p) = &self.pages {
             out.extend(p.cache_stats()); // cache_bytes (now), cache_hits, cache_misses
@@ -5193,8 +5530,18 @@ impl Core {
     /// goes in the world's read set when it checks its reads (see `stale`), as a SQL read of the row does.
     pub fn get(&self, b: &str, k: &str) -> Result<Option<Val>> {
         let v = self.view_tx(b)?;
-        let k = self.typed(&v.s, k)?;
-        v.get(&k)?.map(|x| self.show(&v.s, &k, x, &mut HashMap::new())).transpose()
+        // the table's schema is read once, for the key and for showing the row (see `typed` and `show`)
+        let mut schemas = HashMap::new();
+        let k = match k.split_once('/') {
+            Some((t, id)) if id.is_empty() || id.parse::<i64>().is_ok() || sql::may_be_encoded(id) => {
+                let schema = self.val(&v.s, &format!("{}/{t}", sql::SCHEMAS))?;
+                let key = sql::typed_key(schema.as_ref(), k);
+                schemas.insert(t.to_string(), schema);
+                key
+            }
+            _ => std::borrow::Cow::Borrowed(k),
+        };
+        v.get(&k)?.map(|x| self.show(&v.s, &k, x, &mut schemas)).transpose()
     }
 
     /// A row key as people type it (`orders/5`) as its table stores it (see `sql::typed_key`).
@@ -5579,7 +5926,7 @@ impl Core {
             if m.contains_key(name) {
                 return Err(Error::Exists(name.into()));
             }
-            if most > 0 && m.keys().filter(|n| *n != MAIN && !n.starts_with("_tx_")).count() as u64 >= most {
+            if most > 0 && m.worlds() as u64 >= most {
                 return Err(max_worlds(most));
             }
             let born = self.forks.fetch_add(1, Ordering::Relaxed);
@@ -5626,17 +5973,11 @@ impl Core {
             if let Some((name, _)) = worlds.iter().find(|(n, _)| m.contains_key(n)) {
                 return Err(Error::Exists(name.clone()));
             }
-            if most > 0
-                && m.keys().filter(|n| *n != MAIN && !n.starts_with("_tx_")).count() as u64 + worlds.len() as u64 > most
-            {
+            if most > 0 && m.worlds() as u64 + worlds.len() as u64 > most {
                 return Err(max_worlds(most));
             }
             let depth = m.get(from).map_or(0, |e| e.depth);
-            self.fork_room(from, depth, || {
-                (m.iter().filter(|(n, e)| e.parent.as_deref() == Some(from) && !n.starts_with("_tx_")).count()
-                    + worlds.len())
-                .saturating_sub(1)
-            })?;
+            self.fork_room(from, depth, || (m.world_kids(from) + worlds.len()).saturating_sub(1))?;
             self.flush_batch_in(&mut g, &mut batch); // the forks start from them
             let mut pos = 0;
             for ((name, info), rec) in worlds.into_iter().zip(recs) {
@@ -5725,15 +6066,12 @@ impl Core {
             if m.contains_key(name) {
                 return Err(Error::Exists(name.into()));
             }
-            // ponytail: counts every world per fork while max_worlds is set; keep a count if 100k+ worlds
-            if most > 0 && m.keys().filter(|n| *n != MAIN && !n.starts_with("_tx_")).count() as u64 >= most {
+            if most > 0 && m.worlds() as u64 >= most {
                 return Err(max_worlds(most));
             }
             if !name.starts_with("_tx_") {
                 let depth = m.get(from).map_or(0, |e| e.depth);
-                self.fork_room(from, depth, || {
-                    m.iter().filter(|(n, e)| e.parent.as_deref() == Some(from) && !n.starts_with("_tx_")).count()
-                })?;
+                self.fork_room(from, depth, || m.world_kids(from))?;
             }
             src.active.store(self.now(), Ordering::Relaxed);
             self.flush_batch_in(&mut g, &mut batch); // the fork starts from them
@@ -6149,11 +6487,13 @@ impl Core {
         let longs: Vec<_> = sides.iter().map(|x| lock(&x.long)).collect();
         // a transaction too big to merge row by row is first brought up to what its world committed since it last was,
         // as a READ COMMITTED statement is (see `rebase_tx`), so that its own state is the merge's result (see
-        // `merge_published`); a row both changed is left to the merge, which refuses it as before
+        // `merge_published`); a row both changed is left to the merge, which refuses it as before. Not a SERIALIZABLE
+        // one: its reads are checked against what it began on, so it merges row by row (see `read_serializably`)
         if b.starts_with("_tx_")
             && whole
             && parent.as_ref().is_some_and(|(p, _)| !p.starts_with("_tx_"))
             && let Ok(br) = self.branch(b)
+            && !br.serializable.load(Ordering::Relaxed)
             && big_tx(&br.base(), &br.snapshot())
         {
             let _ = self.rebase_tx(b);
@@ -6204,6 +6544,214 @@ impl Core {
             self.partly_merged(b)?; // a queued world, partly approved: its entry says so
         }
         Ok((n, kept))
+    }
+
+    /// Merges the forks of a transaction that went into several worlds (SWITCH WORLD inside it), each into its own
+    /// world, as one commit: all of them or none. Each is a whole merge of a transaction's fork (`_tx_…`) into the
+    /// world it forked from, judged as `merge_with` judges it, no two into the same world. The forks' and their
+    /// worlds' long locks are taken first, latest forked first as every merge takes them, so no other write or commit
+    /// reaches those worlds until it is done; then every merge is worked out and checked, and only once all of them
+    /// pass are they published, under one hold of the worlds' writer locks and states, the log and the map. Their
+    /// records go in the log back to back, after one that marks each fork with the others (`TX_GROUP`), so replay
+    /// applies every one of them or, when the log ends part way through them (a crash), none (see `Core::replay`).
+    /// A refusal of any merges nothing and leaves every fork as it was. The merge into main, when one is, is checked
+    /// last: into the main of a folder attached to Postgres it is written there as it is checked. Returns the rows
+    /// each merge applied, in the order given.
+    pub fn merge_all(&self, forks: &[(String, MergeOptions)]) -> Result<Vec<usize>> {
+        if let [(b, o)] = forks {
+            return Ok(vec![self.merge_with(b, o)?]);
+        }
+        let _t = self.metrics.time(metrics::Op::Commit);
+        self.guard_shipping()?;
+        // (place in `forks`, fork, its options, the world it goes into, the fork's branch, the world's)
+        type Todo<'a> = (usize, &'a str, &'a MergeOptions, String, Arc<Branch>, Arc<Branch>);
+        let mut todo: Vec<Todo<'_>> = vec![];
+        {
+            let m = self.branches.read().unwrap();
+            for (i, (b, o)) in forks.iter().enumerate() {
+                let e = m.get(b.as_str()).ok_or_else(|| Error::NoBranch(b.clone()))?;
+                let p = e.parent.clone().ok_or(Error::IsMain)?;
+                let whole =
+                    o.into.is_none() && o.only_tables.is_empty() && o.only_keys.is_empty() && o.operation.is_none();
+                if !b.starts_with("_tx_") || p.starts_with("_tx_") || !whole || todo.iter().any(|t| t.3 == p) {
+                    return Err(Error::Constraint {
+                        code: "0A000",
+                        message: format!(
+                            "{b} can't be merged with the others as one commit: only transactions' forks merge so, \
+                             whole, each into a world of its own"
+                        ),
+                    });
+                }
+                let pe = m.get(&p).ok_or_else(|| Error::NoBranch(p.clone()))?;
+                todo.push((i, b.as_str(), o, p, e.br.clone(), pe.br.clone()));
+            }
+        }
+        todo.sort_by_key(|t| t.3 == MAIN); // (stable: the others as given)
+        let mut brought = vec![];
+        for (_, b, _, p, _, pbr) in &todo {
+            let n = self.changed(b)?;
+            if let Some(q) = self.quota(p)? {
+                q.check(p, pbr.changed.load(Ordering::Relaxed), n)?;
+            }
+            self.merge_alive(b, Some(p.as_str()))?; // nothing from or into a world whose time is up
+            brought.push(n);
+        }
+        // every fork and world, latest forked first: the order merges and rebases take their locks in
+        let mut sides: Vec<Arc<Branch>> = todo.iter().flat_map(|t| [t.4.clone(), t.5.clone()]).collect();
+        sides.sort_by_key(|x| std::cmp::Reverse(x.born));
+        sides.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let longs: Vec<_> = sides.iter().map(|x| lock(&x.long)).collect();
+        // a transaction too big to merge row by row is first brought up to its world, as `merge_once` does
+        // (not a SERIALIZABLE one's: brought up to its world, its fork point would hide what changed under its reads)
+        for (_, b, _, _, br, _) in &todo {
+            if !br.serializable.load(Ordering::Relaxed) && big_tx(&br.base(), &br.snapshot()) {
+                let _ = self.rebase_tx(b);
+            }
+        }
+        outbox::LANDED.take();
+        let names: Vec<String> = todo.iter().map(|t| t.1.to_string()).collect();
+        GROUP.with(|g| *g.borrow_mut() = Some((names.clone(), vec![])));
+        let mut done: Vec<(usize, usize, Vec<(String, String)>)> = vec![];
+        let mut refused: Option<(String, Result<Merged>)> = None;
+        let published = {
+            let _g = self.gate();
+            for (i, b, o, ..) in &todo {
+                match self.merge_locked(b, o, &settles(o), Mode::Merge) {
+                    Ok(Merged::Done(n, _, notes, _)) => done.push((*i, n, notes)),
+                    Ok(Merged::Plan(..)) => unreachable!("only a dry run plans"),
+                    out => {
+                        refused = Some((b.to_string(), out));
+                        break;
+                    }
+                }
+            }
+            let pending = GROUP.with(|g| g.borrow_mut().take()).map(|(_, p)| p).unwrap_or_default();
+            let out = match (&refused, pending.len() == todo.len()) {
+                (None, true) => self.publish_all(&todo, &sides, &names, pending),
+                (None, false) => Err((
+                    Error::Io(io::Error::other("a commit of several worlds published some of them alone")),
+                    pending,
+                )),
+                (Some(_), _) => Err((Error::Conflicts(vec![]), pending)), // (the refusal itself is said below)
+            };
+            // refused: every fork as it was, open, its locked rows its own again
+            out.map_err(|(e, pending)| {
+                for p in pending {
+                    if let Ok(br) = self.branch(&p.b) {
+                        *lock(&br.writer) = false;
+                        if !p.locked.is_empty() {
+                            *lock(&br.locked) = p.locked;
+                        }
+                    }
+                }
+                e
+            })
+        };
+        drop(longs);
+        if let Some((b, out)) = refused {
+            let e = match out {
+                Ok(Merged::Review(p, reasons, person, version)) => {
+                    self.ask_review(&b, &p, &reasons, &person, version)?;
+                    agents::needs_review(&b, &p, &reasons)
+                }
+                Err(e) => e,
+                Ok(_) => unreachable!("a merge that went through isn't a refusal"),
+            };
+            let slowed = self.note_refusal(&b, &e);
+            attach::after_failed(self); // a conflict with Postgres: main takes its rows
+            return Err(slowed.unwrap_or(e));
+        }
+        let pos = published?;
+        let mut durable = false;
+        for ((_, _, _, p, _, pbr), n) in todo.iter().zip(&brought) {
+            durable |= p == MAIN || durable::is_durable(pbr);
+            self.touch(p); // where the rows went
+            pbr.changed.fetch_add(*n, Ordering::Relaxed);
+        }
+        self.after(pos, durable);
+        attach::after_merge(self);
+        self.keep_landed();
+        let mut rows = vec![0; forks.len()];
+        for (i, n, notes) in done {
+            rows[i] = n;
+            sql::deliver(self, MAIN, 0, &notes); // effects brought into main: their NOTIFYs, as the rows are there
+        }
+        Ok(rows)
+    }
+
+    /// The publish step of `merge_all`, once every merge passed: each world takes its merge's result, every fork goes,
+    /// and all of it is logged back to back, under the forks' and worlds' writer locks (`sides`, in the order merges
+    /// take them), the worlds' states, the log and the map, as `retire` takes them. Returns the log position to sync
+    /// to; refused (with the merges, untouched) only when a fork has a fork of its own.
+    #[allow(clippy::type_complexity)]
+    fn publish_all(
+        &self,
+        todo: &[(usize, &str, &MergeOptions, String, Arc<Branch>, Arc<Branch>)],
+        sides: &[Arc<Branch>],
+        names: &[String],
+        pending: Vec<Pending>,
+    ) -> std::result::Result<u64, (Error, Vec<Pending>)> {
+        let writers: Vec<_> = sides.iter().map(|x| lock(&x.writer)).collect();
+        for x in sides {
+            self.flush_batch(x); // their writes before the merges, which replay does on them
+        }
+        let mut worlds: Vec<&Arc<Branch>> = todo.iter().map(|t| &t.5).collect();
+        worlds.sort_by_key(|x| std::cmp::Reverse(x.born));
+        let mut snaps: Vec<_> = worlds.iter().map(|x| x.snap.write().unwrap()).collect();
+        let mut g = self.log.as_ref().map(|l| l.lock());
+        let mut m = self.branches.write().unwrap();
+        if let Some(t) = todo.iter().find(|t| m.get(t.1).is_none_or(|e| e.kids > 0)) {
+            return Err((Error::HasChildren(t.1.into()), pending));
+        }
+        // each fork marked with the others first: replay holds their merges back until it has read them all
+        let group = serde_json::json!(names);
+        let mut recs: Vec<Vec<u8>> = vec![];
+        for t in todo {
+            let mut info = t.4.info.write().unwrap();
+            info.meta.insert(TX_GROUP.into(), group.clone());
+            let text = serde_json::Value::Object(info.meta.clone()).to_string();
+            recs.extend(self.record(|| Op::Meta(t.1, text.as_str())));
+        }
+        let (mut borns, mut kept, mut gone) = (vec![], vec![], vec![]);
+        for p in pending {
+            let Some(t) = todo.iter().find(|t| t.1 == p.b) else { continue };
+            let Some(at) = worlds.iter().position(|x| Arc::ptr_eq(x, &t.5)) else { continue };
+            *snaps[at] = p.next;
+            t.5.stamp.store(stamp(), Ordering::Relaxed);
+            // a fork that changed anything moves its world to a new version, as `retire` does
+            if t.4.version.load(Ordering::Relaxed) > 0 {
+                t.5.version.fetch_add(1, Ordering::Relaxed);
+            }
+            let clock = match p.locked.is_empty() {
+                true => 0,
+                false => self.lock_clock.fetch_add(1, Ordering::SeqCst) + 1,
+            };
+            if let Some(e) = m.take(&p.b) {
+                borns.push(e.br.born);
+            }
+            self.row_locks.lock().unwrap().remove(&p.b); // what was locked in it goes with it
+            recs.extend(p.rec);
+            kept.push((t.3.clone(), t.5.clone(), p.locked, clock));
+            gone.push((p.b, t.3.clone()));
+        }
+        let pos = match (&self.log, g.as_mut()) {
+            (Some(log), Some(g)) if !recs.is_empty() => log.append_all(g, &recs),
+            _ => 0,
+        };
+        drop(m);
+        drop(g);
+        drop(snaps);
+        for (name, parent, locked, clock) in kept {
+            if !locked.is_empty() {
+                self.keep_locks(&name, &parent, locked, clock);
+            }
+        }
+        drop(writers);
+        self.forget(&borns);
+        for (b, p) in gone {
+            sql::merged_world_types(self, &b, Some(p.as_str()));
+        }
+        Ok(pos)
     }
 
     /// What `merge_with(b, o)` would do, row by row, without doing it: conflicts are listed, not
@@ -6674,6 +7222,7 @@ impl Core {
             && picks.is_empty()
             && !(name == MAIN && self.attached.is_some() && !RECOVERING.get()) // (main's guard below refuses it)
             && big_tx(&base_state, &ours_state)
+            && !child.serializable.load(Ordering::Relaxed) // (its reads are checked below, row by row)
             && lock(&child.locked).is_empty()
         {
             let theirs_state = parent.snapshot();
@@ -6685,7 +7234,7 @@ impl Core {
             let rebased = child.rebased.load(Ordering::Relaxed);
             if seen
                 && let Some(next) =
-                    self.merge_published(&base_state, &ours_state, &theirs_state, parent.born, rebased)?
+                    self.merge_published(&base_state, &ours_state, &theirs_state, parent.born, rebased, b)?
             {
                 let notes = if name == MAIN { self.landed(&theirs_state, &next)? } else { vec![] };
                 let rec = self.record(|| Op::Merge(b.to_string(), how, expected));
@@ -6745,7 +7294,14 @@ impl Core {
         }
         // a world that checks its reads: what it read must be as it was when it forked (see `stale`)
         // (replaying the log: a merge that happened passed then, and earlier reads aren't known now)
-        let read_set = if b.starts_with("_tx_") || self.replaying() { None } else { child.recorder() };
+        // (a transaction's reads are its world's, but for a SERIALIZABLE one's own: see `read_serializably`)
+        let read_set = match () {
+            _ if self.replaying() => None,
+            _ if b.starts_with("_tx_") => {
+                child.serializable.load(Ordering::Relaxed).then(|| child.recorder()).flatten()
+            }
+            _ => child.recorder(),
+        };
         // a world that keeps what it reads only to tell whether it read text outsiders write (see `stale::WATCH_READS`)
         // isn't held for its reads changing: only one that checks them is
         let checks_reads = b.starts_with("_tx_") || child.info.read().unwrap().meta.contains_key(stale::CHECK_READS);
@@ -6771,9 +7327,9 @@ impl Core {
         // (replaying the log, or applying a merge the attached source committed before a crash: judged when it happened)
         let recorded_as = RECORDED.get();
         let recorded = recorded_as.is_some();
-        let policy = match tx || rebase || self.replaying() || recorded {
-            true => None, // a rebase changes only the world: its merge is judged when it merges
-            false => self.acting_policy()?,
+        let (policy, also) = match tx || rebase || self.replaying() || recorded {
+            true => (None, None), // a rebase changes only the world: its merge is judged when it merges
+            false => self.world_policies(b)?,
         };
         // a folder attached to Postgres: an agent's merge into main, which writes there, goes to a person unless the
         // agent has a merge policy of its own to judge it
@@ -6796,8 +7352,11 @@ impl Core {
             true => None,
             false => child.info.read().unwrap().meta.get(scope::SCOPE).cloned(),
         };
-        let columns_reviewed = policy.as_ref().is_some_and(|p| !p.review_columns.is_empty() || p.max_nulled.is_some());
+        let columns_reviewed =
+            policy.iter().chain(also.iter()).any(|p| !p.review_columns.is_empty() || p.max_nulled.is_some());
         // resolve: the three-way result, which nothing here has judged yet
+        // what it changes, kept for the SERIALIZABLE transactions open meanwhile (see `Serial`)
+        let serial_diff = (tx && child.serial_open.lock().unwrap().is_some()).then(|| diff.clone());
         let Resolved {
             mut apply,
             mut conflicts,
@@ -6911,10 +7470,14 @@ impl Core {
         let mut broken = vec![];
         // those of them only a person may approve the merge past, not its policy's reviewer (see `person_only`)
         let mut person: Vec<String> = vec![];
-        if let Some(p) = &policy {
+        // the world's policy, and the merging agent's own when the world keeps to another: every rule of both holds,
+        // the second's reasons naming it
+        for (second, p) in policy.iter().chain(also.iter()).enumerate().map(|(i, p)| (i > 0, p)) {
             // the rows the merge would change in the parent: not those settled as the parent has them
             let mut judged: Vec<agents::Broke> = p.judged(&apply, overwrote);
-            judged.extend(strayed.iter().map(|r| ("scope", format!("{r}, outside its declared scope"))));
+            if !second {
+                judged.extend(strayed.iter().map(|r| ("scope", format!("{r}, outside its declared scope"))));
+            }
             judged.extend(p.column_reviews(&merge_rows).map(|r| ("review_columns", r)));
             // the conditions each row it changes must keep, on the row as the parent has it now and as it leaves it
             if !p.row_rules.is_empty() {
@@ -7005,8 +7568,15 @@ impl Core {
             }
             // an approved proposal's merge: what the approval covers is lifted (see `proposals`)
             judged.retain(|(rule, _)| !lifted(p, rule));
-            person = p.for_a_person(&judged);
-            broken = judged.into_iter().map(|(_, why)| why).collect();
+            let named = |why: String| if second { format!("{why} (merge policy {})", p.name) } else { why };
+            // (the merging agent's policy has another reviewer: the world's may not approve past its rules, so what
+            // they hold goes to a person)
+            let to_person = match second && policy.as_ref().is_some_and(|w| w.reviewer != p.reviewer) {
+                true => judged.iter().map(|(_, why)| why.clone()).collect(),
+                false => p.for_a_person(&judged),
+            };
+            person.extend(to_person.into_iter().map(&named));
+            broken.extend(judged.into_iter().map(|(_, why)| named(why)));
         }
         // a merge its policy sends to a person is queued even if it couldn't merge as it is: with
         // the merge checks it breaks too when there's a result to check them on (see below)
@@ -7055,6 +7625,7 @@ impl Core {
                 [&base_state, &ours_state, &theirs_state],
                 parent.born,
                 next,
+                b,
             )?;
             p.version = actual;
             p.target = target_now;
@@ -7070,7 +7641,7 @@ impl Core {
             if let Some(set) = stale_set {
                 broken.extend(self.stale_reasons(set, &name, &base_state, &theirs_state, &wrote)?);
             }
-            if let Some(p) = policy.as_ref().filter(|p| p.review_every && !tx && !rebase)
+            if let Some(p) = policy.iter().chain(also.iter()).find(|p| p.review_every).filter(|_| !tx && !rebase)
                 && broken.is_empty()
             {
                 broken.push(format!("goes to {} first (review_every)", p.reviewer.as_deref().unwrap_or("a person")));
@@ -7218,15 +7789,19 @@ impl Core {
                 Some(p) => Some(p.clone()),
                 None => held.and_then(|h| self.policy(&h).ok()),
             };
-            p.filter(|p| {
-                p.all_rows_per_hour.is_some() || p.all_deletes_per_hour.is_some() || p.all_effects_per_hour.is_some()
-            })
-            .map(|p| {
-                let (rows, deletes, effects) = agents::counts(&apply);
-                (tally::policy_key(&p.name), rows, deletes, effects)
-            })
+            // (and the merging agent's own policy's count, when the world keeps to another)
+            p.into_iter()
+                .chain(also.clone())
+                .filter(|p| {
+                    p.all_rows_per_hour.is_some() || p.all_deletes_per_hour.is_some() || p.all_effects_per_hour.is_some()
+                })
+                .map(|p| {
+                    let (rows, deletes, effects) = agents::counts(&apply);
+                    (tally::policy_key(&p.name), rows, deletes, effects)
+                })
+                .collect::<Vec<_>>()
         } else {
-            None
+            vec![]
         };
         // the rows it writes into main, tainted when its world read text outsiders write or tainted rows (judged by
         // its policy, or the one that held it: see `tally::Taint`); and those it deletes, or a person's own merge
@@ -7284,7 +7859,7 @@ impl Core {
         }
         let before = View { core: self, born: parent.born, s: parent.snapshot(), branch: String::new(), reads: None };
         let after = View { core: self, born: parent.born, s: next.clone(), branch: String::new(), reads: None };
-        let entries = match sql::reindex(&after, &before, &keys) {
+        let entries = match sql::reindex(&after, &before, &keys, b) {
             Ok(entries) => entries,
             Err(e) => {
                 if let Some(r) = review(broken, person) {
@@ -7328,12 +7903,63 @@ impl Core {
         // and the merge checks: queries that must find nothing on the merged result; what they
         // find joins the policy's broken rules
         let failed = if tx || rebase || recorded { vec![] } else { self.failed_checks(&name, &next, &keys)? };
-        let stale = match stale_set {
+        let mut stale = match stale_set {
             Some(set) => self.stale_reasons(set, &name, &base_state, &theirs_state, &wrote)?,
             None => vec![],
         };
+        // and what SERIALIZABLE transactions committed into it since this one began (`Serial`): a row they changed
+        // and changed back reads the same at both ends
+        let from = child.serial_open.lock().unwrap().as_ref().map(|o| o.from);
+        // (one that wrote nothing here but wrote another world: `MergeOptions::serial_read`)
+        let wrote_any = !wrote.is_empty() || o.serial_read;
+        if tx
+            && wrote_any
+            && let (Some(set), Some(from)) = (stale_set, from)
+        {
+            let writes: Vec<Arc<Vec<Change>>> = {
+                let s = self.serial.lock().unwrap();
+                s.log.iter().filter(|(at, w, _)| *at >= from && *w == name).map(|(.., c)| c.clone()).collect()
+            };
+            if !writes.is_empty() {
+                let hit = self.read_any(&set.lock().unwrap(), &theirs_state, &writes, &wrote);
+                if !hit.is_empty() {
+                    let shown: Vec<String> = hit.iter().take(5).map(|k| agents::shown_key(k)).collect();
+                    stale.insert(
+                        0,
+                        format!("read rows another SERIALIZABLE transaction wrote since it began: {}", shown.join(", ")),
+                    );
+                }
+            }
+        }
+        // a SERIALIZABLE transaction that read what a transaction committed since it began changed: as Postgres's
+        // SSI refuses one in a dangerous structure (see `read_serializably`)
+        // (one that wrote nothing read a snapshot every committed transaction before it is in, and none after: it is
+        // serializable as it is, at its snapshot's place in the commit order)
+        if tx
+            && wrote_any
+            && let Some(why) = stale.first()
+        {
+            return Err(Error::Constraint {
+                code: "40001",
+                message: format!(
+                    "could not serialize access due to read/write dependencies among transactions ({why}); the transaction might succeed if retried"
+                ),
+            });
+        }
+        // what it changed, for the SERIALIZABLE transactions open now to be checked against (see `Serial`)
+        if let Some(d) = serial_diff.filter(|d| !d.is_empty() && !dry) {
+            let mut s = self.serial.lock().unwrap();
+            if s.open.values().sum::<usize>() > 1 {
+                let at = s.next;
+                s.next += 1;
+                s.log.push_back((at, name.clone(), Arc::new(d)));
+            }
+        }
+        // (a transaction's own reads are judged above, never held for review)
+        let stale = if tx { vec![] } else { stale };
         broken.extend(failed.iter().chain(&stale).cloned());
-        if let Some(p) = &policy {
+        for (second, p) in policy.iter().chain(also.iter()).enumerate().map(|(i, p)| (i > 0, p)) {
+            let before = broken.len();
             if p.person_needs("checks") {
                 person.extend(failed.iter().cloned());
             }
@@ -7363,7 +7989,15 @@ impl Core {
                     });
                 }
             }
+            // (as above: the world's reviewer may not approve what the merging agent's own policy holds)
+            if second && policy.as_ref().is_some_and(|w| w.reviewer != p.reviewer) {
+                let held: Vec<String> = broken[before..].to_vec();
+                person.extend(held);
+            }
         }
+        // (both policies may send the same reason to a person)
+        let mut once = std::collections::HashSet::new();
+        person.retain(|r| once.insert(r.clone()));
         if let Some(r) = review(broken.clone(), person.clone()) {
             return Ok(r);
         }
@@ -7710,7 +8344,8 @@ impl Core {
                         at = self.lock_clock.fetch_add(1, Ordering::SeqCst) + 1;
                     }
                 })?;
-                if !locked.is_empty() {
+                // (a commit of several worlds keeps them once it publishes them all: see `merge_all`)
+                if let Some(locked) = keep_later(b, locked) {
                     self.keep_locks(name, parent, locked, at);
                 }
                 if head.is_some() {
@@ -7737,6 +8372,7 @@ impl Core {
         theirs: &State,
         born: u64,
         rebased: bool,
+        world: &str,
     ) -> Result<Option<State>> {
         // (a transaction brought up to its world (`rebased`) has the world as its fork point, and its rows still to
         // check on it: its statements before were checked on what the world had then)
@@ -7747,7 +8383,7 @@ impl Core {
         let (before, merged) = (view(theirs), view(ours));
         let mut fixes: Vec<(String, Option<Val>)> = vec![];
         let mut check = |part: &mut Vec<String>| -> Result<()> {
-            let entries = sql::check_published(&merged, &before, part).map_err(|e| Error::Constraint {
+            let entries = sql::check_published(&merged, &before, part, world).map_err(|e| Error::Constraint {
                 code: e.code,
                 message: format!("{}; nothing was merged", e.message),
             })?;
@@ -7819,6 +8455,7 @@ impl Core {
         states: [&State; 3],
         born: u64,
         mut next: State,
+        world: &str,
     ) -> Result<(MergePlan, State)> {
         let mut schemas = [HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()];
         let mut show =
@@ -7829,7 +8466,7 @@ impl Core {
         for ch in apply {
             next.set(&ch.key, relayout(relayouts, &ch.key, ch.after.clone()));
         }
-        let blocked = match sql::reindex(&View { s: next.clone(), ..before.clone() }, &before, &keys) {
+        let blocked = match sql::reindex(&View { s: next.clone(), ..before.clone() }, &before, &keys, world) {
             Err(e) => Some(e.message),
             Ok(entries) => {
                 for (k, v) in entries {
@@ -8654,6 +9291,21 @@ impl Core {
         next: State,
         published: impl FnOnce(),
     ) -> Result<u64> {
+        // one of the commits of several worlds `merge_all` is validating: published with the others, once all passed
+        let kept = GROUP.with(|g| match g.borrow_mut().as_mut() {
+            Some((names, pending)) if names.iter().any(|n| n == b) => {
+                pending.push(Pending { b: b.to_string(), rec, next, locked: Default::default() });
+                None
+            }
+            _ => Some((rec, next)),
+        });
+        let Some((rec, next)) = kept else {
+            if self.branches.read().unwrap().get(b).is_some_and(|e| e.kids > 0) {
+                GROUP.with(|g| g.borrow_mut().as_mut().map(|(_, p)| p.pop()));
+                return Err(Error::HasChildren(b.into()));
+            }
+            return Ok(0);
+        };
         let (pos, born, up) = {
             let mut snap = parent.snap.write().unwrap();
             let mut g = self.log.as_ref().map(|l| l.lock());
@@ -8702,6 +9354,18 @@ pub struct UndoneEffect {
     pub id: String,
     pub channel: String,
     pub state: &'static str,
+}
+
+/// One version of a row (see `Core::key_history`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyVersion {
+    pub at: u64, // ms since 1970
+    /// the world it was written in
+    pub world: String,
+    /// who wrote it: an agent's name, or empty for the database's own users
+    pub actor: String,
+    /// the row as written; None: deleted
+    pub value: Option<Val>,
 }
 
 /// One thing that happened to a world (see `Core::history`).
@@ -8903,6 +9567,45 @@ thread_local! {
     static LOG_LOGICAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests only: resolving a merge while replaying the log panics (see `test_resolve_panics`).
     static RESOLVE_PANICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// While `Core::merge_all` validates a commit of several worlds: the transactions' forks it merges, and what each
+    /// one's merge left to publish (see `retire`), published together once every one of them passed.
+    static GROUP: std::cell::RefCell<Option<(Vec<String>, Vec<Pending>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The metadata key a commit of several worlds puts on each transaction fork it merges, as it logs them: the forks, in
+/// the order they merge. Replay applies their merges together, or none of them (see `Core::replay`).
+const TX_GROUP: &str = "_tx_group";
+
+/// A transaction's merge `merge_all` validated, waiting to be published with the others (see `GROUP`).
+struct Pending {
+    b: String,
+    /// its log record
+    rec: Option<Vec<u8>>,
+    /// the world merged into, as the merge leaves it
+    next: State,
+    /// the rows it locked, kept in that world once it is published (see `keep_locks`)
+    locked: std::collections::BTreeMap<String, u8>,
+}
+
+/// The rows transaction `b`'s commit locked, back to keep now; None when it is one of a commit of several worlds,
+/// which keeps them as it publishes them all (see `merge_all`).
+fn keep_later(
+    b: &str,
+    locked: std::collections::BTreeMap<String, u8>,
+) -> Option<std::collections::BTreeMap<String, u8>> {
+    if locked.is_empty() {
+        return None;
+    }
+    GROUP.with(|g| match g.borrow_mut().as_mut().and_then(|(_, p)| p.iter_mut().rfind(|p| p.b == b)) {
+        Some(p) => {
+            p.locked = locked;
+            None
+        }
+        None => Some(locked),
+    })
 }
 
 /// For tests: this thread's merges, partial merges and rebases are logged as the logical records 0.5.5 wrote

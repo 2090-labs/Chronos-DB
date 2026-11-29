@@ -2,7 +2,7 @@
 # The release's Linux gate: the whole test suite on a Debian or Ubuntu machine, with the reference Postgres 16 (C
 # locale, UTC, pg_trgm, port 5416, as tests/PGDIFF.md), the S3 store against a local S3 server (moto), the doctests, the
 # installer's test and the performance budgets. Writes linux-gate/summary.md (host, commit, each step, every failing
-# test, each marked known or NEW against tests/known_failures.txt) beside each step's log, and exits 1 when a step
+# test, each marked known or NEW against tests/known_failures.txt and tests/known_failures_linux.txt) beside each step's log, and exits 1 when a step
 # fails or a test fails that isn't a known failure.
 #
 #   tools/linux-gate.sh            # the gate: on x86_64 Linux, for a release (RELEASING.md step 3)
@@ -163,8 +163,8 @@ else
         cargo test --release --test subquery_perf -- --ignored --nocapture
 fi
 
-# failing tests, each known (tests/known_failures.txt) or new
-known=$(grep -v '^#' tests/known_failures.txt 2>/dev/null | grep . | tr '\t' ' ' || true)
+# failing tests, each known (tests/known_failures.txt, and on Linux only tests/known_failures_linux.txt) or new
+known=$(cat tests/known_failures.txt tests/known_failures_linux.txt 2>/dev/null | grep -v '^#' | grep . | tr '\t' ' ' || true)
 failed=$(grep -E '^ +(FAIL|SIGABRT|SIGSEGV|SIGKILL|TIMEOUT) \[' "$out/nextest.log" | awk '{print $(NF-1), $NF}' | sort -u || true)
 new=""
 while IFS= read -r t; do
@@ -191,7 +191,7 @@ tally=$(grep -E '^ +Summary \[' "$out/nextest.log" | tail -1 | sed 's/^ *//' || 
     echo
     echo "Tests: ${tally:-no summary line (see nextest.log)}"
     echo
-    echo "## New failures (not in tests/known_failures.txt)"
+    echo "## New failures (not in tests/known_failures.txt or tests/known_failures_linux.txt)"
     echo
     if [ -n "$new" ]; then printf '%s' "$new" | sed 's/^/- `/;s/$/`/'; else echo "None."; fi
     echo

@@ -683,8 +683,9 @@ fn moves_roles_policies_and_grants() {
     let roles = format!("select count(*) from pg_roles where rolname in ('{ada}', '{team}', '{owner}')");
     assert_eq!(cell(&db, &roles), "3");
     assert_eq!(cell(&db, &format!("select count(*) from pg_roles where rolname = '{ada}' and rolcanlogin")), "1");
+    // pg_roles shows '********' for every role, as Postgres's does: whether a password came over is pg_authid's
     assert_eq!(
-        cell(&db, &format!("select count(*) from pg_roles where rolname = '{ada}' and rolpassword is null")),
+        cell(&db, &format!("select count(*) from pg_authid where rolname = '{ada}' and rolpassword is null")),
         "1"
     );
     assert_eq!(cell(&db, &format!("select count(*) where pg_has_role('{ada}', '{team}', 'member')")), "1");

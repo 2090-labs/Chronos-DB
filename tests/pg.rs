@@ -164,6 +164,39 @@ fn a_multi_statement_query_is_one_transaction() {
     assert_eq!(c.query_one("select count(*) from t", &[]).unwrap().get::<_, i64>(0), 4);
 }
 
+/// Postgres's implicit block split (CHRONOS-369): a COMMIT in the middle of one simple Query keeps what came before
+/// it; VACUUM and SAVEPOINT among other statements fail as Postgres fails them there (25001, 25P01), undoing what came
+/// before; a world's statement commits what came before it and runs on its own, the statements after it a block of
+/// their own.
+#[test]
+fn a_multi_statement_query_splits_at_commit_and_worlds() {
+    let (_server, port) = start("implicit-split", None);
+    let mut c = connect(port, "").unwrap();
+    let count = |c: &mut postgres::Client| c.query_one("select count(*) from t", &[]).unwrap().get::<_, i64>(0);
+    c.batch_execute("create table t (id int primary key)").unwrap();
+    let e = c
+        .batch_execute("insert into t values (1); commit; insert into t values (2); insert into t values (1)")
+        .unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::UNIQUE_VIOLATION));
+    assert_eq!(count(&mut c), 1, "1 committed before the COMMIT, 2 undone");
+    let e = c.batch_execute("insert into t values (3); vacuum t").unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::ACTIVE_SQL_TRANSACTION), "{e}");
+    assert!(e.as_db_error().is_some_and(|d| d.message().contains("VACUUM cannot run inside a transaction block")), "{e:?}");
+    let e = c.batch_execute("insert into t values (3); savepoint s").unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION), "{e}");
+    assert_eq!(count(&mut c), 1, "3 undone twice");
+    c.batch_execute("vacuum t").unwrap(); // (alone it runs)
+    let e = c
+        .batch_execute("insert into t values (4); create world w2; insert into t values (5); insert into t values (1)")
+        .unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::UNIQUE_VIOLATION));
+    assert_eq!(count(&mut c), 2, "4 committed before the world's statement, 5 undone");
+    // a block the script begins after a query is the client's, with what came before it
+    c.batch_execute("insert into t values (6); begin; insert into t values (7)").unwrap();
+    c.batch_execute("rollback").unwrap();
+    assert_eq!(count(&mut c), 2, "6 and 7 rolled back together");
+}
+
 #[test]
 fn dates_over_the_wire() {
     let (_server, port) = start("dates", None);
@@ -280,7 +313,9 @@ fn agents_log_in_with_their_token() {
     assert_eq!(e.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
     bot.batch_execute("create world botwork; use world botwork; insert into t values (2, 'two')").unwrap();
     let audit = admin.query("show audit for agent bot", &[]).unwrap();
-    assert!(audit.iter().any(|r| r.get::<_, String>("action") == "write" && r.get::<_, String>("world") == "botwork"));
+    // (the script's insert ran in its implicit transaction, so it is logged as that transaction's commit)
+    assert!(audit.iter().any(|r| ["write", "commit"].contains(&r.get::<_, String>("action").as_str())
+        && r.get::<_, String>("world") == "botwork"));
 }
 
 /// psql's catalog queries (\dt, \l), which the Postgres port answers itself, get the checks every
@@ -1300,7 +1335,7 @@ fn reg_types_over_the_wire() {
     let r = c.query_one(&stmt, &[]).unwrap();
     let oid = |n: u32| Raw(n.to_be_bytes().to_vec());
     let got: Vec<Raw> = (0..9).map(|i| r.get::<_, Raw>(i)).collect();
-    assert_eq!(got, [1259, 23, 11, 10, 597, 551, 13639, 3765, 950].map(oid));
+    assert_eq!(got, [1259, 23, 11, 10, 597, 551, 15106, 3765, 950].map(oid));
     let mine: u32 = r.get(10);
     assert_eq!(r.get::<_, Raw>(9), oid(mine), "a table made here: its own oid");
     let rows = c.simple_query(q).unwrap();
@@ -1732,4 +1767,34 @@ fn a_client_that_stops_reading_lets_its_locks_go() {
     // its transaction rolled back, and the row is free to change
     assert_eq!(admin.query_one("select v from t where id = 1", &[]).unwrap().get::<_, String>(0), "one");
     admin.batch_execute("update t set v = 'free' where id = 1").unwrap();
+}
+
+/// An enum column reaches a driver typed as its enum, as Postgres sends it (CHRONOS-290): RowDescription carries the
+/// enum's own oid, the one `pg_type` has, so the driver looks its labels up instead of reading text.
+#[test]
+fn enum_columns_carry_their_types_oid() {
+    let (_server, port) = start("enum-oid", None);
+    let mut c = connect(port, "").unwrap();
+    c.batch_execute(
+        "create type mood as enum ('sad', 'ok'); create table m (id int primary key, f mood, t text);
+         insert into m values (1, 'ok', 'x')",
+    )
+    .unwrap();
+    let mood = c.query_one("select oid from pg_type where typname = 'mood'", &[]).unwrap().get::<_, u32>(0);
+    let s = c.prepare("select f, t, f::text from m").unwrap();
+    let ty = s.columns()[0].type_();
+    assert_eq!(ty.oid(), mood, "the enum's own oid, not text's 25");
+    assert_eq!(ty.kind(), &postgres::types::Kind::Enum(vec!["sad".into(), "ok".into()]));
+    assert_eq!(s.columns()[1].type_().oid(), 25);
+    assert_eq!(s.columns()[2].type_().oid(), 25, "cast to text, it is text");
+    // its value is the label, in text
+    let rows = c.simple_query("select f from m").unwrap();
+    let got: Vec<&str> = rows
+        .iter()
+        .filter_map(|m| match m {
+            postgres::SimpleQueryMessage::Row(r) => r.get(0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, ["ok"]);
 }

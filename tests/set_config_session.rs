@@ -113,3 +113,40 @@ fn a_role_the_session_user_may_not_become_is_refused_before_any_write() {
     run(&db, &mut s, "SELECT set_config('role', 'other', false)");
     assert_eq!(run(&db, &mut s, "SELECT current_user"), [["other"]]);
 }
+
+/// A set_config() of a setting the session keeps itself is undone with the PL/pgSQL block whose EXCEPTION handler
+/// caught the error after it, and a LOCAL one ends with the call of a function whose SET clause gives that setting, as
+/// in Postgres (TODOS: "A PL/pgSQL `EXCEPTION` block that rolls back keeps its queued set_config()" and "A function's
+/// own `SET` clause doesn't scope a queued set_config() of that setting"). Both were applied once the statement ended.
+#[test]
+fn a_queued_set_config_follows_its_block_and_its_functions_set_clause() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(&db, &mut s, "SET TIME ZONE 'UTC'");
+    run(
+        &db,
+        &mut s,
+        "DO $$ BEGIN BEGIN PERFORM set_config('TimeZone', 'Asia/Tokyo', false); RAISE EXCEPTION 'x'; \
+         EXCEPTION WHEN others THEN NULL; END; END $$",
+    );
+    assert_eq!(run(&db, &mut s, "SHOW TIME ZONE"), [["UTC"]]);
+    // (one the block keeps stays)
+    run(
+        &db,
+        &mut s,
+        "DO $$ BEGIN BEGIN PERFORM set_config('TimeZone', 'Africa/Nairobi', false); \
+         EXCEPTION WHEN others THEN NULL; END; END $$",
+    );
+    assert_eq!(run(&db, &mut s, "SHOW TIME ZONE"), [["Africa/Nairobi"]]);
+    run(
+        &db,
+        &mut s,
+        "CREATE FUNCTION tokyo() RETURNS text LANGUAGE plpgsql SET timezone = 'UTC' AS \
+         $$ BEGIN PERFORM set_config('TimeZone', 'Asia/Tokyo', true); RETURN 'ok'; END $$",
+    );
+    run(&db, &mut s, "SET TIME ZONE 'Europe/Paris'");
+    run(&db, &mut s, "BEGIN");
+    run(&db, &mut s, "SELECT tokyo()");
+    assert_eq!(run(&db, &mut s, "SHOW TIME ZONE"), [["Europe/Paris"]]);
+    run(&db, &mut s, "COMMIT");
+    assert_eq!(run(&db, &mut s, "SHOW TIME ZONE"), [["Europe/Paris"]]);
+}

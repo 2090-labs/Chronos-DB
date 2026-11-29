@@ -82,6 +82,18 @@ impl Core {
         }
     }
 
+    /// World `b`'s metadata whole, keys only the database sets too (its owner, expiry, pin, scope, tenant: `World`'s
+    /// `meta` leaves those out), less what names the old folder's trees and history (its pinned roots and named
+    /// moments), which the new folder hasn't got.
+    fn salvage_meta(&self, b: &str) -> serde_json::Value {
+        let all = self.branches.read().unwrap();
+        let Some(e) = all.get(b) else { return serde_json::Value::Null };
+        let mut meta = e.br.info.read().unwrap().meta.clone();
+        meta.remove(crate::durable::PINS);
+        meta.remove(crate::agents::CHECKPOINTS);
+        serde_json::Value::Object(meta)
+    }
+
     fn salvage_state(&self, s: crate::State) -> (BTreeMap<String, Val>, crate::prolly::Salvaged) {
         let mut tree = match (self.tree(&s), &self.pages) {
             (Some(t), Some(p)) => crate::prolly::salvage(p, t),
@@ -147,6 +159,9 @@ fn copy_worlds(old: &Db, new: &Db) -> io::Result<Salvage> {
     let mut pages = BTreeSet::new();
     // each world's rows as written in the new folder, for its forks to start from
     let mut made: BTreeMap<String, BTreeMap<String, Val>> = BTreeMap::new();
+    // each world's expiry, set once every world's rows are back: one that passed while the database was closed
+    // would refuse the writes that put its rows (and its forks' fork points) back
+    let mut expiries: Vec<(String, serde_json::Value)> = vec![];
     let _back = Recovering::enter(); // rows put back: main's protection lets them through
     new.core.restore_counters(&old.core); // (sequences go on from where they were, not from their start)
     for w in worlds {
@@ -157,7 +172,11 @@ fn copy_worlds(old: &Db, new: &Db) -> io::Result<Salvage> {
         let start = match w.name == MAIN {
             true => BTreeMap::new(),
             false => {
-                if let Err(e) = new.core.restore_fork(&parent, &w.name, w.meta.clone()) {
+                let mut meta = old.core.salvage_meta(&w.name);
+                if let Some(x) = meta.as_object_mut().and_then(|m| m.remove(crate::agents::EXPIRES)) {
+                    expiries.push((w.name.clone(), x));
+                }
+                if let Err(e) = new.core.restore_fork(&parent, &w.name, meta) {
                     report.skipped.push(format!("world {}: {e}", w.name));
                     continue;
                 }
@@ -176,6 +195,14 @@ fn copy_worlds(old: &Db, new: &Db) -> io::Result<Salvage> {
         put(new, &w.name, &start, &rows, &lost).map_err(err)?;
         report.worlds.push(WorldSalvage { world: w.name.clone(), rows: rows.len(), lost });
         made.insert(w.name, rows);
+    }
+    for (w, x) in expiries {
+        new.core
+            .put_meta(&w, |m| {
+                m.insert(crate::agents::EXPIRES.into(), x);
+                Ok(())
+            })
+            .map_err(err)?;
     }
     report.pages_lost = pages.len();
     new.core.checkpoint()?;

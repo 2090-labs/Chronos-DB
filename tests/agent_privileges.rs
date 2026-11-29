@@ -368,3 +368,42 @@ fn privileges_read_by_world() {
     // and the agent's statements agree
     assert_eq!(m.run(&db, "use world mw; select * from orders", &[]).unwrap_err().code, "42501");
 }
+
+/// MCP safe mode (no agent acts, a model does) and a confined session refuse world- and system-level statements at the
+/// front door; a DO block's EXECUTE, or a function's body, may not run them either.
+#[test]
+fn safe_mode_holds_inside_do_blocks_and_functions() {
+    use chronos::sql::{Session, run};
+    let db = chronos::Db::new();
+    run(
+        &db,
+        chronos::MAIN,
+        "create function mk() returns void language plpgsql as $$ begin execute 'create role f superuser'; end $$",
+        &[],
+    )
+    .unwrap();
+    let blocks = [
+        "do $$ begin execute 'create role evil superuser login'; end $$",
+        "do $$ begin execute 'create agent admin2 with (can = ''admin'')'; end $$",
+        "select mk()",
+    ];
+    {
+        let _safe = chronos::fixed_counters();
+        let mut s = Session::new(chronos::MAIN);
+        for sql in blocks {
+            let e = s.run(&db, sql, &[]).expect_err(sql);
+            assert_eq!(e.code, "42501", "{sql}: {}", e.message);
+        }
+    }
+    let mut c = Session::new(chronos::MAIN);
+    c.confined = true;
+    for sql in blocks {
+        let e = c.run(&db, sql, &[]).expect_err(sql);
+        assert_eq!(e.code, "42501", "{sql}: {}", e.message);
+    }
+    let roles = run(&db, chronos::MAIN, "select count(*) from pg_roles where rolname in ('evil', 'f')", &[]).unwrap();
+    assert_eq!(roles[0].rows[0][0].to_text(), "0");
+    assert!(db.agent("admin2").is_err());
+    // outside safe mode the database's own user still may
+    run(&db, chronos::MAIN, "do $$ begin execute 'create role fine'; end $$", &[]).unwrap();
+}

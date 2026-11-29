@@ -297,6 +297,65 @@ fn http_writes_follow_sql_rules() {
     assert!(body.contains("no column \\\"mail\\\""), "{body}");
 }
 
+/// Several statements in one `sql` are one implicit transaction, as a simple Query over the Postgres port is
+/// (CHRONOS-369): a failure undoes what ran before it, a COMMIT in the middle keeps what came before it, and a
+/// statement that can't run in a transaction block (VACUUM) among others is 25001, as in Postgres.
+#[test]
+fn http_sql_statements_are_all_or_nothing() {
+    let (_server, url) = start("all-or-nothing", None);
+    let sql = |q: &str| {
+        let out = Command::new("curl")
+            .args([
+                "-s",
+                "-w",
+                "\n%{http_code}",
+                "-X",
+                "POST",
+                &format!("{url}/v1/sql"),
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                &serde_json::json!({ "sql": q }).to_string(),
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let (body, code) = text.rsplit_once('\n').unwrap();
+        (code.to_string(), serde_json::from_str::<serde_json::Value>(body).unwrap_or_default())
+    };
+    let count = || {
+        let (code, r) = sql("select count(*) as n from t");
+        assert_eq!(code, "200", "{r}");
+        r["results"][0]["rows"][0]["n"].as_i64().unwrap()
+    };
+    // the third fails: the table the first made is gone too
+    let (code, r) = sql("create table t (id int primary key); insert into t values (1); insert into t values (1)");
+    assert_eq!((code.as_str(), r["error"]["code"].as_str()), ("409", Some("23505")), "{r}");
+    let (code, r) = sql("select * from t");
+    assert_eq!((code.as_str(), r["error"]["code"].as_str()), ("404", Some("42P01")), "{r}");
+    let (code, r) = sql("create table t (id int primary key); insert into t values (1)");
+    assert_eq!(code, "200", "{r}");
+    assert_eq!(r["results"].as_array().map(Vec::len), Some(2), "{r}");
+    let (code, r) = sql("insert into t values (2); insert into t values (1)");
+    assert_eq!(code, "409", "{r}");
+    assert_eq!(count(), 1, "2 was undone");
+    // a COMMIT in the middle keeps what came before it
+    let (code, r) = sql("insert into t values (3); commit; insert into t values (4); insert into t values (1)");
+    assert_eq!(code, "409", "{r}");
+    assert_eq!(count(), 2, "3 kept, 4 undone");
+    // VACUUM can't run inside the block: 25001, and what came before it is undone
+    let (code, r) = sql("insert into t values (5); vacuum t");
+    assert_eq!((code.as_str(), r["error"]["code"].as_str()), ("400", Some("25001")), "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("VACUUM cannot run inside a transaction block")), "{r}");
+    assert_eq!(count(), 2);
+    // alone it runs, as in Postgres
+    assert_eq!(sql("vacuum t").0, "200");
+    // its own BEGIN and COMMIT, as it says
+    let (code, r) = sql("begin; insert into t values (6); commit; insert into t values (7)");
+    assert_eq!(code, "200", "{r}");
+    assert_eq!(count(), 4);
+}
+
 /// Without a server token, no header is the database's own user; a token that matches nobody
 /// (a typo, or a disabled agent's) is refused rather than taken as the owner.
 #[test]

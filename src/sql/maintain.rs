@@ -1,7 +1,8 @@
 //! Statements Postgres has for looking after storage and sessions, that a database made of
 //! copy-on-write pages has little or nothing to do for: VACUUM, ANALYZE and REINDEX (no dead rows
 //! to reclaim, indexes always current; VACUUM and ANALYZE record the planner's statistics pg_class
-//! shows, see `opt::stats`), CLUSTER (marks its index, and orders
+//! shows, see `opt::stats`; VACUUM FULL also rewrites the page files holding deleted rows, see
+//! `vacuum_full`), CLUSTER (marks its index, and orders
 //! the rows of a table without a primary key: see `cluster`), DISCARD (resets a session: what
 //! pools send between clients), COMMENT ON (checked, not kept) and LOCK TABLE.
 //!
@@ -646,6 +647,9 @@ pub(super) fn maintain(db: &Db, branch: &str, m: &Maintain) -> Result<Output> {
     if m.verb == Verb::Cluster {
         return cluster(db, branch, m);
     }
+    if m.verb == Verb::Vacuum && m.full {
+        may_vacuum_full()?; // before any table's statistics are recorded
+    }
     // REINDEX (TABLESPACE t): t is there and the role may create there, before anything is looked up (as Postgres's
     // ExecReindex checks it); a catalog's indexes are neither moved nor rebuilt concurrently
     let mut space = None;
@@ -824,7 +828,31 @@ pub(super) fn maintain(db: &Db, branch: &str, m: &Maintain) -> Result<Output> {
         }
         record_stats(db, branch, m, &record)?;
     }
+    if m.verb == Verb::Vacuum && m.full {
+        vacuum_full(db)?;
+    }
     Ok(Output::tag(m.verb.tag()))
+}
+
+/// Pages are shared by every table and world, so VACUUM FULL is the whole database's whatever tables are named, and
+/// only a superuser or a member of the bootstrap superuser's role may run it (an agent needs 'admin', see
+/// `Session::agent_check`).
+fn may_vacuum_full() -> Result<()> {
+    match roles::checked() {
+        Some(w) if !w.has_privs_of(roles::BOOTSTRAP) => Err(roles::denied(
+            "permission denied to run VACUUM FULL",
+            "VACUUM FULL rewrites the whole database's page files: only a superuser or the database's owner may \
+             run it.",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// VACUUM FULL's own work here: the page files are rewritten so no deleted row's bytes are left in them (see
+/// `Core::vacuum_full`). A database in memory has no page files: nothing to do.
+fn vacuum_full(db: &Db) -> Result<()> {
+    db.core.vacuum_full().map_err(|e| SqlError { code: "58030", message: e.to_string(), info: None })?;
+    Ok(())
 }
 
 /// A table VACUUM or ANALYZE records statistics for: its name, whether it is partitioned (and then its

@@ -1,0 +1,21 @@
+// Flyway and Hibernate against Chronos, run by tools/drivers.sh: `gradle flyway`, `gradle hibernate`.
+plugins { id 'java' }
+
+repositories { mavenCentral() }
+
+dependencies {
+    implementation 'org.postgresql:postgresql:42.7.4'
+    implementation 'org.flywaydb:flyway-core:10.21.0'
+    implementation 'org.flywaydb:flyway-database-postgresql:10.21.0'
+    implementation 'org.hibernate.orm:hibernate-core:6.6.4.Final'
+    runtimeOnly 'org.slf4j:slf4j-nop:2.0.16'
+}
+
+def smoke(String name, String main) {
+    tasks.register(name, JavaExec) {
+        classpath = sourceSets.main.runtimeClasspath
+        mainClass = main
+    }
+}
+smoke('flyway', 'smoke.FlywaySmoke')
+smoke('hibernate', 'smoke.HibernateSmoke')

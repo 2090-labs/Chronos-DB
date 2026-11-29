@@ -533,3 +533,89 @@ fn verify_database_reports_existing_violations() {
     assert!(found.iter().any(|r| r.contains("n/2") && r.contains("NOT NULL")), "{found:?}");
     assert_eq!(found.len(), 2, "{found:?}");
 }
+
+/// VACUUM FULL takes deleted rows' bytes out of the page files (CHRONOS-373): cleanup alone leaves a pack that is
+/// still mostly in use as it is, deleted rows and all; after VACUUM FULL no pack file holds them, the rows kept read
+/// as before, and the folder opens again with them.
+#[test]
+fn vacuum_full_takes_deleted_rows_off_disk() {
+    let dir = std::env::temp_dir().join(format!("chronos-vacuum-full-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // (LZ4 keeps the first copy of a string in a page as it is, so a value's text is in its pack's bytes; the markers
+    // share no four bytes with each other or the rest of the page, or LZ4 would copy those from earlier in it)
+    let gone = "qzxvgone";
+    let kept = "keep";
+    let late = "wjkylate";
+    let packs_hold = |needle: &str| -> bool {
+        std::fs::read_dir(dir.join("pages")).unwrap().flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("pack-")
+                && !name.ends_with(".idx")
+                && std::fs::read(e.path()).unwrap().windows(needle.len()).any(|w| w == needle.as_bytes())
+        })
+    };
+    {
+        let db = Db::open(&dir).unwrap();
+        let mut s = Session::new(MAIN);
+        tag(&db, &mut s, "alter system set history_retention = '0'"); // no history keeps the old pages
+        tag(&db, &mut s, "create table t (id int primary key, v text)");
+        // ten rows side by side are deleted: the pages they were in are a small part of the pack
+        tag(
+            &db,
+            &mut s,
+            &format!(
+                "insert into t select i, case when i between 1000 and 1009 then '{gone}-' || i::text \
+                 else '{kept}-' || i::text end from generate_series(1, 2000) i"
+            ),
+        );
+        tag(&db, &mut s, &format!("insert into t values (2001, '{late}')"));
+        db.checkpoint().unwrap();
+        assert!(packs_hold(gone) && packs_hold(late), "the rows are in the page files");
+        tag(&db, &mut s, &format!("delete from t where v like '{gone}%'"));
+        db.checkpoint().unwrap();
+        db.gc().unwrap();
+        assert!(packs_hold(gone), "cleanup leaves a pack that is mostly in use as it is");
+        assert_eq!(tag(&db, &mut s, "vacuum t"), "VACUUM");
+        assert!(packs_hold(gone), "a plain VACUUM doesn't rewrite the packs");
+
+        // only a superuser (or the database's owner) and an agent with 'admin' may rewrite the database
+        tag(&db, &mut s, "create role vacuumer");
+        tag(&db, &mut s, "set role vacuumer");
+        assert_eq!(code(&db, &mut s, "vacuum full"), "42501");
+        assert_eq!(code(&db, &mut s, "vacuum (full) t"), "42501");
+        tag(&db, &mut s, "reset role");
+        messages();
+        db.create_agent("bot", &chronos::AgentSpec::default()).unwrap();
+        let mut bot = Session::new(MAIN);
+        bot.agent = Some("bot".into());
+        assert_eq!(code(&db, &mut bot, "vacuum full t"), "42501");
+        assert_eq!(code(&db, &mut s, "begin; vacuum full"), "25001");
+        tag(&db, &mut s, "rollback");
+        assert!(packs_hold(gone), "nothing refused rewrote anything");
+
+        // a table named or not, it is the whole database's page files
+        assert_eq!(tag(&db, &mut s, "vacuum full t"), "VACUUM");
+        assert!(!packs_hold(gone), "no pack file holds a deleted row");
+        assert!(packs_hold(kept), "the rows kept are still there");
+        assert!(packs_hold(late), "nor a row not deleted");
+        assert_eq!(text(&db, &mut s, "select count(*) from t"), "1991");
+        assert_eq!(text(&db, &mut s, "select v from t where id = 7"), format!("{kept}-7"));
+        assert_eq!(text(&db, &mut s, "select count(*) from t where v like 'erase-me%'"), "0");
+        // a row deleted just before, not yet in any checkpoint: VACUUM FULL checkpoints first (the old spelling)
+        tag(&db, &mut s, "delete from t where id = 2001");
+        assert_eq!(tag(&db, &mut s, "vacuum full analyze"), "VACUUM");
+        assert!(!packs_hold(late) && !packs_hold(gone), "no pack file holds a deleted row");
+        assert_eq!(text(&db, &mut s, "select count(*) from t"), "1990");
+        tag(&db, &mut s, &format!("insert into t values (5000, '{kept}-5000')"));
+    }
+    // the folder opens again from what VACUUM FULL left, the log after it replayed
+    let db = Db::open(&dir).unwrap();
+    let mut s = Session::new(MAIN);
+    assert_eq!(text(&db, &mut s, "select count(*) from t"), "1991");
+    assert_eq!(text(&db, &mut s, "select v from t where id = 1999"), format!("{kept}-1999"));
+    assert_eq!(text(&db, &mut s, "select v from t where id = 5000"), format!("{kept}-5000"));
+    assert_eq!(text(&db, &mut s, "select count(*) from t where id between 1000 and 1009"), "0");
+    assert!(!packs_hold(gone) && !packs_hold(late), "nor after the restart");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

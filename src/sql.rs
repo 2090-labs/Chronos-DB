@@ -1163,6 +1163,12 @@ fn enum_by_name(name: &str) -> Result<(Type, Option<Arc<str>>)> {
     Ok((Type::Enum(i), Some(n)))
 }
 
+/// The enum type of this name, where this process knows one (see `ENUMS`): as a statement naming it would get it.
+fn known_enum(name: &str) -> Option<Type> {
+    let known = ENUMS.lock().unwrap().names.contains(name); // (unlocked before enum_pinned locks it)
+    known.then(|| enum_pinned(name, None).0)
+}
+
 /// An enum type's name, without keeping a name not looked up yet (see `Type::name`).
 fn enum_name(i: u64) -> String {
     if i & UNRESOLVED_BIT != 0 {
@@ -1941,6 +1947,7 @@ impl Type {
             VarBit,
             Float4,
             Name,
+            Letter,
             TimeTz,
             Hstore,
             Ltree,
@@ -4384,6 +4391,8 @@ fn hold(vals: &[Value]) -> Result<()> {
 
 /// How ALTER SYSTEM SET world_idle_ttl is written.
 const IDLE_TTL: &str = "expected world_idle_ttl = '<interval>', like '7 days', or 0 for never";
+/// How ALTER SYSTEM SET scrub_interval is written.
+const SCRUB_INTERVAL: &str = "expected scrub_interval = '<interval>', like '7 days', or 0 (or off) for never";
 const AUDIT_RETENTION: &str =
     "expected audit_retention = '<interval>' of a day or more, like '400 days', or 0 for the default (365 days)";
 
@@ -5658,6 +5667,34 @@ enum Op {
     WithinEq,
     ContainsEq,
 }
+
+/// The infix operators `concat` reads, of the precedence Postgres gives any operator not named in its grammar: `||`
+/// and jsonb's, arrays', networks' and vectors' (a user's operator of one of these symbols is told from the built-in
+/// by its operands' types: see `userdefs::builtin_comparison`).
+pub(super) const CONCAT_OPS: [(&str, Op); 22] = [
+    ("||", Op::Concat),
+    ("->>", Op::ArrowText),
+    ("->", Op::Arrow),
+    ("#>>", Op::PathText),
+    ("#>", Op::Path),
+    ("@>", Op::Contains),
+    ("<@", Op::ContainedBy),
+    ("@@", Op::TsMatch),
+    ("?|", Op::HasAny),
+    ("?&", Op::HasAll),
+    ("?", Op::Has),
+    ("<=>", Op::CosDist),
+    ("<->", Op::L2Dist),
+    ("<#>", Op::NegDot),
+    ("&", Op::BitAnd),
+    ("|", Op::BitOr),
+    ("#", Op::BitXor),
+    ("<<", Op::Shl),
+    (">>", Op::Shr),
+    ("<<=", Op::WithinEq),
+    (">>=", Op::ContainsEq),
+    ("&&", Op::Overlap),
+];
 
 /// How an operator is written, for the errors that name it (None for one only some types have a name for here).
 fn op_symbol(op: Op) -> Option<&'static str> {
@@ -8081,21 +8118,20 @@ impl LockWait {
     const SKIP: u8 = 2;
 }
 
-const SERIALIZABLE_REFUSED: &str = "SERIALIZABLE isolation is not supported: transactions here get snapshot isolation \
-    (Postgres's REPEATABLE READ), where two transactions that each read what the other writes can both commit; ask for \
-    REPEATABLE READ, and lock the rows a decision rests on with SELECT ... FOR UPDATE";
-
 /// A transaction's isolation level. READ COMMITTED (Postgres's default): each statement reads what was committed
 /// before it began, plus the transaction's own writes, and a write that meets a row another transaction changed
 /// meanwhile reads its newest version (see `Core::rebase_tx` and `Core::claim`). REPEATABLE READ: one snapshot, from
 /// the first statement's moment (BEGIN's, here), for the whole transaction; a write to a row changed since is 40001.
-/// SERIALIZABLE is refused (see `Parser::skip_isolation`): READ UNCOMMITTED is READ COMMITTED, as in Postgres.
+/// SERIALIZABLE: REPEATABLE READ's one snapshot, and what the transaction read is checked at COMMIT: if a transaction
+/// that committed since it began changed any of it, COMMIT is 40001 and nothing lands (see `Core::read_serializably`).
+/// READ UNCOMMITTED is READ COMMITTED, as in Postgres.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Iso {
     ReadCommitted,
     /// READ UNCOMMITTED: SHOW says so, and it reads as READ COMMITTED does, as in Postgres
     ReadUncommitted,
     RepeatableRead,
+    Serializable,
 }
 
 impl Iso {
@@ -8105,12 +8141,13 @@ impl Iso {
             Iso::ReadCommitted => "read committed",
             Iso::ReadUncommitted => "read uncommitted",
             Iso::RepeatableRead => "repeatable read",
+            Iso::Serializable => "serializable",
         }
     }
 
     /// Whether each statement reads what was committed before it (READ COMMITTED, and READ UNCOMMITTED, which is it).
     fn per_statement(self) -> bool {
-        self != Iso::RepeatableRead
+        !matches!(self, Iso::RepeatableRead | Iso::Serializable)
     }
 
     /// The level a setting's value (`read committed`, `'repeatable read'`) names.
@@ -8119,6 +8156,7 @@ impl Iso {
             "read committed" => Some(Iso::ReadCommitted),
             "read uncommitted" => Some(Iso::ReadUncommitted),
             "repeatable read" => Some(Iso::RepeatableRead),
+            "serializable" => Some(Iso::Serializable),
             _ => None,
         }
     }
@@ -9194,6 +9232,7 @@ const SRFS: &[&str] = &[
     "pg_snapshot_xip",
     "txid_snapshot_xip",
     "search",
+    "memory_search",
     BUILTIN_PROCS,
     BUILTIN_ROWS[0],
     BUILTIN_ROWS[1],
@@ -9781,6 +9820,16 @@ fn srf_columns(full: &str, tys: &[Type], alias: &str) -> Result<Vec<(String, Typ
             need(2..=3)?;
             vec![("id".into(), Type::Text), ("score".into(), Type::Float), ("row".into(), Type::Json)]
         }
+        // memory_search(query, scope [, k [, options]]): agent memory's best k (see `crate::memory`)
+        "memory_search" => {
+            need(2..=4)?;
+            vec![
+                ("id".into(), Type::Text),
+                ("score".into(), Type::Float),
+                ("content".into(), Type::Text),
+                ("memory".into(), Type::Json),
+            ]
+        }
         _ => {
             need(1..=1)?;
             vec![(alias.into(), Type::Text)] // jsonb_object_keys
@@ -10295,16 +10344,21 @@ fn srf_rows(full: &str, a: &[Value]) -> Result<Vec<Vec<Value>>> {
         "pg_snapshot_xip" => xid::xip_rows(&a[0], "pg_snapshot", true)?,
         "txid_snapshot_xip" => xid::xip_rows(&a[0], "txid_snapshot", false)?,
         // all of them, or (see `proc_key`) those with an oid or a name: the query's WHERE decides the rest
-        BUILTIN_PROCS => match a {
-            [Text(k), v] if k == "oid" => match coerce(v.clone(), Type::BigInt) {
-                Ok(Int(o)) => catalog_schema::builtin_proc_rows_of(Some(o), None),
-                Ok(_) => vec![],
-                Err(_) => catalog_schema::builtin_proc_rows().to_vec(),
-            },
-            [Text(k), Text(n)] if k == "proname" => catalog_schema::builtin_proc_rows_of(None, Some(n)),
-            [Text(k), Null] if k == "proname" => vec![],
-            _ => catalog_schema::builtin_proc_rows().to_vec(),
-        },
+        BUILTIN_PROCS => {
+            let mut rows = match a {
+                [Text(k), v] if k == "oid" => match coerce(v.clone(), Type::BigInt) {
+                    Ok(Int(o)) => catalog_schema::builtin_proc_rows_of(Some(o), None),
+                    Ok(_) => vec![],
+                    Err(_) => catalog_schema::builtin_proc_rows().to_vec(),
+                },
+                [Text(k), Text(n)] if k == "proname" => catalog_schema::builtin_proc_rows_of(None, Some(n)),
+                [Text(k), Null] if k == "proname" => vec![],
+                _ => catalog_schema::builtin_proc_rows().to_vec(),
+            };
+            // (with the owner and grants kept for one: see `acl::builtin_procs_kept`)
+            acl::builtin_procs_kept(&mut rows)?;
+            rows
+        }
         // Postgres's own rows of the table, each with its ctid and tableoid
         n if BUILTIN_ROWS.contains(&n) => {
             let table = n.trim_start_matches("?builtin:");
@@ -11486,26 +11540,13 @@ impl Parser {
         let at = rest.iter().position(|w| *w == "isolation")?;
         // ISOLATION LEVEL READ COMMITTED | READ UNCOMMITTED | REPEATABLE READ | SERIALIZABLE
         let words: Vec<&str> = rest[at + 1..].iter().copied().skip_while(|w| *w == "level").take(2).collect();
-        Iso::parse(&words.join(" "))
+        match words.first() {
+            Some(&"serializable") => Some(Iso::Serializable),
+            _ => Iso::parse(&words.join(" ")),
+        }
     }
 
     fn skip_isolation(&mut self) -> Result<()> {
-        let rest = self.t[self.i..].iter().take_while(|t| **t != Tok::Sym(";"));
-        let (mut asks, mut serializable) = (false, false);
-        for t in rest {
-            match t {
-                Tok::Word(w) => {
-                    asks |=
-                        matches!(w.as_str(), "isolation" | "transaction_isolation" | "default_transaction_isolation");
-                    serializable |= w == "serializable";
-                }
-                Tok::Str(v) => serializable |= v.trim().eq_ignore_ascii_case("serializable"),
-                _ => {}
-            }
-        }
-        if asks && serializable {
-            return err(UNSUPPORTED, SERIALIZABLE_REFUSED);
-        }
         self.skip_rest();
         Ok(())
     }
@@ -12455,6 +12496,8 @@ impl Parser {
             "show" if self.kw("agent_default_read") => Ok(Stmt::ShowSystem(crate::Setting::AgentDefaultRead)),
             "show" if self.kw("durable_worlds") => Ok(Stmt::ShowSystem(crate::Setting::DurableWorlds)),
             "show" if self.kw("audit_retention") => Ok(Stmt::ShowSystem(crate::Setting::AuditRetention)),
+            "show" if self.kw("scrub_interval") => Ok(Stmt::ShowSystem(crate::Setting::ScrubInterval)),
+            "show" if self.kw("scrub_mb_per_sec") => Ok(Stmt::ShowSystem(crate::Setting::ScrubMbPerSec)),
             "show" if self.kw("max_depth") => Ok(Stmt::ShowSystem(crate::Setting::MaxDepth)),
             "show" if self.kw("max_children") => Ok(Stmt::ShowSystem(crate::Setting::MaxChildren)),
             "show" if self.kw("disk") => Ok(Stmt::ShowDisk),
@@ -13140,6 +13183,8 @@ impl Parser {
                     "max_depth",
                     "max_children",
                     "audit_retention",
+                    "scrub_interval",
+                    "scrub_mb_per_sec",
                 ]
                 .into_iter()
                 .find(|k| self.kw(k));
@@ -13167,6 +13212,20 @@ impl Parser {
                                 None => return self.fail(IDLE_TTL),
                             },
                             _ => return self.fail(IDLE_TTL),
+                        },
+                        crate::Setting::ScrubMbPerSec => match self.next() {
+                            Some(Tok::Num(n)) if n.parse::<u64>().is_ok() => n.parse().unwrap_or(0),
+                            _ => return self.fail("expected scrub_mb_per_sec = <MB a second>, 0 for the default (10)"),
+                        },
+                        crate::Setting::ScrubInterval => match self.next() {
+                            Some(Tok::Num(n)) if n == "0" => 0,
+                            Some(Tok::Word(w) | Tok::Ident(w)) if w.eq_ignore_ascii_case("off") => 0,
+                            Some(Tok::Str(v)) if v.trim() == "0" || v.trim().eq_ignore_ascii_case("off") => 0,
+                            Some(Tok::Str(v)) => match time::parse_interval(&v).map(interval_ms) {
+                                Some(ms) if ms > 0 => ms,
+                                _ => return self.fail(SCRUB_INTERVAL),
+                            },
+                            _ => return self.fail(SCRUB_INTERVAL),
                         },
                         // (0: back to the default, 365 days; the trail is never kept for no time at all)
                         crate::Setting::AuditRetention => match self.next() {
@@ -13645,9 +13704,6 @@ impl Parser {
                         } else {
                             break;
                         }
-                    }
-                    if value.trim().eq_ignore_ascii_case("serializable") {
-                        return err(UNSUPPORTED, SERIALIZABLE_REFUSED);
                     }
                     let Some(iso) = Iso::parse(&value) else {
                         return err("22023", format!("invalid value for parameter \"{name}\": \"{value}\""));
@@ -18259,9 +18315,11 @@ impl Parser {
         let (mut cols, mut colls) = (vec![], vec![]);
         let (mut orders, mut classes, mut made) = (vec![], vec![], vec![]);
         loop {
-            // a column, or an expression: in parentheses, or a function call
-            let call = matches!(self.peek(), Some(Tok::Word(_) | Tok::Ident(_)))
-                && matches!(self.t.get(self.i + 1), Some(Tok::Sym("(")));
+            // a column, or an expression: in parentheses, or a function call (with its schema too, as pg_dump writes
+            // one: `public.f(x)`)
+            let name = |k: usize| matches!(self.t.get(self.i + k), Some(Tok::Word(_) | Tok::Ident(_)));
+            let sym = |k: usize, x: &str| matches!(self.t.get(self.i + k), Some(Tok::Sym(y)) if *y == x);
+            let call = name(0) && (sym(1, "(") || (sym(1, ".") && name(2) && sym(3, "(")));
             if matches!(self.peek(), Some(Tok::Sym("("))) || call {
                 let (start, toks) = (self.i, self.ahead(true));
                 self.expr()?;
@@ -19938,6 +19996,9 @@ impl Parser {
             }
             Some(Tok::Word(w)) if schema.is_none() => w.clone(),
             Some(Tok::Ident(w)) if w == "char" && schema.is_none() => w.clone(), // "char", the catalog's one-letter type
+            // a built-in type by its catalog name, quoted: `"regtype"`, `"int4"` (a type made with that name is shadowed by
+            // it, as pg_catalog comes first on Postgres's search path)
+            Some(Tok::Ident(w)) if schema.is_none() && !public && catalog::is_builtin_typname(w) => w.clone(),
             Some(Tok::Word(_) | Tok::Ident(_)) => {
                 // an enum made with CREATE TYPE, known here by name only (see `resolve_type`)
                 let at = self.i;
@@ -21432,16 +21493,22 @@ impl Parser {
     }
 
     /// `OPERATOR(pg_catalog.~)`: the operator `s` named with its schema, which psql writes its
-    /// name patterns with (`\\dt+ orders`).
+    /// name patterns with (`\\dt+ orders`). Not one naming another schema than pg_catalog when a user's operator of
+    /// the symbol was made (`1 OPERATOR(public.+) 2`): that is the user's, read as `user_infix` reads it, with the
+    /// precedence Postgres gives any OPERATOR() (CHRONOS-366).
     fn qualified_op(&mut self, s: &str) -> bool {
         let at = self.i;
         if !(self.kw("operator") && self.sym("(")) {
             self.i = at;
             return false;
         }
-        if matches!(self.peek(), Some(Tok::Word(_) | Tok::Ident(_)))
+        if let Some(Tok::Word(w) | Tok::Ident(w)) = self.peek()
             && matches!(self.t.get(self.i + 1), Some(Tok::Sym(".")))
         {
+            if !w.eq_ignore_ascii_case("pg_catalog") && userdefs::operator(s, true).is_some() {
+                self.i = at;
+                return false;
+            }
             self.i += 2;
         }
         if self.sym(s) && self.sym(")") {
@@ -21727,33 +21794,8 @@ impl Parser {
                 l = Expr::Func(Func::Scalar(funcs::Scalar::RangeOp), vec![l, r, Expr::Lit(Value::Text(sym.into()))]);
                 continue;
             }
-            let op = [
-                ("||", Op::Concat),
-                ("->>", Op::ArrowText),
-                ("->", Op::Arrow),
-                ("#>>", Op::PathText),
-                ("#>", Op::Path),
-                ("@>", Op::Contains),
-                ("<@", Op::ContainedBy),
-                ("@@", Op::TsMatch),
-                ("?|", Op::HasAny),
-                ("?&", Op::HasAll),
-                ("?", Op::Has),
-                ("<=>", Op::CosDist),
-                ("<->", Op::L2Dist),
-                ("<#>", Op::NegDot),
-                ("&", Op::BitAnd),
-                ("|", Op::BitOr),
-                ("#", Op::BitXor),
-                ("<<", Op::Shl),
-                (">>", Op::Shr),
-                ("<<=", Op::WithinEq),
-                (">>=", Op::ContainsEq),
-                ("&&", Op::Overlap),
-            ]
-            .into_iter()
             // (`OPERATOR(public.->)`: with its schema, as pg_dump writes an extension's operators)
-            .find(|(s, _)| self.sym(s) || self.qualified_op(s));
+            let op = CONCAT_OPS.into_iter().find(|(s, _)| self.sym(s) || self.qualified_op(s));
             let Some((_, op)) = op else {
                 // pg_trgm's operators: a word similarity test or distance between two texts
                 let trgm =
@@ -23031,6 +23073,11 @@ impl Parser {
                 })),
             });
         }
+        // (`t.f` may be attribute notation, a call of f, where t has no column f: see `functions::attribute_calls`,
+        // which runs only for a statement that calls a made function)
+        if !self.calls && !funcs_on_path(&name).is_empty() {
+            self.calls = true;
+        }
         Ok(Expr::Col(Some(first), name))
     }
 
@@ -23926,7 +23973,26 @@ impl fmt::Debug for PlanCache {
     }
 }
 
-/// A statement that runs only outside a transaction (25001 in one: see `Session::step_alone`).
+/// Where Postgres's implicit transaction block stands for a script of several statements sent together (see
+/// `Session::implicit_before`).
+#[derive(Debug, Default)]
+pub struct Implicit {
+    /// more than one statement: one alone runs as it always has
+    several: bool,
+    /// the block is open, and not the client's (a BEGIN in the script makes it the client's)
+    open: bool,
+}
+
+impl Implicit {
+    pub fn new(script: &Script) -> Implicit {
+        Implicit { several: script.len() > 1, open: false }
+    }
+}
+
+/// A statement that runs only outside a transaction (25001 in one: see `Session::step_alone`), or SWITCH WORLD, which
+/// may run in one but in a script runs as it comes, not in a transaction the script's statements make together. In a
+/// script of several, one ends the implicit transaction before it (see `Session::implicit_before`), except ALTER
+/// SYSTEM, which fails there as Postgres's does.
 fn outside_tx(s: &Stmt) -> bool {
     matches!(
         s,
@@ -23958,6 +24024,9 @@ fn outside_tx(s: &Stmt) -> bool {
             | Stmt::Replay { .. }
             | Stmt::WorldSet(_)
             | Stmt::SetSystem(..)
+            // (a merge check is checked against main as it is, so the tables a script made before it must be there)
+            | Stmt::CreateCheck { .. }
+            | Stmt::DropCheck { .. }
     )
 }
 
@@ -24278,16 +24347,6 @@ impl Script {
 
     pub fn len(&self) -> usize {
         self.stmts.len()
-    }
-
-    /// Whether the statements, sent together in one simple Query, run as one implicit transaction, as Postgres runs
-    /// them (a failure in the third leaves the first two undone): several, none of which begins or ends a
-    /// transaction (a script with its own BEGIN or COMMIT runs as it says) or may run only outside one (a world's
-    /// statements: `CREATE WORLD x; USE WORLD x; ...` goes on as before, each as it runs), and no COPY (whose data
-    /// comes after the query).
-    pub fn one_transaction(&self) -> bool {
-        self.stmts.len() > 1
-            && self.stmts.iter().all(|s| !s.ends_tx() && !outside_tx(&s.0) && s.copy_direction().is_none())
     }
 
     /// An error about a value a statement wrote, pointing at the value where it is in the text (as Postgres's
@@ -26612,12 +26671,13 @@ pub(crate) fn owners(key: &str, vals: [Option<&str>; 2]) -> Vec<String> {
 /// Whether the running transaction lets `f` stand until it ends: it is DEFERRABLE, the session is
 /// in a transaction (outside one, a statement's end is its COMMIT), and the constraint is INITIALLY
 /// DEFERRED or the last SET CONSTRAINTS naming it (or ALL) said DEFERRED.
-fn deferring(f: &Fk) -> bool {
-    defers(&f.name, f.deferrable, f.deferred)
+fn deferring(f: &Fk, table: &str) -> bool {
+    defers(&f.name, table, f.deferrable, f.deferred)
 }
 
-/// `deferring` for constraint `name`, DEFERRABLE `deferrable` and INITIALLY DEFERRED `initially`.
-fn defers(name: &str, deferrable: bool, initially: bool) -> bool {
+/// `deferring` for constraint `name` of `table`, DEFERRABLE `deferrable` and INITIALLY DEFERRED `initially`: a SET
+/// CONSTRAINTS that named it with a schema reaches it only in that schema.
+fn defers(name: &str, table: &str, deferrable: bool, initially: bool) -> bool {
     if !deferrable {
         return false;
     }
@@ -26626,13 +26686,19 @@ fn defers(name: &str, deferrable: bool, initially: bool) -> bool {
         return false;
     }
     let st = ctx.state.lock().unwrap();
-    st.fk_modes.iter().rev().find(|(n, _)| n.is_empty() || *n == name).map_or(initially, |(_, d)| *d)
+    st.fk_modes
+        .iter()
+        .rev()
+        .find(|(n, schema, _)| {
+            n.is_empty() || (*n == name && schema.as_deref().is_none_or(|s| schema_part(table) == s))
+        })
+        .map_or(initially, |(.., d)| *d)
 }
 
 /// Whether the running transaction puts constraint trigger `x` off to its COMMIT (see `deferring`); false for a
 /// plain trigger.
-fn trigger_defers(x: &functions::Trigger) -> bool {
-    x.constraint.as_ref().is_some_and(|c| defers(&x.name, c.deferrable, c.deferred))
+fn trigger_defers(x: &functions::Trigger, table: &str) -> bool {
+    x.constraint.as_ref().is_some_and(|c| defers(&x.name, table, c.deferrable, c.deferred))
 }
 
 /// An AFTER ROW trigger put off to COMMIT (see `trigger_defers`): the savepoint depth it was put off at, the table,
@@ -26751,7 +26817,7 @@ fn set_cols(fk: &Fk, child: &Table, cis: &[usize], what: &str) -> Vec<usize> {
 /// stand until it ends (see `deferring`); it is looked at again then, or at SET CONSTRAINTS ...
 /// IMMEDIATE (see `verify_deferred`). False: it must hold now.
 fn put_off(f: &Fk, table: &str, id: &str) -> bool {
-    if !deferring(f) {
+    if !deferring(f, table) {
         return false;
     }
     if let Some(ctx) = STOP.with_borrow(|s| s.as_ref().and_then(|s| s.ctx.clone())) {
@@ -26789,7 +26855,7 @@ fn in_temp(v: &View) -> bool {
 /// the running transaction defers `u` (DEFERRABLE INITIALLY DEFERRED, or SET CONSTRAINTS ... DEFERRED): noted for
 /// COMMIT, which takes the rows that hold it then (see `verify_deferred_uniques`). False when it doesn't defer it.
 fn put_off_unique(v: &View, t: &Table, u: &Unique, key: &str, other: &str, id: &str) -> bool {
-    if !defers(&u.name, u.deferrable, u.deferred) {
+    if !defers(&u.name, &t.name, u.deferrable, u.deferred) {
         return false;
     }
     if let Some(ctx) = STOP.with_borrow(|s| s.as_ref().and_then(|s| s.ctx.clone())) {
@@ -27310,8 +27376,14 @@ fn fk_target(target: Option<&Table>, x: &[Value]) -> Result<String> {
 /// The foreign key, as (its table, its name), that references UNIQUE constraint `u` of `t` in `v`
 /// (`t` as it stands in the statement, which may not be stored yet).
 fn unique_referenced(v: &View, t: &Table, u: &Unique) -> Result<Option<(String, String)>> {
+    unique_referenced_without(v, t, u, &[])
+}
+
+/// `unique_referenced`, when the uniques named in `going` go in the same statement: they don't back `u`'s foreign
+/// keys.
+fn unique_referenced_without(v: &View, t: &Table, u: &Unique, going: &[&str]) -> Result<Option<(String, String)>> {
     // (a key another unique of the same columns backs doesn't hold this one)
-    if backed_without(t, u, &[]) {
+    if backed_without(t, u, going) {
         return Ok(None);
     }
     let names =
@@ -27383,7 +27455,27 @@ fn drop_referencing(
     // each referencing table is loaded and written once, with all its keys gone (a write per key
     // would leave the last one's schema and bring back the others)
     let mut tables: Vec<(String, Vec<&str>)> = vec![];
+    // (one an earlier action of the same ALTER TABLE dropped is gone already, and not said again)
+    let mut written: HashMap<String, Option<Table>> = HashMap::new();
     for (on, name) in fks {
+        if *on != t.name {
+            let key = schema_key(on);
+            if !written.contains_key(on) {
+                let now = match w.iter().rev().find(|(k, _)| *k == key) {
+                    Some((_, Some(raw))) => Some(Some(parse_schema(on, raw)?)),
+                    Some((_, None)) => Some(None),
+                    None => None,
+                };
+                if let Some(now) = now {
+                    written.insert(on.clone(), now);
+                }
+            }
+            if let Some(now) = written.get(on)
+                && now.as_ref().is_none_or(|o| !o.fks.iter().any(|f| f.name == *name))
+            {
+                continue;
+            }
+        }
         notice("NOTICE", format!("drop cascades to constraint {name} on table {}", rel_part(on)));
         match tables.iter_mut().find(|(o, _)| o == on) {
             Some((_, names)) => names.push(name),
@@ -27391,11 +27483,23 @@ fn drop_referencing(
         }
     }
     for (on, names) in tables {
+        // (DISABLE TRIGGER ALL's state of them goes with them: see `Table::ri_off`)
+        t.ri_off.retain(|k| !names.iter().any(|n| *k == format!("{on}/{n}") || (on == t.name && k == n)));
         if on == t.name {
             t.fks.retain(|f| !names.contains(&f.name.as_str()));
             continue;
         }
-        let Some(mut o) = load(v, &on)? else { continue };
+        // (one this statement already wrote, as it wrote it: an earlier action of one ALTER TABLE dropped others of
+        // its keys)
+        let key = schema_key(&on);
+        let mut o = match w.iter().rev().find(|(k, _)| *k == key) {
+            Some((_, Some(raw))) => parse_schema(&on, raw)?,
+            Some((_, None)) => continue,
+            None => match load(v, &on)? {
+                Some(o) => o,
+                None => continue,
+            },
+        };
         for name in &names {
             for r in v.prefix(&format!("{REFS}/{on}/{name}/"))? {
                 w.push((r?.0, None));
@@ -27597,11 +27701,21 @@ pub(crate) fn btree_entry(key: &str) -> bool {
 /// After a merge applied rows (`keys`) to the parent (`before` it, `v` after, entries not
 /// merged): the index entries those rows need, rebuilt from their merged values. A table whose
 /// schema the merge changed (an index made or dropped on the branch, a column dropped) gets all
-/// its entries rebuilt.
-pub(crate) fn reindex(v: &View, before: &View, keys: &[String]) -> Result<Vec<(String, Option<crate::Val>)>> {
+/// its entries rebuilt. `world`: the world whose functions an index's expression or WHERE calls (the one merged, which
+/// has them all; empty: the running statement's), since a merge at COMMIT runs outside any statement's.
+pub(crate) fn reindex(
+    v: &View,
+    before: &View,
+    keys: &[String],
+    world: &str,
+) -> Result<Vec<(String, Option<crate::Val>)>> {
     // (with the composite types as the merged state's rows have them: not those of the world a session runs in, nor
     // of another database)
-    userdefs::in_world(v, || reindex_in(v, before, keys))
+    let run = || userdefs::in_world(v, || reindex_in(v, before, keys));
+    match v.core.me.get().and_then(std::sync::Weak::upgrade) {
+        Some(core) if !world.is_empty() => catalog::in_world(&core, world, run),
+        _ => run(),
+    }
 }
 
 /// `reindex`, with composite types looked up as `v` has them.
@@ -27962,7 +28076,7 @@ fn delta_writes(v: &View, t: &Table, renamed: Option<&str>, d: &EntryDelta) -> R
                     return Err(err_match_full(t, f, id));
                 }
                 if let Some(x) = fk_vals(t, f, vals) {
-                    if f.deferrable && deferring(f) {
+                    if f.deferrable && deferring(f, &t.name) {
                         note_pending(f, &t.name);
                     }
                     if fk_parent_any(v, parent(&f.table), f, &x, &there)?.is_none() && !put_off(f, &t.name, id) {
@@ -28567,7 +28681,7 @@ fn enforce_in(
                 return Err(err_match_full(t, f, id));
             }
             let Some(x) = fk_vals(t, f, &vals) else { continue };
-            if !unchecked && f.deferrable && deferring(f) {
+            if !unchecked && f.deferrable && deferring(f, &t.name) {
                 note_pending(f, &t.name); // (a deferred check is queued for the row, met or not)
             }
             if unchecked {
@@ -28872,7 +28986,12 @@ pub(crate) fn check_merge(v: &View, before: &View, keys: &[String]) -> Result<()
 /// their constraints checked. The tables the merging side made (`before` has none of their rows) are left out of what
 /// a merge does to every row of a table whose definition it changed: each of their rows is among the rows merged, and
 /// checked as one, and memory holds a part of them, not the table.
-pub(crate) fn check_published(v: &View, before: &View, keys: &[String]) -> Result<Vec<(String, Option<crate::Val>)>> {
+pub(crate) fn check_published(
+    v: &View,
+    before: &View,
+    keys: &[String],
+    world: &str,
+) -> Result<Vec<(String, Option<crate::Val>)>> {
     let fresh: HashSet<String> = keys
         .iter()
         .filter_map(|k| k.strip_prefix(&format!("{SCHEMAS}/")))
@@ -28883,7 +29002,7 @@ pub(crate) fn check_published(v: &View, before: &View, keys: &[String]) -> Resul
     shown.retain(|k| k.strip_prefix(&format!("{SCHEMAS}/")).is_none_or(|t| !fresh.contains(t)));
     // (both with the composite types as the merged state has them, found once: see `reindex`)
     userdefs::in_world(v, || {
-        let entries = reindex(v, before, &shown)?;
+        let entries = reindex(v, before, &shown, world)?;
         check_merge_in(v, before, keys, &fresh)?;
         Ok(entries)
     })
@@ -29621,7 +29740,13 @@ fn add_constraint(v: &View, t: &mut Table, c: &ConstraintDef) -> Result<()> {
                     });
                 }
             }
-            if [*on_delete, *on_update].contains(&FkAction::SetNull) && is.iter().any(|&i| t.in_key(i)) {
+            // (ON DELETE SET NULL (cols) sets only those: the key's other columns may be the primary key's, as a
+            // tenant's id beside the reference is)
+            let nulls_key = |a: FkAction, only: &[u32]| {
+                a == FkAction::SetNull
+                    && is.iter().any(|&i| t.in_key(i) && (only.is_empty() || only.contains(&t.cols[i].id)))
+            };
+            if nulls_key(*on_delete, &del_ids) || nulls_key(*on_update, &[]) {
                 return err(SYNTAX, "ON DELETE SET NULL can't apply to a primary key");
             }
             key_name(&name)?;
@@ -31626,6 +31751,13 @@ fn no_subs<'a>(es: impl IntoIterator<Item = &'a Expr>) -> bool {
     for e in es {
         walk(e, &mut |x| found |= matches!(x, Expr::Sub(_) | Expr::Exists(..) | Expr::InSub(..) | Expr::Call(_)));
     }
+    !found
+}
+
+/// Whether `e` holds no subquery (a call of a function made here it may: see `calls_immutable`).
+fn no_queries(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| found |= matches!(x, Expr::Sub(_) | Expr::Exists(..) | Expr::InSub(..)));
     !found
 }
 
@@ -35040,12 +35172,11 @@ fn eval_node(e: &Expr, env: &Env) -> Result<Value> {
         // its arguments' types choose
         Expr::Call(c) if c.builtin => eval_settled(c, env)?,
         Expr::Call(c) => {
-            let Some(runner) = env.sub else {
-                let why = "functions made with CREATE FUNCTION run in queries";
-                return err(UNSUPPORTED, format!("{}() can't be used here: {why}", written(&c.name)));
-            };
             let args = c.args.iter().map(|a| eval(a, env)).collect::<Result<Vec<_>>>()?;
-            runner.call(c, args, env.cols)?
+            match env.sub {
+                Some(runner) => runner.call(c, args, env.cols)?,
+                None => call_alone(c, args, env.cols)?,
+            }
         }
     })
 }
@@ -36188,6 +36319,12 @@ fn ty_in(e: &Expr, cols: &[Col], params: &[Option<Type>], aggs: &[Expr]) -> Resu
             let proc = tys.iter().copied().find(|t| matches!(t, Type::Reg(_)));
             if let Some(p) = proc.filter(|&p| tys.iter().all(|t| *t == p || t.integral())) {
                 return Ok(p);
+            }
+            // (a quoted literal beside names is a name, as Postgres's unknown literal takes the others' type:
+            // `case when ... then 'pg_toast' else relname end` is a name, as its ELSE is)
+            let typed: Vec<Type> = results_typed(whens, otherwise.as_deref(), &tys);
+            if !typed.is_empty() && typed.iter().all(|t| *t == Type::Name) {
+                return Ok(Type::Name);
             }
             match tys.first() {
                 None => Type::Text,
@@ -37531,7 +37668,7 @@ fn inner_query(sql: &str, who: &str) -> Result<Output> {
     read_only_text(sql, true)?;
     let (zone, world, path, home) =
         (time::zone_state(), catalog::world_state(), PATH.with_borrow(Clone::clone), SESSION.with_borrow(Clone::clone));
-    let ran = run(&db, &ctx.world, sql, &[]);
+    let ran = run_as_caller(&db, &ctx, sql);
     time::restore_zone(zone);
     catalog::restore_world(world);
     PATH.set(path);
@@ -37541,6 +37678,49 @@ fn inner_query(sql: &str, who: &str) -> Result<Output> {
         message: format!("{who}() was given a statement that returns no rows"),
         info: None,
     })
+}
+
+/// The session a statement runs in, as query text its functions run needs it (see `run_as_caller`).
+struct Caller {
+    agent: Option<String>,
+    user: Option<String>,
+    masked: bool,
+    confined: bool,
+    ident: roles::Ident,
+    search_path: Option<Vec<String>>,
+}
+
+/// Runs `sql` on the statement's world as the session that ran the statement: its agent (with the agent's tenant,
+/// masks and rights), its role (row-level security, column privileges) and its search_path, as Postgres's SPI runs a
+/// function's query as the current user. A session of nobody's would be the database owner's, and read past all of
+/// them (table_to_xml, query_to_xml, ts_stat, ts_rewrite).
+/// What a function's own query keeps of the statement that runs it (see `Session::inner`).
+struct Inner {
+    /// the caller's own world, which its agent is checked against
+    home: String,
+    /// who the calling statement runs as at the call
+    who: Option<Arc<roles::Who>>,
+    /// the search_path in force at the call: a function's own `SET search_path` too (None: the default one, as
+    /// `PATH` holds it)
+    path: Option<SearchPath>,
+}
+
+fn run_as_caller(db: &Db, ctx: &Ctx, sql: &str) -> Result<Vec<Output>> {
+    let c = &ctx.caller;
+    let mut s = Session::new(&ctx.world);
+    s.agent.clone_from(&c.agent);
+    s.user.clone_from(&c.user);
+    s.masked = c.masked || ctx.masked;
+    s.confined = c.confined;
+    s.ident = c.ident.clone();
+    s.search_path.clone_from(&c.search_path);
+    // (checked against the caller's own world, as the statement that called it was, though it reads the caller's
+    // transaction world; and as whoever the calling statement runs as now, a SECURITY DEFINER function's owner too)
+    // (and with the search_path in force, a SECURITY DEFINER function's own SET search_path too)
+    s.inner = Some(Inner { home: ctx.home.clone(), who: roles::current(), path: PATH.with_borrow(Clone::clone) });
+    let out = s.run(db, sql, &[]);
+    s.close(db);
+    out
 }
 
 /// Refuses query text a function runs as Postgres's runs it through SPI read-only (ts_stat's and ts_rewrite's cursor,
@@ -37781,8 +37961,8 @@ const TX_PREFIX: &str = "_tx_";
 /// Why a world statement (CREATE, SWITCH, MERGE WORLD, ...) is refused in a transaction a driver opened unasked.
 const NO_TX_HINT: &str = "Drivers that open a transaction before the first statement need autocommit for world \
      statements: psycopg and psycopg2 (autocommit=True), JDBC (setAutoCommit(true)), SQLAlchemy \
-     (isolation_level=\"AUTOCOMMIT\"). Or run it between transactions; inside one, SET LOCAL chronos.world = 'w' \
-     runs the transaction in another world.";
+     (isolation_level=\"AUTOCOMMIT\"). Or run it between transactions; inside one, SWITCH WORLD w (or SET LOCAL \
+     chronos.world = 'w') moves the transaction to another world, and COMMIT lands what it did in each.";
 
 /// A table (or view, materialized view or sequence) as psql's \d shows it.
 pub struct TableInfo {
@@ -38426,6 +38606,10 @@ pub struct Session {
     /// WORLD, SET chronos.world), act on other worlds (merges, forks, drops, undo, reviews) or change what the whole
     /// database shares (roles, agents, policies, settings, retention, backups) is refused (see `confined_refusal`)
     pub confined: bool,
+    /// a function's own query (query_to_xml's, ts_stat's: see `run_as_caller`): the world its caller's agent is
+    /// checked against (the caller's own, when it runs in that caller's transaction world), and who it runs as (a
+    /// SECURITY DEFINER function's owner, when one runs it)
+    inner: Option<Inner>,
     /// a client of the server (the Postgres port, HTTP), not the folder's own shell or the library: it can't turn
     /// main's protection off (see `Setting::ProtectMain`), as whoever holds the server's token could
     pub remote: bool,
@@ -39546,6 +39730,42 @@ struct Tx {
     /// the tables it made or truncated, and how many savepoints were open then: what COPY FREEZE may load (see
     /// `Session::copy_in`), as Postgres's rd_createSubid and rd_newRelfilenodeSubid say
     fresh: Vec<(String, usize)>,
+    /// the world it began in: where a ROLLBACK leaves the session, a SWITCH WORLD inside it undone with the rest
+    began: String,
+    /// the other worlds it reached and left (SWITCH WORLD or SET chronos.world inside it), each with its own fork and
+    /// savepoints: COMMIT merges them all with this one's, all or none (see `Core::merge_all`); ROLLBACK drops them
+    away: Vec<Away>,
+    /// the world it was in when each open savepoint was made: ROLLBACK TO goes back there, as it undoes a SET
+    world_at: Vec<String>,
+}
+
+/// A world a transaction went into and then left for another (see `Session::switch_in_tx`): its fork, a fork of it
+/// for each savepoint open (`Tx::saves`, whose names they share), and what the transaction keeps for each world, put
+/// back when it comes back to this one and checked on this world's fork at COMMIT.
+struct Away {
+    world: String,
+    branch: String,
+    /// its savepoints' forks, oldest first: one for each of `Tx::saves`
+    saves: Vec<String>,
+    /// as `Tx::fresh`
+    fresh: Vec<(String, usize)>,
+    /// as `SessState`'s: foreign keys and unique keys put off until COMMIT, constraint triggers put off (with the
+    /// savepoint depth they came at), their tables, and the sequence definitions it counts by
+    deferred: Vec<(String, String, String)>,
+    deferred_uniques: Vec<DeferredUnique>,
+    /// as `SessState::unique_saves`: its unique checks put off as each savepoint was made, which a ROLLBACK TO
+    /// comes back to
+    unique_saves: Vec<Vec<DeferredUnique>>,
+    deferred_trigs: Vec<DeferredTrig>,
+    pending_events: Vec<(String, String)>,
+    held: Option<(String, Vec<Hold>)>,
+}
+
+impl Away {
+    /// Its fork statements would write to: its newest savepoint's, else its own.
+    fn top(&self) -> &str {
+        self.saves.last().unwrap_or(&self.branch)
+    }
 }
 
 /// The settings a session can SET, as they were at some moment (see `Tx::snaps`).
@@ -39568,14 +39788,29 @@ impl Tx {
         self.saves.last().map_or(&self.branch, |(_, b)| b)
     }
 
-    /// Drops every savepoint from `from` on, newest first.
+    /// Drops every savepoint from `from` on, newest first, in every world it reached.
     fn drop_saves(&mut self, db: &Db, from: usize) {
         while self.saves.len() > from {
             let (_, b) = self.saves.pop().unwrap();
             let _ = db.discard(&b);
         }
+        for a in &mut self.away {
+            while a.saves.len() > from {
+                let _ = db.discard(&a.saves.pop().unwrap());
+            }
+        }
         self.snaps.truncate(from + 1);
         self.read_only_at.truncate(from);
+        self.world_at.truncate(from);
+    }
+
+    /// Drops its forks, savepoints and all, in every world it reached: it rolled back.
+    fn discard_all(&mut self, db: &Db) {
+        self.drop_saves(db, 0);
+        let _ = db.discard(&self.branch);
+        for a in std::mem::take(&mut self.away) {
+            let _ = db.discard(&a.branch);
+        }
     }
 }
 
@@ -39643,6 +39878,7 @@ impl Session {
             agent: None,
             masked: false,
             confined: false,
+            inner: None,
             remote: false,
             ef: 0,
             timeout: None,
@@ -39771,6 +40007,10 @@ impl Session {
 
     /// The search_path names are looked up along, when it isn't just public (see `find_named`).
     fn search(&self, db: &Db) -> Option<SearchPath> {
+        // (a function's own query: the path in force at the call, which None is too, the default one)
+        if let Some(i) = &self.inner {
+            return i.path.clone();
+        }
         let roles = db.core.has_privileges().then(|| self.who(db).ok()).flatten();
         path_of(&db.core, self.target(), self.search_path.as_deref(), roles.as_ref().map(|(who, _)| who))
     }
@@ -39987,6 +40227,8 @@ impl Session {
             Stmt::DropBranch { name, .. } | Stmt::AlterWorld { name, .. } => me.may_manage(name)?,
             Stmt::Checkpoint { world, .. } if world.is_empty() => me.may_admin()?,
             Stmt::Checkpoint { world, .. } => me.may_manage(world)?,
+            // VACUUM FULL rewrites the whole database's page files, whatever tables it names (`maintain::vacuum_full`)
+            Stmt::Maintain(m) if m.verb == maintain::Verb::Vacuum && m.full => me.may_admin()?,
             // checked as they run: a grantor's rights on the world, a world's owner (see `lifecycle`)
             Stmt::GrantWorld { .. } | Stmt::TransferWorld { .. } => {}
             Stmt::Restore { world, .. } => me.may_restore(world)?,
@@ -40061,7 +40303,7 @@ impl Session {
             }
             // what the views it reads call counts too
             _ => match s.access_in(db, self.target()) {
-                Reach::Read => me.may_read(&self.branch)?,
+                Reach::Read => me.may_read(self.inner.as_ref().map_or(&self.branch, |i| &i.home))?,
                 // a read of main that calls functions, or a transaction's control, by an agent held to a tenant: a
                 // read (main is read-only to it, and any row written there is refused where main's rows are written,
                 // `Core::guard_main`)
@@ -40079,6 +40321,25 @@ impl Session {
                                     | Stmt::RollbackTo(_)
                             ))
                         && db.world(&self.branch).is_ok_and(|w| w.name == crate::MAIN) =>
+                {
+                    me.may_read(&self.branch)?
+                }
+                // a READ ONLY transaction's control: it writes no world, so ending it needs only the right to read the
+                // one it ends in (it may have switched there to read: see `Session::switch_in_tx`)
+                // (and starting one: BEGIN READ ONLY writes nothing either)
+                Reach::Write if matches!(&s.0, Stmt::BeginRead(m) if m.read_only == Some(true)) => {
+                    me.may_read(&self.branch)?
+                }
+                Reach::Write
+                    if self.tx.as_ref().is_some_and(|t| t.read_only)
+                        && matches!(
+                            s.0,
+                            Stmt::Commit
+                                | Stmt::Rollback
+                                | Stmt::Savepoint(_)
+                                | Stmt::Release(_)
+                                | Stmt::RollbackTo(_)
+                        ) =>
                 {
                     me.may_read(&self.branch)?
                 }
@@ -40531,8 +40792,8 @@ impl Session {
             xact_state(t.txid, XactState::Aborted);
             self.cursors.retain(|_, c| !c.tx); // its cursors close, WITH HOLD ones too
             let snap = t.snaps.first().cloned();
-            t.drop_saves(db, 0);
-            let _ = db.discard(&t.branch);
+            t.discard_all(db); // (in every world it reached)
+            self.back_from(&t);
             db.core.release_intents(self.id);
             self.temp_end(&mut t, false);
             {
@@ -40637,6 +40898,30 @@ impl Session {
     /// `Statement::params` on the session's branch, its temporary tables included.
     pub fn params(&self, db: &Db, s: &Statement, given: &[Option<Type>]) -> Result<Vec<Type>> {
         self.with_path(db, || s.params(db, self.target(), given))
+    }
+
+    /// The type oids a RowDescription gives `cols` where their `Type`s don't say them: an enum column's is its enum's
+    /// own (what `pg_type` and `format_type` know it by), not text's, so a driver can tell it's an enum. None for every
+    /// other column, and for all of them when none is an enum. Read from the type names the session's world keeps,
+    /// without building its catalog. An array of an enum is still text[] on the wire.
+    pub fn enum_oids(&self, db: &Db, cols: &[(String, Type)]) -> Vec<Option<u32>> {
+        if !cols.iter().any(|(_, t)| matches!(t, Type::Enum(_))) {
+            return vec![];
+        }
+        let Ok(v) = db.view_tx(self.target()) else { return vec![] };
+        let Ok(rows) = v.prefix("_sonos_types/") else { return vec![] };
+        let names: Vec<String> =
+            rows.filter_map(|r| r.ok()).map(|(k, _)| k["_sonos_types/".len()..].to_string()).collect();
+        let oids = catalog::type_oids(&names);
+        cols.iter()
+            .map(|(_, t)| match t {
+                Type::Enum(_) => {
+                    let name = t.name();
+                    names.iter().position(|n| *n == name).and_then(|k| u32::try_from(oids[k]).ok())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// `Statement::param_oids` on the session's branch, its temporary tables included: what a ParameterDescription says.
@@ -40985,8 +41270,6 @@ impl Session {
             }
         };
         let given: Vec<(Option<String>, String)> = names_given.iter().map(split).collect();
-        let names: Vec<String> = given.iter().map(|(_, n)| n.clone()).collect();
-        let names = &names[..];
         for (schema, n) in &given {
             let here = |t: &&Table| schema.as_deref().is_none_or(|s| schema_part(&t.name) == s);
             let fks: Vec<&Fk> = tables.iter().filter(here).flat_map(|t| &t.fks).filter(|f| f.name == *n).collect();
@@ -41020,21 +41303,56 @@ impl Session {
             notice("WARNING", "SET CONSTRAINTS can only be used in transaction blocks".into());
             return tag("SET CONSTRAINTS");
         }
+        // a partitioned table's UNIQUE reaches its partitions' copies of it, which have names of their own (as
+        // AfterTriggerSetState follows conparentid): each copy (one the parent gave it, on the same columns), at any
+        // depth
+        let mut given = given;
+        loop {
+            let mut more = vec![];
+            for t in &tables {
+                let Some((parent, _)) = &t.hier.of else { continue };
+                let Some(p) = tables.iter().find(|p| p.name == *parent) else { continue };
+                for u in t.uniques.iter().filter(|u| t.hier.inherited.contains(&u.name)) {
+                    let copy = (Some(schema_part(&t.name).to_string()), u.name.clone());
+                    let named = p.uniques.iter().any(|pu| {
+                        hier::map_ids(&pu.cols, p, t).is_some_and(|c| same_cols(&c, &u.cols))
+                            && given.iter().any(|(s, n)| {
+                                *n == pu.name && s.as_deref().is_none_or(|s| schema_part(parent) == s)
+                            })
+                    });
+                    if named && !given.contains(&copy) && !more.contains(&copy) {
+                        more.push(copy);
+                    }
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            given.extend(more);
+        }
+        // whether constraint `name` of `table` is one named (all of them, for ALL): its schema too, where one was given
+        let hits = |table: &str, name: &str| {
+            given.is_empty()
+                || given.iter().any(|(s, n)| n == name && s.as_deref().is_none_or(|s| schema_part(table) == s))
+        };
         let now: Vec<(String, String, String)> = {
             let mut st = self.state.lock().unwrap();
-            let all = [String::new()]; // ALL: the empty name
-            for n in if names.is_empty() { &all[..] } else { names } {
-                st.fk_modes.push((n.clone(), deferred));
+            match given.is_empty() {
+                true => st.fk_modes.push((String::new(), None, deferred)), // ALL: the empty name
+                false => {
+                    for (schema, n) in &given {
+                        st.fk_modes.push((n.clone(), schema.clone(), deferred));
+                    }
+                }
             }
             match deferred {
                 true => vec![],
                 false => {
-                    let (mine, rest) = std::mem::take(&mut st.deferred)
-                        .into_iter()
-                        .partition(|(_, fk, _)| names.is_empty() || names.contains(fk));
+                    let (mine, rest) =
+                        std::mem::take(&mut st.deferred).into_iter().partition(|(t, fk, _)| hits(t, fk));
                     st.deferred = rest;
                     // (their events fire now: none is pending after)
-                    st.pending_events.retain(|(_, fk)| !names.is_empty() && !names.contains(fk));
+                    st.pending_events.retain(|(t, fk)| !hits(t, fk));
                     mine
                 }
             }
@@ -41045,12 +41363,11 @@ impl Session {
             // (kept for COMMIT all the same: a ROLLBACK TO a savepoint before it may bring a duplicate back)
             let due: Vec<DeferredUnique> = {
                 let st = self.state.lock().unwrap();
-                let mine = |d: &&DeferredUnique| names.is_empty() || names.contains(&d.constraint);
-                st.deferred_uniques.iter().filter(mine).cloned().collect()
+                st.deferred_uniques.iter().filter(|d| hits(&d.table, &d.constraint)).cloned().collect()
             };
             write_unique_fixes(db, self.target(), verify_deferred_uniques(&v, &due)?)?;
             let mut st = self.state.lock().unwrap();
-            for d in st.deferred_uniques.iter_mut().filter(|d| names.is_empty() || names.contains(&d.constraint)) {
+            for d in st.deferred_uniques.iter_mut().filter(|d| hits(&d.table, &d.constraint)) {
                 d.checked = true;
             }
         }
@@ -41058,9 +41375,7 @@ impl Session {
         if !deferred {
             let due: Vec<DeferredTrig> = {
                 let mut st = self.state.lock().unwrap();
-                let (mine, rest) = std::mem::take(&mut st.deferred_trigs)
-                    .into_iter()
-                    .partition(|d| names.is_empty() || names.contains(&d.2));
+                let (mine, rest) = std::mem::take(&mut st.deferred_trigs).into_iter().partition(|d| hits(&d.1, &d.2));
                 st.deferred_trigs = rest;
                 mine
             };
@@ -41074,7 +41389,129 @@ impl Session {
             let (_, b) = t.saves.pop().unwrap();
             db.merge(&b, crate::Resolve::Fail)?;
         }
+        // (and in the other worlds it reached: a savepoint spans them all)
+        for a in &mut t.away {
+            while a.saves.len() > from {
+                db.merge(a.saves.last().unwrap(), crate::Resolve::Fail)?;
+                a.saves.pop();
+            }
+        }
         t.snaps.truncate(from + 1);
+        Ok(())
+    }
+
+    /// COMMIT, for a world the transaction reached and left (see `Away`), its savepoints released into its fork
+    /// already: the constraint triggers it put off there fire on that fork, the keys it put off there are checked on
+    /// it, and what the fork merges with comes back (a sequence it altered over another session's commit takes its
+    /// definition), as for the world the transaction ends in.
+    fn settle_away(&self, db: &Db, a: &mut Away) -> Result<crate::MergeOptions> {
+        fire_deferred(db, &a.branch, std::mem::take(&mut a.deferred_trigs), &self.state)?;
+        let mut notes = std::mem::take(&mut a.deferred);
+        notes.extend(std::mem::take(&mut self.state.lock().unwrap().deferred)); // (what its triggers put off)
+        verify_deferred(&db.view_tx(&a.branch)?, &notes)?;
+        let mut uniques = std::mem::take(&mut a.deferred_uniques);
+        uniques.extend(std::mem::take(&mut self.state.lock().unwrap().deferred_uniques));
+        write_unique_fixes(db, &a.branch, verify_deferred_uniques(&db.view_tx(&a.branch)?, &uniques)?)?;
+        let mut st = self.state.lock().unwrap();
+        let mine = std::mem::replace(&mut st.held, a.held.take());
+        let picks = altered_over(db, &mut st, &a.branch, &a.world);
+        st.held = mine;
+        Ok(crate::MergeOptions { picks: picks?, ..Default::default() })
+    }
+
+    /// The transaction `t` rolled back: the session is in the world it began in again, as a SWITCH WORLD inside it
+    /// is undone with it (and a SET LOCAL chronos.world has nothing left to undo).
+    fn back_from(&mut self, t: &Tx) {
+        self.branch.clone_from(&t.began);
+        self.tx_world = None;
+    }
+
+    /// SWITCH WORLD or SET chronos.world inside a transaction: the transaction goes on in world `to`, on its fork of
+    /// it, made now if this is the first time it reaches it (with a fork for each savepoint open, which spans every
+    /// world), or the one it left there. What it did in the world it leaves waits on that world's fork, with what it
+    /// put off until COMMIT there, and COMMIT merges every world's fork, all or none (see `Core::merge_all`). An
+    /// agent goes only to a world it may change (one it may read, in a READ ONLY transaction). Refused in a
+    /// transaction that imported a snapshot, which reads that snapshot's world alone.
+    fn switch_in_tx(&mut self, db: &Db, to: &str) -> Result<()> {
+        if to == self.branch {
+            return Ok(());
+        }
+        let Some(t) = self.tx.as_ref() else { return Ok(()) };
+        if t.imported {
+            return err(
+                "0A000",
+                "a transaction that imported a snapshot (SET TRANSACTION SNAPSHOT) stays in its world: COMMIT or \
+                 ROLLBACK first",
+            );
+        }
+        if let Some(agent) = &self.agent {
+            db.as_agent(agent)?.may_enter(to, t.read_only)?;
+        }
+        db.world(to)?; // (a world, not a transaction's fork)
+        if db.private_world(to) {
+            return Err(crate::Error::NoBranch(to.into()).into());
+        }
+        let mut st = self.state.lock().unwrap();
+        let t = self.tx.as_mut().expect("in a transaction");
+        // the world it comes back to, or one it reaches now: forked as it is, a savepoint's fork for each open
+        let (branch, saves, back) = match t.away.iter().position(|a| a.world == to) {
+            Some(i) => {
+                let a = t.away.remove(i);
+                (a.branch.clone(), a.saves.clone(), Some(a))
+            }
+            None => {
+                let branch = format!("{TX_PREFIX}{}", new_id());
+                db.fork_info(to, &branch, crate::Info::new())?;
+                // (a SERIALIZABLE one's reads are kept before its savepoints' forks are made, which then share them:
+                // what it reads there is in what its COMMIT checks)
+                if t.iso == Iso::Serializable
+                    && let Err(e) = db.core.read_serializably(&branch)
+                {
+                    let _ = db.discard(&branch);
+                    return Err(e.into());
+                }
+                let mut saves: Vec<String> = vec![];
+                for k in 0..t.saves.len() {
+                    let from = saves.last().unwrap_or(&branch).clone();
+                    let sp = format!("{from}_sp{}", k + 1);
+                    if let Err(e) = db.fork_info(&from, &sp, crate::Info::new()) {
+                        for b in saves.iter().rev().chain([&branch]) {
+                            let _ = db.discard(b);
+                        }
+                        return Err(e.into());
+                    }
+                    saves.push(sp);
+                }
+                (branch, saves, None)
+            }
+        };
+        // the world it leaves, waiting with what it put off there
+        let names: Vec<String> = t.saves.iter().map(|(n, _)| n.clone()).collect();
+        let left = Away {
+            world: std::mem::replace(&mut self.branch, to.to_string()),
+            branch: std::mem::replace(&mut t.branch, branch),
+            saves: std::mem::take(&mut t.saves).into_iter().map(|(_, b)| b).collect(),
+            fresh: std::mem::take(&mut t.fresh),
+            deferred: std::mem::take(&mut st.deferred),
+            deferred_uniques: std::mem::take(&mut st.deferred_uniques),
+            unique_saves: std::mem::take(&mut st.unique_saves),
+            deferred_trigs: std::mem::take(&mut st.deferred_trigs),
+            pending_events: std::mem::take(&mut st.pending_events),
+            held: st.held.take(),
+        };
+        // (a world reached for the first time had put nothing off at any savepoint)
+        st.unique_saves = vec![vec![]; names.len()];
+        t.saves = names.into_iter().zip(saves).collect();
+        if let Some(a) = back {
+            t.fresh = a.fresh;
+            st.deferred = a.deferred;
+            st.deferred_uniques = a.deferred_uniques;
+            st.unique_saves = a.unique_saves;
+            st.deferred_trigs = a.deferred_trigs;
+            st.pending_events = a.pending_events;
+            st.held = a.held;
+        }
+        t.away.push(left);
         Ok(())
     }
 
@@ -41118,6 +41555,119 @@ impl Session {
             out.push(o);
         }
         Ok(out)
+    }
+
+    /// `sql`'s statements as a client sent them together (the HTTP API's `sql`), as Postgres runs a simple Query's:
+    /// several outside a transaction block are one implicit transaction (see `implicit_before`), committed after the
+    /// last, and the first error undoes it and skips the rest. `run` commits each statement as it runs.
+    pub fn run_script(&mut self, db: &Db, sql: &str, params: &[Value]) -> Result<Vec<Output>> {
+        let given: Vec<Option<Type>> = params.iter().map(Value::ty).collect();
+        let script = self.script(db, sql)?;
+        let mut imp = Implicit::new(&script);
+        let mut out = vec![];
+        let ran = self.script_steps(db, &script, &mut imp, params, &given, &mut out);
+        let ended = self.implicit_end(db, &mut imp, ran.is_ok());
+        ran.and(ended).map(|()| out)
+    }
+
+    fn script_steps(
+        &mut self,
+        db: &Db,
+        script: &Script,
+        imp: &mut Implicit,
+        params: &[Value],
+        given: &[Option<Type>],
+        out: &mut Vec<Output>,
+    ) -> Result<()> {
+        for i in 0..script.len() {
+            let s = self.next_statement(db, script, i)?;
+            if let Some(o) = self.implicit_before(db, imp, &s)? {
+                out.push(o);
+                continue;
+            }
+            let types = self.params(db, &s, given).inspect_err(|_| self.abort())?;
+            let mut o = self.execute(db, &s, params, &types).map_err(|e| script.locate(i, e))?;
+            self.show_regs(db, &mut o, &|_| true);
+            out.push(o);
+        }
+        Ok(())
+    }
+
+    /// Before statement `s` of a script of several sent together (a simple Query, the HTTP API's `sql`), Postgres's
+    /// implicit transaction block: outside a transaction one is opened, so the statements up to the end (or a COMMIT)
+    /// are all or nothing. In it, a BEGIN makes it the client's own block (what ran before it is in it, as in Postgres),
+    /// a COMMIT or ROLLBACK ends it, with Postgres's warning that no transaction was in progress, and SAVEPOINT, RELEASE,
+    /// ROLLBACK TO, COMMIT AND CHAIN and ALTER SYSTEM fail as Postgres fails them there (25P01, 25001); what can't run
+    /// in a transaction block (VACUUM, CREATE DATABASE, CREATE INDEX CONCURRENTLY, ...) fails with 25001 as it runs. A
+    /// world's statement (CREATE WORLD, USE WORLD, MERGE WORLD, ...), which Postgres has none of, commits the block
+    /// before it, runs on its own, and a new block opens after it. `Some(out)`: `s` is answered here, not to be run.
+    pub fn implicit_before(&mut self, db: &Db, imp: &mut Implicit, s: &Statement) -> Result<Option<Output>> {
+        if !imp.several {
+            return Ok(None);
+        }
+        let plain = |st: Stmt| Statement(st, PlanCache::default(), false);
+        if imp.open && self.tx.is_none() {
+            imp.open = false; // (a statement ended it)
+        }
+        if outside_tx(&s.0) && !matches!(s.0, Stmt::SetSystem(..)) {
+            if imp.open {
+                imp.open = false;
+                self.execute(db, &plain(Stmt::Commit), &[], &[])?;
+            }
+            return Ok(None);
+        }
+        if !imp.open {
+            // the client's own block, or a statement that begins or ends one (COMMIT or ROLLBACK here warns that no
+            // transaction is in progress, as in the block Postgres would have opened for it)
+            if self.tx.is_some() || s.ends_tx() {
+                return Ok(None);
+            }
+            self.execute(db, &plain(Stmt::Begin), &[], &[])?;
+            imp.open = true;
+        }
+        let only_in_block = |what: &str| err("25P01", format!("{what} can only be used in transaction blocks"));
+        match &s.0 {
+            Stmt::Begin => {
+                imp.open = false;
+                tag("BEGIN").map(Some)
+            }
+            Stmt::BeginRead(mode) => {
+                // (its READ ONLY and isolation level, as SET TRANSACTION sets them: an isolation level after a query
+                // is 25001, as in Postgres, and the implicit block is rolled back, the client left outside one)
+                self.execute(db, &plain(Stmt::SetReadOnly { mode: *mode, session: false }), &[], &[])?;
+                imp.open = false;
+                tag("BEGIN").map(Some)
+            }
+            Stmt::Commit | Stmt::Rollback | Stmt::PrepareTransaction => {
+                imp.open = false;
+                let out = self.execute(db, s, &[], &[]);
+                notice("WARNING", "there is no transaction in progress".into());
+                out.map(Some)
+            }
+            Stmt::Chain(commit) => only_in_block(if *commit { "COMMIT AND CHAIN" } else { "ROLLBACK AND CHAIN" }),
+            Stmt::Savepoint(_) => only_in_block("SAVEPOINT"),
+            Stmt::Release(_) => only_in_block("RELEASE SAVEPOINT"),
+            Stmt::RollbackTo(_) => only_in_block("ROLLBACK TO SAVEPOINT"),
+            Stmt::SetSystem(..) => err("25001", "ALTER SYSTEM cannot run inside a transaction block"),
+            _ => Ok(None),
+        }
+    }
+
+    /// After a script's statements (see `implicit_before`): its implicit transaction block, if one is open, commits,
+    /// or after a failure (`ok` false) rolls back, as Postgres's does after the last statement; the client is left
+    /// outside a block either way. A COMMIT that fails is the script's error.
+    pub fn implicit_end(&mut self, db: &Db, imp: &mut Implicit, ok: bool) -> Result<()> {
+        if !std::mem::take(&mut imp.open) || self.tx.is_none() {
+            return Ok(());
+        }
+        let plain = |st: Stmt| Statement(st, PlanCache::default(), false);
+        let done = if ok { self.execute(db, &plain(Stmt::Commit), &[], &[]).map(|_| ()) } else { Ok(()) };
+        // (a failed COMMIT has ended it already, as a refused one may not have)
+        if self.tx.is_some() {
+            self.abort();
+            let _ = self.execute(db, &plain(Stmt::Rollback), &[], &[]);
+        }
+        done
     }
 
     /// `sql`'s statements, parsed (see `Session::parse`); a syntax error anywhere stops them
@@ -41351,13 +41901,12 @@ impl Session {
         v.is_some_and(|v| matches!(v.to_lowercase().as_str(), "on" | "true" | "yes" | "1"))
     }
 
-    /// default_transaction_isolation: the level transactions begin at (READ COMMITTED unless set). One that asked
-    /// for SERIALIZABLE by its startup options gets what it was given before there was a READ COMMITTED: snapshots.
+    /// default_transaction_isolation: the level transactions begin at (READ COMMITTED unless set).
     fn default_iso(&self) -> Iso {
         let st = self.state.lock().unwrap();
         match st.local.get("default_transaction_isolation").or_else(|| st.settings.get("default_transaction_isolation"))
         {
-            Some(v) => Iso::parse(v).unwrap_or(Iso::RepeatableRead),
+            Some(v) => Iso::parse(v).unwrap_or(Iso::ReadCommitted),
             None => Iso::ReadCommitted,
         }
     }
@@ -41406,7 +41955,8 @@ impl Session {
         // a session's transaction world (`_tx_*`) is that session's own: no session is ever opened on one, however
         // its world was named (an API request's `branch`, a database name), as it would see and change another's
         // uncommitted rows
-        if db.private_world(self.branch.split_once('@').map_or(self.branch.as_str(), |(w, _)| w)) {
+        // (a function's own query runs in its caller's: `run_as_caller`)
+        if self.inner.is_none() && db.private_world(self.branch.split_once('@').map_or(self.branch.as_str(), |(w, _)| w)) {
             return err("3D000", format!("no branch \"{}\": connect to main or an existing branch", self.branch));
         }
         // COMMIT AND CHAIN, ROLLBACK AND CHAIN: the transaction ends as COMMIT or ROLLBACK ends it (its tag), and
@@ -41517,8 +42067,19 @@ impl Session {
         }
         .map(|(cap, agent)| Arc::new(Mem { cap, used: Default::default(), agent }));
         // who it runs as: what current_user says and the privilege checks check
-        let (current, session_who) = self.who_shared(db)?;
+        let (mut current, session_who) = self.who_shared(db)?;
+        if let Some(who) = self.inner.as_ref().and_then(|i| i.who.clone()) {
+            current = who;
+        }
         let ctx = Arc::new(Ctx {
+            caller: Arc::new(Caller {
+                agent: self.agent.clone(),
+                user: self.user.clone(),
+                masked: self.masked,
+                confined: self.confined,
+                ident: self.ident.clone(),
+                search_path: self.search_path.clone(),
+            }),
             listing: self.listing(s),
             cursors: self.cursors.keys().cloned().collect(),
             core: db.core.clone(),
@@ -41747,6 +42308,7 @@ impl Session {
             st.los.clear(); // and its large objects' descriptors, as Postgres closes them
             st.deferred.clear(); // and SET CONSTRAINTS's
             st.deferred_uniques.clear();
+            st.unique_saves.clear();
             st.pending_events.clear();
             st.fk_modes.clear();
             st.deferred_trigs.clear();
@@ -41848,14 +42410,19 @@ impl Session {
 
     /// `SET chronos.world`: SWITCH WORLD by another name. `SET LOCAL chronos.world`: the transaction runs in that
     /// world, and the session is back in its own at COMMIT or ROLLBACK, so a connection pooler that hands the
-    /// connection on after the transaction hands it on in its own world. Only before the transaction reads or
-    /// writes anything (25001 after), as the transaction is a fork of the world it began in, made again here.
+    /// connection on after the transaction hands it on in its own world. Before the transaction read or wrote
+    /// anything, the transaction is a fork of that world, made again here; after, it goes on in that world beside the
+    /// ones it was in, and COMMIT lands what it did in each of them at once (see `switch_in_tx`).
     fn set_world(&mut self, db: &Db, value: Option<&str>, local: bool, in_tx: bool) -> Result<Output> {
         // (RESET, or SET ... TO DEFAULT: the world the session logged in to)
         let name = value.map_or_else(|| self.login.clone(), str::to_string);
-        // an agent's session: the world it may read, as for SWITCH WORLD (see `agent_check`), which a SET doesn't reach
+        // an agent's session: the world it may read, as for SWITCH WORLD (see `agent_check`), which a SET doesn't
+        // reach; a transaction it takes there, one it may change (see `switch_in_tx`)
         if let Some(agent) = &self.agent {
-            db.as_agent(agent)?.may_read(&name)?;
+            match self.tx.as_ref().filter(|_| local) {
+                Some(t) => db.as_agent(agent)?.may_enter(&name, t.read_only)?,
+                None => db.as_agent(agent)?.may_read(&name)?,
+            }
         }
         if self.confined && name != self.branch {
             return confined_refused("SET chronos.world");
@@ -41868,18 +42435,22 @@ impl Session {
             notice("WARNING", "SET LOCAL can only be used in transaction blocks".into());
             return tag("SET");
         }
-        if self.tx.as_ref().is_some_and(|t| t.queried || t.imported || !t.saves.is_empty()) {
-            return err("25001", "SET LOCAL chronos.world must come before any query in the transaction");
-        }
         let (world, to) = self.world_to(db, &name)?;
         if to != world {
             return err("0A000", "SET LOCAL chronos.world takes a world as it is now, not one as it was (name@when)");
         }
         let Some(t) = self.tx.as_mut() else { return tag("SET") };
-        let branch = format!("{TX_PREFIX}{}", new_id());
-        db.fork_info(&to, &branch, crate::Info::new())?;
-        let _ = db.discard(&std::mem::replace(&mut t.branch, branch));
-        let was = std::mem::replace(&mut self.branch, to);
+        let was = self.branch.clone();
+        if !t.queried && !t.imported && t.saves.is_empty() && t.away.is_empty() {
+            // before anything ran: the transaction is a fork of that world instead, made again here
+            let branch = format!("{TX_PREFIX}{}", new_id());
+            db.fork_info(&to, &branch, crate::Info::new())?;
+            let _ = db.discard(&std::mem::replace(&mut t.branch, branch));
+            self.branch = to;
+        } else {
+            // after: it goes on in that world too, and COMMIT lands what it did in each (see `switch_in_tx`)
+            self.switch_in_tx(db, &to)?;
+        }
         self.tx_world.get_or_insert(was); // (a second SET LOCAL still goes back to the session's own)
         tag("SET")
     }
@@ -41915,6 +42486,14 @@ impl Session {
                  ALTER SYSTEM SET protect_main = off; not by an agent or a client of the server",
             );
         }
+        // a SERIALIZABLE transaction's reads are kept from the statement after the one that made it so (BEGIN, SET
+        // TRANSACTION, or SET LOCAL chronos.world's new world), to be checked at its COMMIT; before a savepoint's fork,
+        // which then shares them (a second call does nothing)
+        if let Some(t) = &self.tx
+            && t.iso == Iso::Serializable
+        {
+            db.core.read_serializably(&t.branch)?;
+        }
         let control = takes_no_snapshot(&s.0);
         if !control && let Some(t) = &mut self.tx {
             t.queried = true;
@@ -41936,6 +42515,29 @@ impl Session {
             // DROP SERVER ... CASCADE drops the server's foreign tables after it, by a statement of their own:
             // outside a transaction, one of its own makes the whole all or nothing
             Stmt::Foreign(f) if !in_tx && foreign::drops_tables(f) => {
+                let plain = |st: Stmt| Statement(st, PlanCache::default(), false);
+                self.step(db, &plain(Stmt::Begin), &[], &[])?;
+                let out = self.step(db, s, params, types);
+                match &out {
+                    Ok(_) => {
+                        self.step(db, &plain(Stmt::Commit), &[], &[])?;
+                    }
+                    Err(_) => {
+                        let _ = self.step(db, &plain(Stmt::Rollback), &[], &[]);
+                    }
+                }
+                out
+            }
+            // a TRUNCATE whose tables have TRUNCATE triggers: outside a transaction, one of its own makes it and what
+            // they do all or nothing (an AFTER trigger that raises puts the rows back)
+            Stmt::Truncate { tables, cascade, only, .. }
+                if !in_tx
+                    && db.view_tx(&self.branch).is_ok_and(|v| {
+                        Exec::truncate_targets(&v, tables, *cascade, only, false).is_ok_and(|all| {
+                            all.iter().any(|t| t.triggers.iter().any(|x| x.events.contains(&functions::Event::Truncate)))
+                        })
+                    }) =>
+            {
                 let plain = |st: Stmt| Statement(st, PlanCache::default(), false);
                 self.step(db, &plain(Stmt::Begin), &[], &[])?;
                 let out = self.step(db, s, params, types);
@@ -42444,6 +43046,9 @@ impl Session {
                         read_only_at: vec![],
                         iso: self.default_iso(),
                         fresh: vec![],
+                        began: self.branch.clone(),
+                        away: vec![],
+                        world_at: vec![],
                     });
                 } else {
                     notice("WARNING", "there is already a transaction in progress".into());
@@ -42533,8 +43138,8 @@ impl Session {
                     db.core.release_intents(self.id);
                     self.cursors.retain(|_, c| !c.tx); // (it rolls back: its cursors close, WITH HOLD ones too)
                     let snap = t.snaps.first().cloned();
-                    t.drop_saves(db, 0);
-                    let _ = db.discard(&t.branch);
+                    t.discard_all(db);
+                    self.back_from(&t);
                     self.temp_end(&mut t, false);
                     {
                         let mut st = self.state.lock().unwrap();
@@ -42571,7 +43176,45 @@ impl Session {
                         .and_then(|_| {
                             // a sequence it altered over another session's commit takes its definition
                             let picks = altered_over(db, &mut self.state.lock().unwrap(), &t.branch, &self.branch)?;
-                            Ok(db.merge_with(&t.branch, &crate::MergeOptions { picks, ..Default::default() })?)
+                            let mut forks =
+                                vec![(t.branch.clone(), crate::MergeOptions { picks, ..Default::default() })];
+                            // the other worlds it reached: each fork checked as this one was, then all merged as one
+                            for a in &mut t.away {
+                                forks.push((a.branch.clone(), self.settle_away(db, a)?));
+                            }
+                            temp_unwind(0, true); // (what their triggers wrote to temporary tables)
+                            // (a world it only read has nothing to land: its fork goes as a rollback's does, so a READ
+                            // ONLY transaction needs no right to change the worlds it switched through)
+                            if forks.len() > 1 {
+                                let (mut wrote, read): (Vec<_>, Vec<_>) =
+                                    forks.drain(..).partition(|(b, _)| {
+                                        // (a fork whose rows it locked (FOR UPDATE) stays too: its merge checks them)
+                                        db.core.changed(b).map_or(true, |n| n > 0)
+                                            || db.core.born_written(b).map_or(true, |(_, w)| w)
+                                    });
+                                // (a SERIALIZABLE one: what it read in the worlds it didn't write is checked with its
+                                // writes, under the same locks, or two could each write what the other read; and so
+                                // when it wrote none, as its worlds' snapshots were taken as it reached each, so one
+                                // read before another transaction's commit and one after can't both stand)
+                                let serial = t.iso == Iso::Serializable;
+                                for (b, mut o) in read {
+                                    match serial {
+                                        true => {
+                                            o.serial_read = true;
+                                            wrote.push((b, o));
+                                        }
+                                        false => {
+                                            let _ = db.discard(&b);
+                                        }
+                                    }
+                                }
+                                // (none written: nothing to land, nor a right to change any of them needed)
+                                if wrote.is_empty() {
+                                    return Ok(vec![]);
+                                }
+                                forks = wrote;
+                            }
+                            Ok(db.merge_all(&forks)?)
                         });
                     self.temp_end(&mut t, done.is_ok());
                     xact_state(t.txid, if done.is_ok() { XactState::Committed } else { XactState::Aborted });
@@ -42619,13 +43262,17 @@ impl Session {
                         Err(e) => {
                             restarting_end(self.id);
                             let snap = t.snaps.first().cloned();
-                            t.drop_saves(db, 0);
-                            let _ = db.discard(&t.branch);
+                            t.discard_all(db); // (none of the worlds it reached took anything)
+                            self.back_from(&t);
                             self.state.lock().unwrap().notes.clear();
                             if let Some(snap) = snap {
                                 self.set_restore(snap);
                             }
                             let message = match e.code {
+                                // (SERIALIZABLE's read check: Postgres's message as it is)
+                                "40001" if e.message.starts_with("could not serialize access due to read/write") => {
+                                    e.message
+                                }
                                 "40001" if e.message.starts_with("rows locked") => {
                                     format!("could not serialize access: {}; it was rolled back, retry it", e.message)
                                 }
@@ -42725,8 +43372,25 @@ impl Session {
                     return err("25P01", "SAVEPOINT can only be used in transaction blocks");
                 };
                 t.snaps.push(snap);
+                t.world_at.push(self.branch.clone());
                 let b = format!("{}_sp{}", t.top(), t.saves.len() + 1);
                 db.fork_info(t.top(), &b, crate::Info::new())?;
+                // (and one in each other world it reached: a savepoint spans them all)
+                let n = t.saves.len() + 1;
+                for k in 0..t.away.len() {
+                    let a = &t.away[k];
+                    let sp = format!("{}_sp{n}", a.top());
+                    if let Err(e) = db.fork_info(a.top(), &sp, crate::Info::new()) {
+                        let _ = db.discard(&b);
+                        for a in &mut t.away[..k] {
+                            let _ = db.discard(&a.saves.pop().unwrap_or_default());
+                        }
+                        t.snaps.pop();
+                        t.world_at.pop();
+                        return Err(e.into());
+                    }
+                    t.away[k].saves.push(sp);
+                }
                 if let Some(d) = &self.temp {
                     let _private = crate::acting_as(""); // its own database: see `temp_db`
                     let tb = format!("tx_sp{}", t.saves.len() + 1);
@@ -42735,6 +43399,18 @@ impl Session {
                 }
                 t.read_only_at.push(t.read_only);
                 t.saves.push((name.clone(), b));
+                // (the unique checks put off so far, which a ROLLBACK TO it comes back to)
+                let mut st = self.state.lock().unwrap();
+                let at = t.saves.len() - 1;
+                st.unique_saves.truncate(at);
+                let now = st.deferred_uniques.clone();
+                st.unique_saves.push(now);
+                drop(st);
+                // (and each other world's it reached, which a ROLLBACK TO it comes back to there)
+                for a in &mut t.away {
+                    a.unique_saves.truncate(at);
+                    a.unique_saves.push(a.deferred_uniques.clone());
+                }
                 tag("SAVEPOINT")
             }
             Stmt::Release(name) | Stmt::RollbackTo(name) => {
@@ -42751,6 +43427,8 @@ impl Session {
                     t.read_only = ro;
                 }
                 t.read_only_at.truncate(i);
+                let world_then = t.world_at.get(i).cloned();
+                t.world_at.truncate(i);
                 if what == "RELEASE" {
                     Self::release(db, t, i)?;
                     db.core.keep_intents_at(self.id, i); // (its row intents are the level's it was released into)
@@ -42780,12 +43458,26 @@ impl Session {
                     for l in st.rel_locks.iter_mut().filter(|l| l.2 > i) {
                         l.2 = i;
                     }
+                    st.unique_saves.truncate(i); // (their unique checks are the level's too)
                     held_savepoint(&mut st, self.id, i, false);
                     for c in st.portals.values_mut().filter(|c| c.depth > i) {
                         c.depth = i; // (PL/pgSQL's too)
                     }
                     for f in t.fresh.iter_mut().filter(|f| f.1 > i) {
                         f.1 = i;
+                    }
+                    // (and what the other worlds it reached put off, or made, at that level)
+                    for a in &mut t.away {
+                        a.unique_saves.truncate(i);
+                        if let Some((_, hs)) = &mut a.held {
+                            hs.iter_mut().filter(|h| h.depth > i).for_each(|h| h.depth = i);
+                        }
+                        for d in a.deferred_trigs.iter_mut().filter(|d| d.0 > i) {
+                            d.0 = i;
+                        }
+                        for f in a.fresh.iter_mut().filter(|f| f.1 > i) {
+                            f.1 = i;
+                        }
                     }
                     drop(st);
                     for c in self.cursors.values_mut().filter(|c| c.depth > i) {
@@ -42797,6 +43489,22 @@ impl Session {
                 let snap = t.snaps.get(i + 1).cloned();
                 t.drop_saves(db, i);
                 t.fresh.retain(|f| f.1 <= i);
+                // in every other world it reached too: back to the savepoint, which stays open there as well
+                for a in &mut t.away {
+                    a.fresh.retain(|f| f.1 <= i);
+                    a.deferred_trigs.retain(|d| d.0 <= i);
+                    if let Some(was) = a.unique_saves.get(i).cloned() {
+                        a.deferred_uniques = was;
+                    }
+                    // (its sequence holds taken since go too, as the world it is in's do: `held_savepoint`)
+                    if let Some((_, hs)) = &mut a.held {
+                        hs.retain(|h| h.depth <= i);
+                    }
+                    a.unique_saves.truncate(i + 1);
+                    let sp = format!("{}_sp{}", a.top(), i + 1);
+                    db.fork_info(a.top(), &sp, crate::Info::new())?;
+                    a.saves.push(sp);
+                }
                 db.core.release_intents_above(self.id, i);
                 let mut st = self.state.lock().unwrap();
                 st.notes.retain(|(depth, ..)| *depth <= i);
@@ -42817,6 +43525,11 @@ impl Session {
                 st.rel_locks.retain(|l| l.2 <= i);
                 held_savepoint(&mut st, self.id, i, true); // (the sequences it altered since)
                 st.portals.retain(|_, c| c.depth <= i); // (PL/pgSQL's opened since too)
+                // the unique checks put off since go, with the rows that needed them; those from before stay
+                if let Some(was) = st.unique_saves.get(i).cloned() {
+                    st.deferred_uniques = was;
+                }
+                st.unique_saves.truncate(i + 1);
                 drop(st);
                 self.cursors.retain(|_, c| c.depth <= i); // the ones declared since are closed
                 let b = format!("{}_sp{}", t.top(), i + 1);
@@ -42843,20 +43556,35 @@ impl Session {
                     }
                 }
                 t.read_only_at.push(t.read_only);
+                t.world_at.extend(world_then.clone());
                 t.saves.push((name.clone(), b));
                 t.failed = false;
                 if let Some(snap) = snap {
                     t.snaps.push(snap.clone());
                     self.set_restore(snap); // its SETs are undone, its own stay
                 }
+                // and a SWITCH WORLD since: back in the world it was in then (whose fork is as it was then)
+                if let Some(w) = world_then.filter(|w| *w != self.branch) {
+                    self.switch_in_tx(db, &w)?;
+                }
                 tag("ROLLBACK")
             }
             Stmt::UseBranch(b, noun) => {
+                let (world, to) = self.world_to(db, b)?;
                 if in_tx {
-                    return no_tx();
+                    // the transaction goes on in that world, and the session stays there once it commits (a
+                    // ROLLBACK takes it back to the world it began in)
+                    if to != world {
+                        return err(
+                            "0A000",
+                            format!("SWITCH WORLD inside a transaction takes a world as it is now, not {b}"),
+                        );
+                    }
+                    self.switch_in_tx(db, &to)?;
+                    self.tx_world = None; // (it outlasts a SET LOCAL chronos.world before it, as a SET does)
+                } else {
+                    self.branch = to;
                 }
-                let (_, to) = self.world_to(db, b)?;
-                self.branch = to;
                 tag(if *noun == "WORLD" { "SWITCH WORLD" } else { "USE BRANCH" })
             }
             Stmt::CreateBranch { .. }
@@ -43499,6 +44227,8 @@ fn changing_tag(s: &Stmt) -> Option<String> {
         | Stmt::Noop(_)
         | Stmt::NoopNotice(..)
         | Stmt::NoopNotices(..) => return None,
+        // (SWITCH WORLD and USE WORLD move the session or its transaction, changing nothing: a READ ONLY one may)
+        Stmt::UseBranch(..) => return None,
         s if safe::reach(s) == Reach::Read => return None,
         // a query that changes something only through built-in functions (nextval, lo_create, ...): each of those
         // refuses itself as it is called, naming itself, as Postgres's PreventCommandIfReadOnly does
@@ -44227,6 +44957,7 @@ impl Statement {
             Stmt::ShowShippingDelay => return fixed(&[("wal_shipping_delay", Type::Text)]),
             Stmt::ShowSystem(crate::Setting::WorldIdleTtl) => return fixed(&[("world_idle_ttl", Type::Interval)]),
             Stmt::ShowSystem(crate::Setting::AuditRetention) => return fixed(&[("audit_retention", Type::Interval)]),
+            Stmt::ShowSystem(crate::Setting::ScrubInterval) => return fixed(&[("scrub_interval", Type::Interval)]),
             Stmt::ShowSystem(
                 k @ (crate::Setting::ProtectMain
                 | crate::Setting::OutboxKeepPayloads
@@ -45067,11 +45798,14 @@ impl Statement {
             Stmt::ShowSystem(k) => {
                 let v = db.setting(*k);
                 let v = match k {
-                    crate::Setting::WorldIdleTtl => Value::Interval(time::Interval {
+                    crate::Setting::WorldIdleTtl | crate::Setting::ScrubInterval => Value::Interval(time::Interval {
                         months: 0,
                         days: (v / 86_400_000) as i32,
                         micros: (v % 86_400_000) as i64 * 1000,
                     }),
+                    crate::Setting::ScrubMbPerSec => {
+                        Value::Int((if v == 0 { crate::scrub::DEFAULT_MB_PER_SEC } else { v }) as i64)
+                    }
                     crate::Setting::AuditRetention => {
                         let v = db.audit_retention_ms();
                         Value::Interval(time::Interval {
@@ -45349,6 +46083,7 @@ impl Statement {
                     target: *target,
                     confirm_deletes: *confirm_deletes,
                     operation: None,
+                    serial_read: false,
                 };
                 if let Some(n) = chunks {
                     if *dry
@@ -47434,6 +48169,8 @@ pub(crate) type Listeners = Mutex<Vec<(String, String, std::sync::Weak<Inbox>)>>
 /// What a statement's `CtxFn`s reach past its rows (set by `Session::execute`, read through
 /// `STOP`).
 struct Ctx {
+    /// who the session is, for query text a function runs (`run_as_caller`): as this session, never as nobody
+    caller: Arc<Caller>,
     /// the session's prepared statements and cursors, for pg_prepared_statements and pg_cursors
     listing: Listing,
     /// the names of the cursors the session DECLAREd (not its portals'): one namespace with PL/pgSQL's, whose
@@ -47530,8 +48267,12 @@ struct SessState {
     /// unique keys the transaction let two rows hold until COMMIT (see `put_off_unique`): the table, the constraint,
     /// the key's entry, and the rows that held it or took it since; checked against how things end up
     deferred_uniques: Vec<DeferredUnique>,
-    /// SET CONSTRAINTS, in order: a constraint's name (empty: ALL), and whether it defers
-    fk_modes: Vec<(String, bool)>,
+    /// `deferred_uniques` as each open savepoint found them, by its place: a ROLLBACK TO one puts them back, so a check
+    /// put off since goes with the rows that needed it
+    unique_saves: Vec<Vec<DeferredUnique>>,
+    /// SET CONSTRAINTS, in order: a constraint's name (empty: ALL), the schema it was named in (its table's: none,
+    /// any), and whether it defers
+    fk_modes: Vec<(String, Option<String>, bool)>,
     /// constraint triggers the transaction put off until COMMIT, in order (see `defer_trigger`)
     deferred_trigs: Vec<DeferredTrig>,
     channels: usize, // LISTENs
@@ -47949,6 +48690,9 @@ struct SavedSettings {
     local: HashMap<String, String>,
     settings: HashMap<String, String>,
     names: Vec<String>,
+    /// how many set_config()'s of the session's own settings were queued when the call began (see
+    /// `SessState::own_set`)
+    queued: usize,
 }
 
 impl FunctionSettings {
@@ -47968,17 +48712,29 @@ impl FunctionSettings {
             }
         }
         let names = names.iter().map(|(n, _)| n.clone()).collect();
+        let queued = st.own_set.len();
         drop(st);
-        FunctionSettings { saved: Some(SavedSettings { ctx, local, settings, names }) }
+        FunctionSettings { saved: Some(SavedSettings { ctx, local, settings, names, queued }) }
     }
 
     pub(super) fn leave(self, ok: bool) {
-        let Some(SavedSettings { ctx, local, settings, names }) = self.saved else { return };
+        let Some(SavedSettings { ctx, local, settings, names, queued }) = self.saved else { return };
         let mut st = ctx.state.lock().unwrap();
         if !ok {
             (st.local, st.settings) = (local, settings);
+            let n = queued.min(st.own_set.len());
+            st.own_set.truncate(n);
             return;
         }
+        // (a set_config(..., true) the body queued of a setting its SET clauses give ends with the call, as SET
+        // LOCAL's does; one not LOCAL stays)
+        let from = queued.min(st.own_set.len());
+        let after: Vec<(String, Option<String>, bool)> = st
+            .own_set
+            .drain(from..)
+            .filter(|(n, _, local)| !(*local && names.iter().any(|x| x.eq_ignore_ascii_case(n))))
+            .collect();
+        st.own_set.extend(after);
         for n in names {
             // (still in force from the function, or SET LOCAL inside it: as before the call; SET inside it removed it)
             if let std::collections::hash_map::Entry::Occupied(mut e) = st.local.entry(n) {
@@ -49407,6 +50163,12 @@ fn seq_default(e: &Expr) -> Option<String> {
 /// default out afresh for each row. Chronos does too for the ones `Auto` and `seq_default`
 /// stand for; it keeps any other default as one value, worked out when the default is set.
 fn per_row(e: &Expr) -> bool {
+    per_row_with(e, &|_| true)
+}
+
+/// `per_row`, with a call of a function made with CREATE FUNCTION as `call` says (a generated column's and an index
+/// expression's may call an IMMUTABLE one: see `calls_immutable`).
+fn per_row_with(e: &Expr, call: &dyn Fn(&Call) -> bool) -> bool {
     use funcs::Scalar::{Age, Random, RandomNormal, SetSeed};
     let mut found = false;
     walk(e, &mut |x| {
@@ -49434,11 +50196,80 @@ fn per_row(e: &Expr) -> bool {
                     | CtxFn::CurrentRole
                     | CtxFn::SessionUser
             ),
-            Expr::Call(_) => true,
+            Expr::Call(c) => call(c),
             _ => false,
         }
     });
     found
+}
+
+/// Whether every call in `e` of a function made with CREATE FUNCTION is of an IMMUTABLE one, in the world the
+/// statement runs in: Postgres takes a function's declared volatility on trust, in a generated column, an index's
+/// expression and its WHERE. (A call none or more than one of its functions could take is not.)
+fn calls_immutable(e: &Expr) -> bool {
+    let mut calls: Vec<Call> = vec![];
+    walk(e, &mut |x| {
+        if let Expr::Call(c) = x
+            && !c.builtin
+        {
+            calls.push((**c).clone());
+        }
+    });
+    if calls.is_empty() {
+        return true;
+    }
+    let immutable = |f: &functions::Function| f.volatility == functions::Volatility::Immutable;
+    catalog::with_world_view(|v| {
+        Ok(calls.iter().all(|c| match &c.def {
+            Some(f) => immutable(f),
+            None => functions::named(v, &c.name).is_ok_and(|fs| {
+                let fit: Vec<_> = fs.iter().filter(|f| f.takes(c.args.len()) || f.variadic).collect();
+                !fit.is_empty() && fit.iter().all(|f| immutable(f))
+            }),
+        }))
+    })
+    .unwrap_or(false)
+}
+
+/// A call of a function made with CREATE FUNCTION where no query runs it (an index's expression or WHERE, a generated
+/// column): run as a statement of its own would run it, read-only, in the world the running statement reads. Only an
+/// IMMUTABLE one is let in where this runs (see `calls_immutable`).
+fn call_alone(c: &Call, args: Vec<Value>, cols: &[Col]) -> Result<Value> {
+    let not_here = || {
+        let why = "functions made with CREATE FUNCTION run in queries";
+        err(UNSUPPORTED, format!("{}() can't be used here: {why}", written(&c.name)))
+    };
+    let Ok((core, world)) = catalog::world_owner() else { return not_here() };
+    let Some(db) = core.db() else { return not_here() };
+    let nest = Nest::default();
+    let x = Exec {
+        db: &db,
+        branch: &world,
+        params: &[],
+        types: &[],
+        declared: &[],
+        subs: Default::default(),
+        working: Default::default(),
+        trace: Default::default(),
+        arm: Default::default(),
+        arms: Default::default(),
+        given: Default::default(),
+        plans: None,
+        output: false,
+        nest: &nest,
+        readonly: true,
+        ctes: Default::default(),
+        dml_rows: Default::default(),
+        routes: Default::default(),
+        quiet: Default::default(),
+        inheriting: Default::default(),
+        paths: Default::default(),
+        fk_copies: Default::default(),
+        moves: Default::default(),
+        transition: Default::default(),
+        after_rows: Default::default(),
+    };
+    x.call_function(c, args, cols)
 }
 
 /// Whether a per-row default gives each row of one statement a value of its own (random(), a
@@ -52447,6 +53278,19 @@ impl Exec<'_> {
         Ok(Output::tag(format!("DROP {}", kind.to_uppercase())))
     }
 
+    /// Restarts counter `id` (see `restart_counter`); inside a statement, noted as it was before, to put back if the
+    /// statement or the block it runs in is undone (see `Nest::counters`), as DROP TABLE's are.
+    fn restart_noted(&self, id: &str, origin: Option<String>, def: Option<&SeqDef>) -> Result<()> {
+        let inside = self.nest.state.borrow().is_some();
+        let was = self.db.core.sequence_mark(id);
+        restart_counter(self.db, id, origin, def)?;
+        if inside {
+            let after = self.db.core.sequence_mark(id); // (moved since, by another world: not rewound)
+            self.nest.counters.borrow_mut().push((id.to_string(), was, after));
+        }
+        Ok(())
+    }
+
     /// What DROP TABLE (VIEW, ...) writes, worked out in `v`, and the serial columns' counters to restart after. What
     /// goes with them is said in a NOTICE, or with `said` added to it (for a statement that says it with its own).
     fn drop_relation_writes(
@@ -52732,6 +53576,15 @@ impl Exec<'_> {
         }
         // foreign keys of other tables referencing the dropped ones
         for mut o in schemas(v)?.into_iter().filter(|o| !dropped(&o.name)) {
+            // (and DISABLE TRIGGER ALL's state of a dropped table's foreign keys to it: see `Table::ri_off`)
+            let off_gone = |k: &String| k.split_once('/').is_some_and(|(on, _)| dropped(on));
+            if !o.fks.iter().any(|f| dropped(&f.table)) {
+                if o.ri_off.iter().any(off_gone) {
+                    o.ri_off.retain(|k| !off_gone(k));
+                    w.push((schema_key(&o.name), Some(schema_json(&o))));
+                }
+                continue;
+            }
             let Some(f) = o.fks.iter().find(|f| dropped(&f.table)) else { continue };
             if !cascade {
                 return Err(SqlError {
@@ -52754,7 +53607,9 @@ impl Exec<'_> {
                     w.push((r?.0, None));
                 }
             }
+            let gone_fks: Vec<String> = o.fks.iter().filter(|f| dropped(&f.table)).map(|f| f.name.clone()).collect();
             o.fks.retain(|f| !dropped(&f.table));
+            o.ri_off.retain(|k| !off_gone(k) && !gone_fks.contains(k));
             w.push((schema_key(&o.name), Some(schema_json(&o))));
         }
         for (n, k) in &gone {
@@ -53280,89 +54135,105 @@ impl Exec<'_> {
         Ok(Output::tag("ALTER SEQUENCE"))
     }
 
+    /// The tables a TRUNCATE empties, as Postgres's ExecuteTruncate finds them before it fires a trigger: those
+    /// named, those below them (unless ONLY) and, with CASCADE, those whose foreign keys reference one (each named in a
+    /// NOTICE when `say`); refused without CASCADE when something else references one, or without the TRUNCATE
+    /// privilege on any of them.
+    fn truncate_targets(v: &View, tables: &[String], cascade: bool, only: &[String], say: bool) -> Result<Vec<Table>> {
+        let mut all: Vec<Table> = vec![];
+        for n in tables {
+            if relation_kind(v, n)?.is_some_and(|k| k != "table") {
+                return err("42809", format!("\"{n}\" is not a table"));
+            }
+            let t = need_table(v, n)?;
+            // the tables below it go too, unless ONLY
+            let below = if only.contains(n) {
+                if t.hier.part.is_some() {
+                    return Err(hier::truncate_only());
+                }
+                vec![]
+            } else {
+                hier::descendants(v, &t)?
+            };
+            for t in std::iter::once(t).chain(below) {
+                if !all.iter().any(|x| x.name == t.name) {
+                    all.push(t);
+                }
+            }
+        }
+        // the tables whose foreign keys reference one of `of` and that aren't in `all`
+        // (a foreign key to a partitioned table is one to each of its partitions)
+        let every = schemas(v)?;
+        let referencing = |of: &[Table], all: &[Table]| -> Result<Vec<Table>> {
+            let mut named = vec![];
+            for t in of {
+                named.extend(hier::with_ancestors(v, t)?);
+            }
+            Ok(every
+                .iter()
+                .filter(|o| !all.iter().any(|x| x.name == o.name))
+                .filter(|o| o.fks.iter().any(|f| named.contains(&f.table)))
+                .cloned()
+                .collect())
+        };
+        if cascade {
+            // as Postgres's ExecuteTruncateGuts: a round at a time, each table it adds named
+            loop {
+                let more = referencing(&all, &all)?;
+                if more.is_empty() {
+                    break;
+                }
+                for o in more.iter().filter(|_| say) {
+                    notice("NOTICE", format!("truncate cascades to table \"{}\"", rel_part(&o.name)));
+                }
+                all.extend(more);
+            }
+        } else {
+            // as heap_truncate_check_FKs: the first table (in the order named) something else references
+            for t in &all {
+                if let Some(o) = referencing(std::slice::from_ref(t), &all)?.first() {
+                    let (name, by) = (rel_part(&t.name), rel_part(&o.name));
+                    return Err(SqlError {
+                        code: UNSUPPORTED,
+                        message: "cannot truncate a table referenced in a foreign key constraint".into(),
+                        info: Some(Box::new(Violation {
+                            detail: Some(format!("Table \"{by}\" references \"{name}\".")),
+                            hint: Some(format!(
+                                "Truncate table \"{by}\" at the same time, or use TRUNCATE ... CASCADE."
+                            )),
+                            ..Violation::default()
+                        })),
+                    });
+                }
+            }
+        }
+        // TRUNCATE on every table it empties: those below the named ones and those CASCADE adds too
+        if let Some(who) = roles::checked() {
+            for t in &all {
+                if let Some(o) = acl::rel(v, &t.name)?
+                    && !o.has(&who, acl::TRUNCATE)
+                {
+                    return Err(o.denied());
+                }
+            }
+        }
+        Ok(all)
+    }
+
     /// TRUNCATE: every row of the tables goes, in one write; tables whose foreign keys reference
     /// them go with CASCADE (else 0A000). RESTART IDENTITY starts their serial columns' counters
     /// over, which every world shares: at COMMIT in a transaction; for an agent without
     /// 'write_main', never (they keep counting, unlike Postgres; see `restart_counter`).
     fn truncate(&self, tables: &[String], restart: bool, cascade: bool, only: &[String]) -> Result<Output> {
-        let (_, (serials, emptied)) = self.db.batch_with(self.branch, |v| {
-            let mut all: Vec<Table> = vec![];
-            for n in tables {
-                if relation_kind(v, n)?.is_some_and(|k| k != "table") {
-                    return err("42809", format!("\"{n}\" is not a table"));
-                }
-                let t = need_table(v, n)?;
-                // the tables below it go too, unless ONLY
-                let below = if only.contains(n) {
-                    if t.hier.part.is_some() {
-                        return Err(hier::truncate_only());
-                    }
-                    vec![]
-                } else {
-                    hier::descendants(v, &t)?
-                };
-                for t in std::iter::once(t).chain(below) {
-                    if !all.iter().any(|x| x.name == t.name) {
-                        all.push(t);
-                    }
-                }
-            }
-            // the tables whose foreign keys reference one of `of` and that aren't in `all`
-            // (a foreign key to a partitioned table is one to each of its partitions)
-            let every = schemas(v)?;
-            let referencing = |of: &[Table], all: &[Table]| -> Result<Vec<Table>> {
-                let mut named = vec![];
-                for t in of {
-                    named.extend(hier::with_ancestors(v, t)?);
-                }
-                Ok(every
-                    .iter()
-                    .filter(|o| !all.iter().any(|x| x.name == o.name))
-                    .filter(|o| o.fks.iter().any(|f| named.contains(&f.table)))
-                    .cloned()
-                    .collect())
-            };
-            if cascade {
-                // as Postgres's ExecuteTruncateGuts: a round at a time, each table it adds named
-                loop {
-                    let more = referencing(&all, &all)?;
-                    if more.is_empty() {
-                        break;
-                    }
-                    for o in &more {
-                        notice("NOTICE", format!("truncate cascades to table \"{}\"", rel_part(&o.name)));
-                    }
-                    all.extend(more);
-                }
-            } else {
-                // as heap_truncate_check_FKs: the first table (in the order named) something else references
-                for t in &all {
-                    if let Some(o) = referencing(std::slice::from_ref(t), &all)?.first() {
-                        let (name, by) = (rel_part(&t.name), rel_part(&o.name));
-                        return Err(SqlError {
-                            code: UNSUPPORTED,
-                            message: "cannot truncate a table referenced in a foreign key constraint".into(),
-                            info: Some(Box::new(Violation {
-                                detail: Some(format!("Table \"{by}\" references \"{name}\".")),
-                                hint: Some(format!(
-                                    "Truncate table \"{by}\" at the same time, or use TRUNCATE ... CASCADE."
-                                )),
-                                ..Violation::default()
-                            })),
-                        });
-                    }
-                }
-            }
-            // TRUNCATE on every table it empties: those below the named ones and those CASCADE adds too
-            if let Some(who) = roles::checked() {
-                for t in &all {
-                    if let Some(o) = acl::rel(v, &t.name)?
-                        && !o.has(&who, acl::TRUNCATE)
-                    {
-                        return Err(o.denied());
-                    }
-                }
-            }
+        // BEFORE TRUNCATE statement triggers, on every table it empties (those CASCADE adds and those below the named
+        // ones too), before anything is emptied: one that raises stops it
+        let all = Self::truncate_targets(&self.view()?, tables, cascade, only, true)?;
+        for t in &all {
+            self.fire_statement(t, functions::Event::Truncate, true, &[])?;
+        }
+        let (_, (serials, emptied)) = self.db.batch_with(self.branch, |v| -> Result<_> {
+            // (again, as the triggers left them)
+            let all = Self::truncate_targets(v, tables, cascade, only, false)?;
             let mut w = vec![];
             for t in &all {
                 for r in v.prefix(&format!("{}/", t.name))? {
@@ -53398,13 +54269,20 @@ impl Exec<'_> {
             for s in serials {
                 // at the START last committed, as Postgres reads it once it has the sequence's lock
                 match seq_def(&v, &s)?.map(|d| counting_def(self.db, &s, d, false, true)).transpose()? {
-                    Some(d) => restart_counter(self.db, &d.id, Some(format!("{} 0", d.start)), Some(&d))?,
-                    None => restart_counter(self.db, &s, None, None)?,
+                    Some(d) => self.restart_noted(&d.id, Some(format!("{} 0", d.start)), Some(&d))?,
+                    None => self.restart_noted(&s, None, None)?,
                 }
             }
         }
         // (for COPY FREEZE: see `Tx::fresh`, a function's TRUNCATE too)
         TRUNCATED.with_borrow_mut(|t| t.extend(tables.iter().map(|n| rel_part(n).to_string())));
+        // and AFTER TRUNCATE statement triggers, on every table it emptied (those CASCADE added and those below too)
+        let v = self.view()?;
+        for name in &emptied {
+            if let Some(t) = load(&v, name)? {
+                self.fire_statement(&t, functions::Event::Truncate, false, &[])?;
+            }
+        }
         Ok(Output::tag("TRUNCATE TABLE"))
     }
 }
@@ -53730,15 +54608,18 @@ fn catalog_query(branch: &str, name: &str, cat: &catalog::Catalog) -> Select {
     }
     // the world's own objects, every column Postgres has for them (see `catalog_objects`)
     if let Some((cols, rows)) = catalog_objects::objects(name, cat) {
-        if name.trim_start_matches("pg_catalog.") != "pg_proc" {
-            return whole_rows(name, cols, rows, 0);
-        }
-        // and the built-in functions, from a function's rows (3,286 of them: not a query of constants), before the
-        // world's own
+        let plain = name.trim_start_matches("pg_catalog.");
+        // and the built-in functions (or operators), from a function's rows (3,286 of them: not a query of
+        // constants), before the world's own
+        let (f, builtin): (&str, fn() -> usize) = match plain {
+            "pg_proc" => (BUILTIN_PROCS, || catalog_schema::builtin_proc_rows().len()),
+            "pg_operator" => (BUILTIN_ROWS[0], || catalog_schema::builtin_rows("pg_operator").len()),
+            _ => return whole_rows(name, cols, rows, 0),
+        };
         let empty = rows.is_empty();
-        let first = if empty { 0 } else { catalog_schema::builtin_proc_rows().len() };
+        let first = if empty { 0 } else { builtin() };
         let mut q = whole_rows(name, cols, rows, first);
-        let mut all = builtin_rows_query(BUILTIN_PROCS, "pg_proc");
+        let mut all = builtin_rows_query(f, plain);
         if !empty {
             let rest = std::mem::take(&mut q.set);
             all.set.push((SetOp::Union, true, Box::new(q)));
@@ -54721,6 +55602,45 @@ pub(super) struct Savepoint {
     undo: usize,
     /// how many counters a body's DROP TABLE had restarted (see `Nest::counters`)
     restarts: usize,
+    /// how many set_config()'s of the session's own settings the statement had queued (see `SessState::own_set`):
+    /// those the block queued after are taken back with it
+    own_set: Option<usize>,
+    /// how many counter restarts the transaction had queued for its COMMIT (see `SessState::restarts`): those the
+    /// block queued after are taken back with it
+    tx_restarts: Option<usize>,
+}
+
+/// How many counter restarts the running statement's transaction has queued for its COMMIT (see
+/// `SessState::restarts`); None outside a session's statement.
+fn tx_restarts_len() -> Option<usize> {
+    STOP.with_borrow(|s| s.as_ref().and_then(|s| s.ctx.as_ref().map(|c| c.state.lock().unwrap().restarts.len())))
+}
+
+/// Takes back the counter restarts queued after the first `n` (see `tx_restarts_len`), and the values counted from
+/// them (`SessState::fresh`).
+fn tx_restarts_back(n: usize) {
+    STOP.with_borrow(|s| {
+        if let Some(c) = s.as_ref().and_then(|s| s.ctx.as_ref()) {
+            let mut st = c.state.lock().unwrap();
+            st.restarts.truncate(n);
+            st.fresh.retain(|(_, at), _| *at < n);
+        }
+    });
+}
+
+/// How many set_config()'s of the settings the session keeps itself the running statement has queued (see
+/// `SessState::own_set`); None outside a session's statement.
+fn own_set_len() -> Option<usize> {
+    STOP.with_borrow(|s| s.as_ref().and_then(|s| s.ctx.as_ref().map(|c| c.state.lock().unwrap().own_set.len())))
+}
+
+/// Takes back the set_config()'s of the session's own settings queued after the first `n` (see `own_set_len`).
+fn own_set_back(n: usize) {
+    STOP.with_borrow(|s| {
+        if let Some(c) = s.as_ref().and_then(|s| s.ctx.as_ref()) {
+            c.state.lock().unwrap().own_set.truncate(n);
+        }
+    });
 }
 
 /// What a statement shares with the functions and triggers it runs. While it writes, it holds
@@ -54819,16 +55739,20 @@ impl<'a> Exec<'a> {
                     }
                 }
             })();
-            // (what index builds and a body's DDL wrote at once goes with it if it fails, and is its own if it doesn't)
-            match done.is_err() {
-                true => {
-                    self.undo_to(0);
-                    self.counters_back(0);
-                }
-                false => self.nest.undo.borrow_mut().clear(),
+            // (what index builds and a body's DDL wrote at once goes with it if it fails)
+            if done.is_err() {
+                self.undo_to(0);
+                self.counters_back(0);
             }
             done
         });
+        // (and if its rows are refused as they are written, a world's row budget: see `charge`), and is its own if
+        // neither fails
+        if done.is_err() {
+            self.undo_to(0);
+            self.counters_back(0);
+        }
+        self.nest.undo.borrow_mut().clear();
         self.nest.counters.borrow_mut().clear();
         let (_, out) = done?;
         Ok(out)
@@ -55125,7 +56049,14 @@ impl<'a> Exec<'a> {
         };
         // (what a body's DDL under way has noted so far is before the savepoint: see `run_stmt`)
         self.nest.undo.borrow_mut().extend(crate::undo_note_take());
-        Ok(Savepoint { rows, temp, undo: self.nest.undo.borrow().len(), restarts: self.nest.counters.borrow().len() })
+        Ok(Savepoint {
+            rows,
+            temp,
+            undo: self.nest.undo.borrow().len(),
+            restarts: self.nest.counters.borrow().len(),
+            own_set: own_set_len(),
+            tx_restarts: tx_restarts_len(),
+        })
     }
 
     /// Takes back the rows pushed since `sp`, and what functions wrote to temporary tables since.
@@ -55134,6 +56065,14 @@ impl<'a> Exec<'a> {
     fn rollback_to(&self, sp: Savepoint) {
         self.undo_to(sp.undo);
         self.counters_back(sp.restarts);
+        // (a set_config() of TimeZone, search_path, statement_timeout or role in the block is undone with it)
+        if let Some(n) = sp.own_set {
+            own_set_back(n);
+        }
+        // (and a restart of a counter the block's DROP TABLE or TRUNCATE queued for the transaction's COMMIT)
+        if let Some(n) = sp.tx_restarts {
+            tx_restarts_back(n);
+        }
         if let Some((n, s)) = sp.rows {
             self.nest.pending.borrow_mut().truncate(n);
             if let Some((_, st)) = self.nest.state.borrow_mut().as_mut() {
@@ -55363,6 +56302,25 @@ impl<'a> Exec<'a> {
             ddl => {
                 // (an agent's session acts for it: see `crate::acting_as`)
                 let agent = crate::disk::actor();
+                // a confined session (a rehearsal's) and MCP safe mode (no agent acts, but a model does) are held as
+                // an agent is: what their front door refuses, a DO block's EXECUTE or a function's body may not run
+                let confined =
+                    STOP.with_borrow(|st| st.as_ref().and_then(|st| st.ctx.as_ref()).is_some_and(|c| c.caller.confined));
+                if confined && let Some(what) = confined_refusal(ddl) {
+                    return confined_refused(what);
+                }
+                if agent.is_empty()
+                    && (crate::counters_fixed() || confined)
+                    && Statement(ddl.clone(), PlanCache::default(), false).access_in(self.db, self.branch) == Reach::World
+                {
+                    return Err(SqlError {
+                        code: "42501",
+                        message: "safe mode: world- and system-level statements (roles, agents, policies, settings, \
+                                  worlds) can't run from inside a function, trigger or DO block either"
+                            .into(),
+                        info: None,
+                    });
+                }
                 if !agent.is_empty() {
                     definer_refused(self.db, &agent, ddl)?;
                     // A statement reached through a dynamic EXECUTE, a function or trigger body, or a
@@ -56970,6 +57928,9 @@ impl Exec<'_> {
         if let ("crosstab", defs) = name.split_once(COLDEFS).unwrap_or((name, "")) {
             return self.crosstab(defs, a);
         }
+        if name == "memory_search" {
+            return self.memory_search(v, a);
+        }
         if name != "search" {
             return srf_rows(name, a);
         }
@@ -56981,6 +57942,25 @@ impl Exec<'_> {
         }
         if mask::on() {
             mask::search(v, table)?;
+        }
+        // as a SELECT of the table reads it: the role's SELECT on the table (the whole row comes back, so on the
+        // table, not on some of its columns); and none of its rows kept from this session by row-level security or a
+        // tenant hold, which search() has no way to filter by (a query with @@ or % reads the table through them)
+        let who = roles::checked();
+        if let Some(w) = &who
+            && let Some(o) = acl::rel(v, table)?
+            && !o.has(w, acl::SELECT)
+        {
+            return Err(o.denied());
+        }
+        if rls::limits(v, table, who.as_deref())? {
+            return err(
+                "42501",
+                format!(
+                    "search() can't read \"{table}\": row-level security or a tenant hold limits what this session \
+                     reads of it; query the table with @@ instead"
+                ),
+            );
         }
         let k = match a.get(2) {
             Some(Value::Int(k)) if *k >= 0 => *k as usize,
@@ -56999,6 +57979,75 @@ impl Exec<'_> {
                 let id = show_id(h.key.strip_prefix(&prefix).unwrap_or(&h.key)).into_owned();
                 let score = h.score.to_string().parse().unwrap_or(h.score as f64); // an f32's digits
                 vec![Value::Text(id), Value::Float(score), Value::Json(row)]
+            })
+            .collect())
+    }
+
+    /// `memory_search(query, scope [, k [, options]])`: agent memory's search (`crate::memory::search_with`) on this
+    /// statement's view, so `AS OF` and a transaction's own writes count. `scope` is a JSON object (`{"user_id": "u1"}`);
+    /// `options` takes the search's other arguments (`vector`, `tags`, `entities`, `kind`, `table`, ...).
+    fn memory_search(&self, v: &View, a: &[Value]) -> Result<Vec<Vec<Value>>> {
+        // a literal comes as text: read as the JSON it spells
+        let obj = |v: &Value| match v.to_json() {
+            Json::String(t) => serde_json::from_str::<Json>(&t).unwrap_or(Json::String(t)),
+            j => j,
+        };
+        let mut args = match a.get(3) {
+            None | Some(Value::Null) => Map::new(),
+            Some(o) => match obj(o) {
+                Json::Object(m) => m,
+                _ => return err(BAD_INPUT, "memory_search()'s options must be a JSON object"),
+            },
+        };
+        match &a[0] {
+            Value::Null => {}
+            q => {
+                args.insert("query".into(), Json::String(q.to_text()));
+            }
+        }
+        match obj(&a[1]) {
+            Json::Object(m) => {
+                args.insert("scope".into(), Json::Object(m));
+            }
+            Json::Null => return Ok(vec![]),
+            _ => return err(BAD_INPUT, "memory_search()'s scope must be a JSON object, like '{\"user_id\": \"u1\"}'"),
+        }
+        match a.get(2) {
+            Some(Value::Int(k)) if *k >= 0 => {
+                args.insert("k".into(), json!(k));
+            }
+            Some(Value::Null) | None => {}
+            Some(x) => return err(BAD_INPUT, format!("memory_search()'s limit must be a whole number, not {}", x.to_text())),
+        }
+        let table = args.get("table").and_then(Json::as_str).unwrap_or(crate::memory::TABLE).to_string();
+        crate::memory::plain(v, &table)?; // a SQL table's privileges and policies would be passed by
+        if mask::on() {
+            mask::search(v, &table)?;
+        }
+        // an agent's statement: what its row API calls would be refused (masks, row security, its tenant)
+        let agent = crate::disk::actor();
+        if !agent.is_empty() {
+            let refused = match row_security_refuses(self.db, &agent, self.branch, &[&table], true)? {
+                None => tenant_refuses(self.db, &agent, self.branch, &[&table], false)?,
+                m => m,
+            };
+            if let Some(m) = refused {
+                return err("42501", m);
+            }
+        }
+        let now = crate::disk::now_ms();
+        let found = crate::memory::search_with(&|q| v.find(q), now, &args)?;
+        Ok(found["memories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| {
+                vec![
+                    Value::Text(m["id"].as_str().unwrap_or_default().into()),
+                    Value::Float(m["score"].as_f64().unwrap_or(0.0)),
+                    Value::Text(m["content"].as_str().unwrap_or_default().into()),
+                    Value::Json(m.clone()),
+                ]
             })
             .collect())
     }
@@ -61696,6 +62745,8 @@ impl Exec<'_> {
             Table(String),
             /// a cast made from or to a base type (its from and to types)
             Cast(Type, Type),
+            /// a transform for it (its row's key, its language)
+            Transform(String, String),
         }
         /// What goes with type `n` (into `out`, each with the type it is made of, after what goes with it): the types
         /// made over it, then its columns, then the functions using it. `seen`: the types found already.
@@ -61728,6 +62779,9 @@ impl Exec<'_> {
                 for c in t.cols.iter().filter(uses) {
                     out.push((Gone::Column(t, c.name.clone()), n.to_string()));
                 }
+            }
+            for (key, lang) in userdefs::transforms_of(v, n)? {
+                out.push((Gone::Transform(key, lang), n.to_string()));
             }
             // a base type's functions and casts are said in the order they were made (its I/O functions first, as the
             // type needs them; said backwards, so put here backwards)
@@ -61777,6 +62831,7 @@ impl Exec<'_> {
                         Gone::Func(f) => format!("function {}", f.sig()),
                         Gone::Table(t) => format!("table {}", shown_name(t)),
                         Gone::Cast(from, to) => format!("cast from {} to {}", from.name(), to.name()),
+                        Gone::Transform(_, lang) => format!("transform for {} language {lang}", shown_type(on)),
                     };
                     (what, format!("type {}", shown_type(on)))
                 })
@@ -61845,6 +62900,7 @@ impl Exec<'_> {
                         userdefs::forget(&k);
                         writes.push((k, None));
                     }
+                    Gone::Transform(k, _) => writes.push((k, None)),
                 }
             }
             userdefs::forget_base(n);
@@ -63469,8 +64525,15 @@ impl Exec<'_> {
                     } else if let Some((on, fk)) = column_referenced(v, &t, t.cols[i].id)? {
                         return err_referenced(&format!("column {c}"), table, &on, &fk);
                     } else {
+                        // (each of them, and the uniques on the column, go together: none backs another's keys)
+                        let going: Vec<&str> = t
+                            .uniques
+                            .iter()
+                            .filter(|u| u.cols.contains(&id) || included.contains(&u.name))
+                            .map(|u| u.name.as_str())
+                            .collect();
                         for u in &included_uniques {
-                            if let Some((on, fk)) = unique_referenced(v, &t, u)? {
+                            if let Some((on, fk)) = unique_referenced_without(v, &t, u, &going)? {
                                 return Err(SqlError {
                                     code: "2BP01",
                                     message: format!(
@@ -63708,6 +64771,46 @@ impl Exec<'_> {
                     // the key keeps its name, as in Postgres
                     if t.has_key() {
                         t.pkey = Some(t.pkey_name());
+                    }
+                    // a generated column's or CHECK's own columns named with the table's name (`t.a`, `s.t.a`) lose
+                    // it, which the new name would not read as the table's own (Postgres keeps them as columns)
+                    let own: Vec<String> = t.cols.iter().map(|c| c.name.clone()).collect();
+                    let (schema, rel) = (schema_part(table).to_string(), rel_part(table).to_string());
+                    let is = |x: &Tok, n: &str| matches!(x, Tok::Word(w) | Tok::Ident(w) if w == n);
+                    let unqualified = |text: &str| -> Result<String> {
+                        let toks = lex(text)?;
+                        let col_at = |j: usize| {
+                            toks.get(j) == Some(&Tok::Sym("."))
+                                && toks.get(j + 1).is_some_and(|x| own.iter().any(|c| is(x, c)))
+                        };
+                        let (mut out, mut i) = (vec![], 0);
+                        while i < toks.len() {
+                            let free = i == 0 || toks[i - 1] != Tok::Sym(".");
+                            if free
+                                && is(&toks[i], &schema)
+                                && toks.get(i + 1) == Some(&Tok::Sym("."))
+                                && toks.get(i + 2).is_some_and(|x| is(x, &rel))
+                                && col_at(i + 3)
+                            {
+                                i += 4;
+                                continue;
+                            }
+                            if free && is(&toks[i], &rel) && col_at(i + 1) {
+                                i += 2;
+                                continue;
+                            }
+                            out.push(toks[i].clone());
+                            i += 1;
+                        }
+                        Ok(if out.len() == toks.len() { text.to_string() } else { tokens_sql(&out) })
+                    };
+                    for c in &mut t.cols {
+                        if let Some(g) = &c.generated {
+                            c.generated = Some(unqualified(g)?);
+                        }
+                    }
+                    for c in &mut t.checks {
+                        c.text = unqualified(&c.text)?;
                     }
                     renamed = Some(full);
                 }
@@ -64349,9 +65452,72 @@ impl Exec<'_> {
                     };
                     let (id, old_ty, old_oid, new_oid) =
                         (t.cols[i].id, t.cols[i].ty, col_oid(&t.cols[i]), col_oid(&retyped_col));
+                    // (an expression part on a made method's default, kept as its class, is the default of the
+                    // expression's new type, as a column's is below: or 42704 where that type has none)
+                    let mut retyped_t = t.clone();
+                    retyped_t.cols[i] = retyped_col.clone();
+                    let mut expr_classes: Vec<(usize, usize, String)> = vec![];
+                    for (xi, x) in t.indexes.iter().enumerate() {
+                        let Some(am) = x.builtin.as_ref().and(x.am.clone()) else { continue };
+                        let mut e = 0;
+                        for k in 0..x.cols.len() {
+                            if x.cols[k] != btree::EXPR {
+                                continue;
+                            }
+                            let text = x.exprs.get(e).cloned().unwrap_or_default();
+                            e += 1;
+                            let Some(n) = x.said_class(k) else { continue };
+                            let typed = |tt: &Table| -> Result<Type> { ty_of(&index_expr(tt, &text)?, &tt.cols, &[]) };
+                            let (Ok(was), Ok(now)) = (typed(&t), typed(&retyped_t)) else { continue };
+                            if was == now {
+                                continue;
+                            }
+                            let made_default = |ty: Type| -> Result<Option<String>> {
+                                let oid = i64::from(ty.oid());
+                                Ok(accessmethod::made_default_class(v, &am, ty, oid)?.or(
+                                    with_path_view(|w| accessmethod::made_default_class(w, &am, ty, oid))
+                                        .transpose()?
+                                        .flatten(),
+                                ))
+                            };
+                            if made_default(was)?.as_deref() != Some(n) {
+                                continue;
+                            }
+                            let Some(d) = made_default(now)? else {
+                                return err(
+                                    "42704",
+                                    format!(
+                                        "data type {} has no default operator class for access method \"{am}\"",
+                                        now.pg_name()
+                                    ),
+                                );
+                            };
+                            expr_classes.push((xi, k, d));
+                        }
+                    }
+                    for (xi, k, d) in expr_classes {
+                        if let Some(c) = t.indexes[xi].classes.get_mut(k) {
+                            *c = Some(d);
+                        }
+                    }
                     for x in &mut t.indexes {
                         let am = x.method().to_string();
                         for k in (0..x.cols.len()).filter(|&k| x.cols[k] == id) {
+                            // (contrib/bloom's classes are int4_ops and text_ops, each its type's default: a part left
+                            // to its default, or naming it, needs the new type's, as the index made again from its
+                            // definition, which leaves a default class out, would)
+                            if am == "bloom"
+                                && x.said_class(k).is_none_or(|n| indexam::is_default(&am, n, old_ty, old_oid))
+                                && indexam::class_of(&am, None, *ty, new_oid).is_none()
+                            {
+                                return err(
+                                    "42704",
+                                    format!(
+                                        "data type {} has no default operator class for access method \"{am}\"",
+                                        ty.pg_name()
+                                    ),
+                                );
+                            }
                             let Some(n) = x.said_class(k).map(String::from) else { continue };
                             // (a made method's default, kept as the index's class, is the new type's default: the
                             // definition Postgres makes the index again from leaves it out, so ResolveOpClass picks
@@ -65192,6 +66358,66 @@ impl Exec<'_> {
                 }
             }
         }
+        // DISABLE TRIGGER ALL's foreign keys (`Table::ri_off`) follow them: renamed with them and with the table,
+        // gone with them (so one made again under the name has its triggers on, as Postgres's new ones are)
+        let to_name = renamed.clone().unwrap_or_else(|| table.to_string());
+        let fk_now: Vec<(String, Option<String>)> = before
+            .fks
+            .iter()
+            .map(|f| {
+                let mut n = f.name.clone();
+                for (kind, a, b) in &moved {
+                    if *kind == REFS && *a == n {
+                        n.clone_from(b);
+                    }
+                }
+                let kept = t.fks.iter().any(|x| x.name == n) && !fresh.contains(&n);
+                (f.name.clone(), kept.then_some(n))
+            })
+            .collect();
+        let follow = |k: &str| -> Option<String> {
+            match k.split_once('/') {
+                Some((on, n)) if on == table => match fk_now.iter().find(|(a, _)| a == n) {
+                    Some((_, now)) => now.as_ref().map(|b| format!("{to_name}/{b}")),
+                    None => Some(format!("{to_name}/{n}")),
+                },
+                Some(_) => Some(k.to_string()),
+                None => match fk_now.iter().find(|(a, _)| a == k) {
+                    Some((_, now)) => now.clone(),
+                    None => Some(k.to_string()),
+                },
+            }
+        };
+        let follows = |off: &[String]| -> Vec<String> { off.iter().filter_map(|k| follow(k)).collect() };
+        t.ri_off = follows(&t.ri_off);
+        if renamed.is_some() || fk_now.iter().any(|(a, b)| b.as_ref() != Some(a)) {
+            for o in schemas(v)?.into_iter().filter(|o| o.name != *table) {
+                if !o.ri_off.iter().any(|k| k.split_once('/').is_some_and(|(on, _)| on == table)) {
+                    continue;
+                }
+                // (the table this statement already writes again, as it writes it)
+                let key = schema_key(&o.name);
+                let n = writes.len();
+                let written = |i: usize| if i < n { &writes[i] } else { &extra[i - n] };
+                let at = (0..n + extra.len()).rev().find(|&i| written(i).0 == key);
+                let mut o = match at.map(|i| written(i).1.clone()) {
+                    Some(Some(raw)) => parse_schema(&o.name, &raw)?,
+                    Some(None) => continue,
+                    None => o,
+                };
+                let off = follows(&o.ri_off);
+                if off == o.ri_off {
+                    continue;
+                }
+                o.ri_off = off;
+                let raw = schema_json(&o);
+                match at {
+                    Some(i) if i < n => writes[i].1 = Some(raw),
+                    Some(i) => extra[i - n].1 = Some(raw),
+                    None => extra.push((key, Some(raw))),
+                }
+            }
+        }
         match &renamed {
             None => {
                 writes.push((schema_key(table), Some(schema_json(&t))));
@@ -66027,8 +67253,11 @@ impl Exec<'_> {
                             return err("42P16", format!("column \"{name}\" has pseudo-type record"));
                         }
                         let e = index_expr(&t, text)?;
-                        let mut ok = no_subs([&e]);
-                        walk(&e, &mut |x| ok &= !matches!(x, Expr::Agg(..) | Expr::Window(_) | Expr::Func(Func::Now | Func::StatementTs | Func::ClockTs | Func::CurrentDate | Func::GenRandomUuid | Func::Ctx(_) | Func::Scalar(funcs::Scalar::Random | funcs::Scalar::RandomNormal), _)) && !matches!(x, Expr::Func(Func::Scalar(f), _) if pgcrypto::volatile(*f)));
+                        // (a call of a function made here: an IMMUTABLE one's, as Postgres trusts it)
+                        let mut ok = no_queries(&e) && calls_immutable(&e);
+                        walk(&e, &mut |x| ok &= !matches!(x, Expr::Agg(..) | Expr::Window(_) | Expr::Func(Func::Now | Func::StatementTs | Func::ClockTs | Func::CurrentDate | Func::GenRandomUuid | Func::Scalar(funcs::Scalar::Random | funcs::Scalar::RandomNormal), _)) && !matches!(x, Expr::Func(Func::Scalar(f), _) if pgcrypto::volatile(*f))
+                            // (the session's state, but a text search configuration's name: `'simple'::regconfig`)
+                            && !matches!(x, Expr::Func(Func::Ctx(c), _) if !matches!(c, CtxFn::RegOid(Reg::Config | Reg::Dictionary) | CtxFn::RegName(Reg::Config | Reg::Dictionary))));
                         if !ok {
                             return err("42P17", "an index expression can't use subqueries, aggregates or functions that change (now, random)");
                         }
@@ -66102,9 +67331,8 @@ impl Exec<'_> {
                 // (a made method's default, resolved, is kept: the index depends on it, as index_create records the
                 // class ResolveOpClass picked, and DROP OPERATOR CLASS finds it; pg_get_indexdef still leaves it out)
                 let class = match class {
-                    // (an expression's isn't: ALTER COLUMN TYPE can't follow an expression's type, so it is
-                    // resolved where the catalog is made, as before)
-                    None if said.builtin.is_some() && matches!(c, IndexPart::Col(_)) => {
+                    // (an expression's too, of the expression's type: ALTER COLUMN TYPE follows it there)
+                    None if said.builtin.is_some() => {
                         accessmethod::made_default_class(v, am, ty, oid)?
                             .or(with_path_view(|w| accessmethod::made_default_class(w, am, ty, oid)).transpose()?.flatten())
                     }
@@ -66121,7 +67349,7 @@ impl Exec<'_> {
             }
             if let Some(f) = filter {
                 let e = index_expr(&t, f)?;
-                if !no_subs([&e]) || ty_in(&e, &t.cols, &[], &[])? != Type::Bool {
+                if !no_queries(&e) || !calls_immutable(&e) || ty_in(&e, &t.cols, &[], &[])? != Type::Bool {
                     return err("42P17", "an index's WHERE must be a condition on the table's own columns");
                 }
             }
@@ -66168,6 +67396,9 @@ impl Exec<'_> {
                 // `@>`, `?` and `&&` read the rows, as they do without it; so is one on several of them
                 let kept = |p: &Type| matches!(p, Type::Json | Type::Hstore | Type::Array(_));
                 let lexemes = parts.len() == 1 && parts[0] == Type::TsVector;
+                // several columns, btree_gin's scalars beside a tsvector, a jsonb or an array (`(tenant_id, search)`):
+                // kept, and holding no entries (its first column is no tsvector), as one on jsonb is
+                let with_scalars = parts.len() > 1 && parts.iter().any(|p| *p == Type::TsVector || kept(p));
                 // a trigram index is on one text (its trigrams are its entries: see `btree::entries`)
                 if let Some(class) = trgm {
                     if let Some(p) = parts.iter().find(|p| !matches!(p, Type::Text | Type::Name)) {
@@ -66176,7 +67407,7 @@ impl Exec<'_> {
                     if parts.len() != 1 || unique {
                         return err(UNSUPPORTED, "a trigram index here is on one text (a column or an expression), and not unique");
                     }
-                } else if parts.is_empty() || !(lexemes || parts.iter().all(kept)) || unique {
+                } else if parts.is_empty() || !(lexemes || with_scalars || parts.iter().all(kept)) || unique {
                     return err(
                         UNSUPPORTED,
                         "a gin index here is on one tsvector (a column or to_tsvector(...)), jsonb, hstore or array, and not unique",
@@ -71305,7 +72536,8 @@ impl<'a> Binder<'a> {
             Expr::Call(c) => {
                 let at = (self.aggs.len(), self.wins.as_ref().map(Vec::len));
                 let args = c.args.iter().map(|x| self.go(x, in_agg)).collect::<Result<Vec<_>>>()?;
-                // a user's `=` (or `<`, ...) between operands of other types: the built-in comparison, bound afresh
+                // a user's `=` (or `<`, `||`, ...) between operands of other types, or of a built-in's own: the
+                // built-in operator, bound afresh
                 if let Some(op) = self.builtin_comparison(c, &args) {
                     self.aggs.truncate(at.0);
                     if let (Some(w), Some(n)) = (&mut self.wins, at.1) {
@@ -73591,6 +74823,13 @@ fn map_output(q: &mut Select, i: usize, f: &dyn Fn(Expr) -> Expr) -> bool {
     q.set.iter_mut().all(|(_, _, p)| map_output(p, i, f))
 }
 
+/// A CASE's results' types (`tys`, one for each result that isn't a NULL, in order) without those of its quoted
+/// literals: what Postgres's unknown literals take their type from.
+fn results_typed(whens: &[(Expr, Expr)], otherwise: Option<&Expr>, tys: &[Type]) -> Vec<Type> {
+    let results = whens.iter().map(|(_, t)| t).chain(otherwise).filter(|e| !matches!(e, Expr::Lit(Value::Null)));
+    results.zip(tys).filter(|(e, _)| !matches!(e, Expr::Lit(Value::Text(_)))).map(|(_, t)| *t).collect()
+}
+
 /// The type numbers of types `tys` share, as Postgres unifies them (a CASE's, ARRAY[...]'s): a float with one among
 /// them, else a numeric, else the widest integer. None unless all are numbers.
 fn widest_number(tys: &[Type]) -> Option<Type> {
@@ -75821,7 +77060,8 @@ fn check_generated(t: &Table) -> Result<()> {
                 "A generated column cannot reference another generated column.",
             );
         }
-        if per_row(&settle_all(&e, &t.cols)) {
+        let settled = settle_all(&e, &t.cols);
+        if per_row_with(&settled, &|_| false) || !calls_immutable(&settled) {
             return err("42P17", "generation expression is not immutable");
         }
     }

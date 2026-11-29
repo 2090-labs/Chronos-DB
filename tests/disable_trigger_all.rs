@@ -108,3 +108,44 @@ fn a_foreign_key_added_later_has_its_own_on() {
     );
     assert_eq!(code(&db, &mut s, "INSERT INTO books VALUES (1, 7)"), "23503");
 }
+
+/// What is off follows the foreign keys: a renamed one, or one of a renamed table, stays off; one dropped and made
+/// again under its name is on, as Postgres's new triggers are (#431).
+#[test]
+fn what_is_off_follows_renames_and_drops() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(
+        &db,
+        &mut s,
+        "CREATE TABLE authors (id int4 PRIMARY KEY);
+         CREATE TABLE books (id int4 PRIMARY KEY, author int4 CONSTRAINT books_author REFERENCES authors);
+         INSERT INTO authors VALUES (1), (2), (3); INSERT INTO books VALUES (1, 1), (2, 2), (3, 3);
+         ALTER TABLE books DISABLE TRIGGER ALL; ALTER TABLE authors DISABLE TRIGGER ALL",
+    );
+    // the referencing table's own, renamed, then the table renamed: still off
+    run(&db, &mut s, "ALTER TABLE books RENAME CONSTRAINT books_author TO by_author");
+    run(&db, &mut s, "INSERT INTO books VALUES (10, 10)");
+    run(&db, &mut s, "ALTER TABLE books RENAME TO volumes");
+    run(&db, &mut s, "INSERT INTO volumes VALUES (11, 11)");
+    // and the referenced table's: deleting an author still leaves its books alone
+    run(&db, &mut s, "DELETE FROM authors WHERE id = 1");
+    // dropped and made again: on, on both sides
+    run(
+        &db,
+        &mut s,
+        "DELETE FROM volumes WHERE id >= 10;
+         ALTER TABLE volumes DROP CONSTRAINT by_author;
+         ALTER TABLE volumes ADD CONSTRAINT by_author FOREIGN KEY (author) REFERENCES authors NOT VALID",
+    );
+    assert_eq!(code(&db, &mut s, "INSERT INTO volumes VALUES (12, 12)"), "23503");
+    assert_eq!(code(&db, &mut s, "DELETE FROM authors WHERE id = 2"), "23503");
+    // a referencing table dropped and made again: its new foreign key is on too
+    run(
+        &db,
+        &mut s,
+        "DROP TABLE volumes;
+         CREATE TABLE volumes (id int4 PRIMARY KEY, author int4 CONSTRAINT by_author REFERENCES authors);
+         INSERT INTO volumes VALUES (1, 3)",
+    );
+    assert_eq!(code(&db, &mut s, "DELETE FROM authors WHERE id = 3"), "23503");
+}

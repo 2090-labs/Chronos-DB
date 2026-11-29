@@ -21,8 +21,11 @@
 //! table's key (see `rls::may_show_key`).
 //!
 //! The hash is keyed by a secret of the database's (`Core::mask_key`), kept on main where no SQL reaches it,
-//! so a hash can't be looked up in a table of hashes of likely values; and the function that makes it has no
-//! name SQL can call, so an agent can't hash a guess to compare.
+//! so a hash can't be looked up in a table of hashes of likely values, and the function that makes it has no
+//! name SQL can call. That alone doesn't stop a guess: a value written into a masked column reads back as its
+//! hash. So an agent without `unmask` may not write values into a column masked WITH HASH or FORMAT, nor set
+//! such a mask itself (see `chosen` and `ddl`); without that, writing a guess and joining on the hash would find
+//! every row holding it.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -437,6 +440,7 @@ pub(super) fn target(v: &View, st: &Stmt) -> Result<()> {
     if wrapped(st) {
         return Ok(());
     }
+    chosen(v, st)?;
     let table = match st {
         Stmt::Update { table, .. } | Stmt::Delete { table, .. } => table,
         Stmt::Insert { table, conflict: Some(_), .. } => table,
@@ -514,6 +518,40 @@ pub(super) fn target(v: &View, st: &Stmt) -> Result<()> {
     Ok(())
 }
 
+/// An INSERT or UPDATE that puts values of its own in a column masked WITH HASH or FORMAT: refused. Hashing is
+/// keyed, but the key is the column's, so a value written there reads back as its hash: an agent could write a guess,
+/// read its hash, and find the rows whose real value it is (a self-join on the column), a chosen-plaintext oracle
+/// for every low-entropy value (a birth date, a short code). NULL and PARTIAL show nothing a guess could match more of.
+/// A row the agent writes without the column takes its default, as a person set it.
+fn chosen(v: &View, st: &Stmt) -> Result<()> {
+    let (table, written): (&String, Vec<String>) = match st {
+        Stmt::Insert { table, cols: Some(cols), .. } => (table, cols.clone()),
+        Stmt::Insert { table, cols: None, .. } => {
+            (table, load(v, table)?.map(|t| t.cols.into_iter().map(|c| c.name).collect()).unwrap_or_default())
+        }
+        Stmt::Update { table, sets, .. } => (table, sets.iter().map(|(c, _)| c.clone()).collect()),
+        _ => return Ok(()),
+    };
+    let mut sets: Vec<String> = written;
+    if let Stmt::Insert { conflict: Some(c), .. } = st {
+        if let Some((u, _)) = &c.update {
+            sets.extend(u.iter().map(|(c, _)| c.clone()));
+        }
+    }
+    let masked = of(v, table)?;
+    match masked.iter().find(|(c, m)| matches!(*m, HASH | FORMAT) && sets.contains(c)) {
+        Some((c, m)) => refuse(format!(
+            "column \"{c}\" of table \"{}\" is masked with {}: an agent without 'unmask' may not write values of its \
+             own there (a value it wrote would read back as its {}, and match the rows holding it); leave the column \
+             out, or ask a person",
+            rel_part(table),
+            mode_name(*m),
+            mode_name(*m)
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Whether statement `st` reads a table through a masked subquery (see `wrap`).
 fn wrapped(st: &Stmt) -> bool {
     let found = std::cell::Cell::new(false);
@@ -532,6 +570,17 @@ fn merge_target(m: &MergeStmt) -> Option<String> {
 /// policies), which could copy or test its values as they are (a generated column, a trigger, a CHECK whose
 /// error tells): refused where masks apply.
 pub(super) fn ddl(v: &View, st: &Stmt) -> Result<()> {
+    // SET MASKED WITH HASH | FORMAT on a column of its own values would make the same oracle `chosen` refuses: a
+    // person sets masks
+    if let Stmt::Alter { table, changes, .. } = st
+        && changes.iter().any(|c| matches!(c, Alter::ColOpt(_, ColOpt::Mask(Some(m))) if matches!(*m, HASH | FORMAT)))
+    {
+        return refuse(format!(
+            "an agent without 'unmask' may not mask a column with a hash or a stand-in (table \"{}\"): a person \
+             sets masks",
+            rel_part(table)
+        ));
+    }
     let table = match st {
         Stmt::Alter { table, .. } | Stmt::CreateIndex { table, .. } => table.clone(),
         Stmt::CreateTrigger(_, table, _)

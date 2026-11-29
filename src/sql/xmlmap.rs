@@ -284,7 +284,7 @@ fn query_src(ctx: &Ctx, sql: &str, forest: bool) -> Result<Src> {
     // (the session's zone and settings are put back after the query: the values are written in them)
     let kept = time::zone_state();
     read_only_text(sql, false)?; // (Postgres's SPI_execute(query, true, 0))
-    let ran = run(&db, &ctx.world, sql, &[]);
+    let ran = super::run_as_caller(&db, ctx, sql);
     time::restore_zone(kept);
     let out =
         ran?.pop().ok_or_else(|| SqlError { code: "42601", message: "a query was expected".into(), info: None })?;
@@ -302,7 +302,7 @@ fn table_src(ctx: &Ctx, table: &str, cat: &str) -> Result<Src> {
     let t = need_table(&v, table)?;
     let Some(db) = ctx.core.db() else { return err(UNSUPPORTED, "an XML mapping needs a running database") };
     let kept = time::zone_state();
-    let ran = run(&db, &ctx.world, &format!("select * from {}", ident_rel(&t.name)), &[]);
+    let ran = super::run_as_caller(&db, ctx, &format!("select * from {}", ident_rel(&t.name)));
     time::restore_zone(kept);
     let out = ran?.pop().unwrap_or_else(|| Output::tag("SELECT"));
     let cols = t

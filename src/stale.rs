@@ -121,6 +121,9 @@ pub(crate) struct ReadSet {
     whose: Whose,
     /// a hash of what was last logged of it, for a durable world (see `durable`): None, never
     logged: Option<u64>,
+    /// another read set each read goes to as well: a SERIALIZABLE transaction's own set passes its reads on to its
+    /// world's, when the world checks its reads (see `ReadSet::serializable`)
+    also: Option<crate::Recorder>,
 }
 
 /// Whom a world's reads were made for: what the reading agent's tenant was (see `sql::tenant_now`) as each was made.
@@ -170,6 +173,20 @@ impl ReadSet {
 
     pub(crate) fn complete() -> ReadSet {
         ReadSet { complete: true, ..Default::default() }
+    }
+
+    /// A SERIALIZABLE transaction's own read set: what it reads from now, checked at its COMMIT (a read of a row
+    /// another transaction changed and committed since it began is a 40001), and passed on to `world`'s, the read set
+    /// of the world it runs in, if that one checks its reads.
+    pub(crate) fn serializable(world: Option<crate::Recorder>) -> ReadSet {
+        ReadSet { complete: true, also: world, ..Default::default() }
+    }
+
+    /// Runs `f` on the read set reads go to as well, if there is one.
+    fn pass_on(&self, f: impl FnOnce(&mut ReadSet)) {
+        if let Some(a) = &self.also {
+            f(&mut a.lock().unwrap());
+        }
     }
 
     /// For a world whose metadata is `meta`: kept since its fork (`complete`) or not.
@@ -223,6 +240,7 @@ impl ReadSet {
     }
 
     pub(crate) fn key(&mut self, k: &str) {
+        self.pass_on(|a| a.key(k));
         self.made();
         if let Some(o) = self.apart() {
             o.key(k);
@@ -239,6 +257,7 @@ impl ReadSet {
     }
 
     pub(crate) fn range(&mut self, prefix: &str, after: Option<&str>, upto: Option<&str>) {
+        self.pass_on(|a| a.range(prefix, after, upto));
         self.made();
         if let Some(o) = self.apart() {
             o.range(prefix, after, upto);
@@ -256,6 +275,7 @@ impl ReadSet {
 
     /// A search: it may have read any row of `table`.
     pub(crate) fn table(&mut self, table: &str) {
+        self.pass_on(|a| a.table(table));
         self.made();
         if let Some(o) = self.apart() {
             o.table(table);
@@ -268,6 +288,7 @@ impl ReadSet {
 
     /// A scan of `table` whose rows `f` matches: any of them it may have read.
     pub(crate) fn filtered(&mut self, table: &str, f: crate::sql::RowFilter) {
+        self.pass_on(|a| a.filtered(table, f.clone()));
         self.made();
         if let Some(o) = self.apart() {
             o.filtered(table, f.clone());
@@ -291,6 +312,7 @@ impl ReadSet {
 
     /// A SELECT read and can't be run again (it failed): no hold is lifted by running the kept ones again.
     pub(crate) fn loosen(&mut self) {
+        self.pass_on(ReadSet::loosen);
         self.loose = true;
         self.kept.clear();
         self.outside = None;
@@ -299,6 +321,7 @@ impl ReadSet {
     /// Plain SELECT `run` gave `out` (see `sql::Session::replayable`): kept to run again at the merge. Too many, or
     /// too many rows: its reads can't all be run again.
     pub(crate) fn keep(&mut self, run: crate::sql::Replay, out: &crate::sql::Output) {
+        self.pass_on(|a| a.keep(run.clone(), out));
         if !self.reruns() {
             return;
         }
@@ -473,6 +496,7 @@ impl ReadSet {
             rerun: j["rerun"].as_bool().unwrap_or(false),
             kept: vec![],
             outside: None,
+            also: None,
             loose: true,
             // (kept by an older version: whom for is unknown, and any row counts)
             whose: match &j["tenant"] {
@@ -666,6 +690,50 @@ impl Core {
         let kept = set.kept.clone();
         drop(set);
         self.run_again(into, base, now, &kept, out)
+    }
+
+    /// The keys of `writes` (what SERIALIZABLE transactions committed since one began: see `Serial`) that read set
+    /// `set` read, leaving out those in `wrote` (its own writes, which conflict on their own): a key it read, one in
+    /// a range or group it read, or a row one of its filters matches as it was or as it became, `now` the world's
+    /// state (its tables' columns).
+    pub(crate) fn read_any(
+        &self,
+        set: &ReadSet,
+        now: &State,
+        writes: &[Arc<Vec<crate::Change>>],
+        wrote: &HashSet<String>,
+    ) -> Vec<String> {
+        let view = self.past_view(now);
+        let tables: BTreeSet<&str> = set.filters.iter().map(|(g, _)| g.as_str()).collect();
+        let filters: Vec<(&str, crate::sql::Filters)> = tables
+            .into_iter()
+            .map(|g| {
+                let fs: Vec<&crate::sql::RowFilter> =
+                    set.filters.iter().filter(|(f, _)| f == g).map(|(_, f)| f).collect();
+                (g, crate::sql::Filters::new(&view, &fs))
+            })
+            .collect();
+        let mut hit = BTreeSet::new();
+        for c in writes.iter().flat_map(|w| w.iter()) {
+            let k = c.key.as_str();
+            if wrote.contains(k) || hit.contains(k) {
+                continue;
+            }
+            let read = set.keys.contains(k)
+                || set.groups.iter().any(|g| k.starts_with(g.as_str()))
+                || set.ranges.iter().any(|(p, a, u)| {
+                    k.starts_with(p.as_str())
+                        && a.as_deref().is_none_or(|a| k > a)
+                        && u.as_deref().is_none_or(|u| k <= u)
+                })
+                || filters.iter().any(|(g, f)| {
+                    k.starts_with(g) && [&c.before, &c.after].iter().any(|v| v.as_ref().is_some_and(|v| f.any(k, v)))
+                });
+            if read {
+                hit.insert(c.key.clone());
+            }
+        }
+        hit.into_iter().collect()
     }
 
     /// `stale_reasons` for read set `set`, as read.

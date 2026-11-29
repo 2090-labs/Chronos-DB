@@ -346,7 +346,8 @@ columns are still checked, and the answer lists them (`unread`). The statistics 
 snapshot, so every write they count is in it, but Postgres counts a write about a second after its commit (up to a
 minute on a busy server): a write that close to a timer refresh waits for the next one. So `chronos refresh` and
 `/v1/refresh`, which you ask for after a change, read every table, and the timer reads every table at least once an
-hour, after a restart, and whenever `track_counts` is off. MySQL, MariaDB and MongoDB are read whole each time.
+hour, after a restart, and whenever `track_counts` is off. MySQL and MariaDB skip the same way by each table's
+`UPDATE_TIME` (see [Attach to MySQL](attach-mysql.md)); MongoDB is read whole each time.
 
 - **Columns added in Postgres** (`ALTER TABLE ... ADD COLUMN`, as a migration does) are added to main's table first,
   with Postgres's type and default; main's rows then take their values in the same refresh, and the column is made

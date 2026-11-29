@@ -596,6 +596,32 @@ pub fn reachable(store: &Pages, roots: &[Hash]) -> io::Result<HashSet<Hash>> {
     Ok(seen)
 }
 
+/// `reachable`, read round inner pages that fail: every page it could reach, and each inner page it couldn't read,
+/// with why (the pages under one are not in the set). For the scrub, which reports every bad page, not the first.
+pub(crate) fn reachable_round(store: &Pages, roots: &[Hash]) -> (HashSet<Hash>, Vec<(Hash, io::Error)>) {
+    let mut seen = HashSet::new();
+    let mut bad = vec![];
+    let mut stack: Vec<Hash> = roots.iter().copied().filter(|r| seen.insert(*r)).collect();
+    while let Some(h) = stack.pop() {
+        let node = match load(store, &h) {
+            Ok(n) => n,
+            Err(e) => {
+                bad.push((h, e));
+                continue;
+            }
+        };
+        for (_, kid) in &node.entries {
+            if let Kid::Node(c) = kid
+                && seen.insert(*c)
+                && node.level > 1
+            {
+                stack.push(*c);
+            }
+        }
+    }
+    (seen, bad)
+}
+
 /// The pages of tree `b` that tree `a` doesn't share, and their bytes as stored: what `b` costs
 /// on top of `a`. The same walk as `diff`, so cost follows the size of the change.
 /// ponytail: a subtree `b` shares with `a` at a different depth counts as new; exact would need

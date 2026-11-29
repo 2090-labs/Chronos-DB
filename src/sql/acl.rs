@@ -477,13 +477,55 @@ fn builtin_func(v: &View, name: &str, types: Option<&[Type]>) -> Result<Option<O
         [one] => one,
         _ => return err("42725", format!("function name \"{}\" is not unique", written(name))),
     };
+    let key = builtin_func_key(bare, args);
+    let e = entry(v, &key)?;
+    Ok(Some(Obj::new(Kind::Function, key, bare.to_string(), e, BOOTSTRAP)))
+}
+
+/// The key of built-in function `bare`'s row of argument types `args` (oids): `func/pg_catalog.<name>(<types>)`.
+fn builtin_func_key(bare: &str, args: &[i64]) -> String {
     let shown: Vec<String> = args
         .iter()
         .map(|&o| Type::from_oid(o as u32).map_or_else(|| o.to_string(), |t| t.name().into_owned()))
         .collect();
-    let key = key_of(Kind::Function, &format!("pg_catalog.{bare}({})", shown.join(", ")));
-    let e = entry(v, &key)?;
-    Ok(Some(Obj::new(Kind::Function, key, bare.to_string(), e, BOOTSTRAP)))
+    key_of(Kind::Function, &format!("pg_catalog.{bare}({})", shown.join(", ")))
+}
+
+/// pg_proc's rows of built-in functions (`procs`) with the owner and grants ALTER FUNCTION ... OWNER TO and GRANT
+/// kept for them (see `builtin_func`), as Postgres's pg_proc row has them, so pg_dump and migration tools see them.
+pub(crate) fn builtin_procs_kept(procs: &mut [Vec<Value>]) -> Result<()> {
+    let Some((owner_at, acl_at)) = catalog_schema::proc_owner_acl_cols() else { return Ok(()) };
+    let kept = with_path_view(|v| -> Result<Vec<(i64, Option<i64>, Option<String>)>> {
+        let mut out = vec![];
+        let entries = rows(v)?;
+        if !entries.keys().any(|k| k.starts_with("func/pg_catalog.")) {
+            return Ok(out);
+        }
+        let reg = roles::registry(&v.core)?;
+        for (k, e) in &entries {
+            let Some((bare, _)) = k.strip_prefix("func/pg_catalog.").and_then(|s| s.split_once('(')) else { continue };
+            for o in catalog_schema::builtin_procs(bare) {
+                let Some((_, _, args)) = catalog_schema::builtin_proc_facts(o) else { continue };
+                if builtin_func_key(bare, &args) == *k {
+                    out.push((o, e.owner, e.acl.as_ref().map(|a| text(&reg, a))));
+                }
+            }
+        }
+        Ok(out)
+    })
+    .transpose()?
+    .unwrap_or_default();
+    for (oid, owner, acl) in kept {
+        for r in procs.iter_mut().filter(|r| r.first() == Some(&Value::Int(oid))) {
+            if let (Some(o), Some(c)) = (owner, r.get_mut(owner_at)) {
+                *c = Value::Int(o);
+            }
+            if let (Some(a), Some(c)) = (&acl, r.get_mut(acl_at)) {
+                *c = Value::Text(a.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// User aggregate `key` (its row's, see `userdefs::agg_key`), named `name`, as privileges see it: EXECUTE, as a
@@ -682,6 +724,26 @@ impl<'a, 'v> Checker<'a, 'v> {
     /// whatever temporary table has its name.
     fn relation_of(&mut self, s: &Source) -> Result<Option<Vec<String>>> {
         self.relation_in(&s.table, s.bound && has_temp(&s.table))
+    }
+
+    /// Source `s` read AS OF a moment the statement gives as a constant (`FROM t AS OF '-1 second'`), whose relation
+    /// then isn't the relation of its name now (dropped since, or dropped and made again: see `same_rel`): its
+    /// columns as they were. It reads nothing of the relation of its name now, whose privileges don't apply: those
+    /// of the relation as it was are checked as the statement runs (`past_source`). None for any other source, and
+    /// for a moment only parameters give (then it is checked against the relation of its name now, as before).
+    fn past_other(&mut self, s: &Source) -> Result<Option<Vec<String>>> {
+        let Some(e) = &s.at else { return Ok(None) };
+        if at_world_of(e).is_some() || s.bound || has_temp(&s.table) {
+            return Ok(None);
+        }
+        let Ok(t) = when(e, &[]) else { return Ok(None) };
+        let Ok(past) = self.v.core.view_at(&self.v.branch, t) else { return Ok(None) };
+        let Some(then) = rel(&past, &s.table)? else { return Ok(None) };
+        // (a table's rows: a view's query is checked as it reads, as its owner)
+        if !matches!(then.kind, Kind::Table | Kind::MatView) || same_rel(&past, self.v, &s.table, &then)? {
+            return Ok(None);
+        }
+        Checker::new(&past, self.depth, false).relation(&s.table)
     }
 
     fn relation_in(&mut self, name: &str, world: bool) -> Result<Option<Vec<String>>> {
@@ -1034,6 +1096,11 @@ impl<'a, 'v> Checker<'a, 'v> {
         let mut level: Level = vec![];
         for s in &sources {
             let stored = s.sub.is_none() && s.rec.is_none() && s.srf.is_none() && !s.working;
+            // (a table read AS OF a moment that isn't the table of its name now: checked as it was, as it runs)
+            if stored && let Some(cols) = self.past_other(s)? {
+                level.push(Src { alias: s.alias.clone(), rel: None, cols });
+                continue;
+            }
             let cols = match stored {
                 true => self.relation_of(s)?,
                 false => None,
@@ -1461,11 +1528,11 @@ pub(crate) fn check(db: &Db, branch: &str, st: &Stmt) -> Result<()> {
 }
 
 /// The first relation statement `st` reads in `past` (a world as it was) that isn't the relation of its name in `now`:
-/// none has its name now, or one with another owner does (dropped and made again: a role that made the new one
-/// would otherwise read the old one's past with its own privileges on the new); or, with it, a column of it the
+/// none has its name now, or another one does (dropped and made again, see `same_rel`: a role with privileges on the
+/// new one would otherwise read the old one's past with them); or, with it, a column of it the
 /// statement names that the relation hasn't now (dropped since: its privileges now can't be checked, and the
-/// statement's columns, looked up in the relation as it is now, would lose it). ponytail: one dropped and made again
-/// by the same owner isn't told apart (a table keeps no mark of its making that its name doesn't give).
+/// statement's columns, looked up in the relation as it is now, would lose it). One dropped and made again by the same
+/// owner is told apart by the stamp of its making (see `same_rel`).
 fn gone_since(past: &View, now: &View, st: &Stmt) -> Result<Option<(String, Option<String>)>> {
     let mut c = Checker::new(past, 0, false);
     c.stmt(st)?;
@@ -1481,7 +1548,7 @@ fn gone_since(past: &View, now: &View, st: &Stmt) -> Result<Option<(String, Opti
     let mut current = Checker::new(now, 0, false);
     for (name, cols) in names {
         let Some(then) = rel(past, &name)? else { continue };
-        if rel(now, &name)?.is_none_or(|o| o.owner != then.owner) {
+        if !same_rel(past, now, &name, &then)? {
             return Ok(Some((name, None)));
         }
         let has = current.relation_in(&name, false)?.unwrap_or_default();
@@ -1494,10 +1561,27 @@ fn gone_since(past: &View, now: &View, st: &Stmt) -> Result<Option<(String, Opti
     Ok(None)
 }
 
+/// Whether relation `name` as it was in `past` (`then`) is the relation of its name in `now`, not one dropped since or
+/// dropped and made again: one is there now with the same stamp of its making (see `MADE`: a drop takes its object's
+/// stamp and a CREATE takes a new count, so a table dropped and made again, by the same owner or another, has another
+/// stamp). Where neither has a stamp (made before stamps were kept, so in a folder from before them, or a table made
+/// by writing rows) the owner is all that tells, as before; where only one has, they aren't the same table (stamps
+/// are kept for every relation made since, and an old one never gets one).
+pub(crate) fn same_rel(past: &View, now: &View, name: &str, then: &Obj) -> Result<bool> {
+    let Some(o) = rel(now, name)? else { return Ok(false) };
+    let key = key_of(then.kind, name);
+    let (was, is) = (made_at(past, &key), made_at(now, &key));
+    Ok(match (was.is_empty(), is.is_empty()) {
+        (true, true) => o.owner == then.owner,
+        _ => was == is,
+    })
+}
+
 /// A table read AS OF a moment (`FROM t AS OF '-1 second'`), `name` as stored: the statement's privileges were
-/// checked against the catalog now, so a table dropped since (none of its name now) or dropped and made again (one
-/// of another owner now) would be read with no check of its own. Then the role needs SELECT on the table as it was,
-/// its owner and ACL of that moment, or it is refused (42501) as a read of the whole world as it was would be.
+/// checked against the catalog now, so a table dropped since (none of its name now) or dropped and made again (by any
+/// owner: see `same_rel`) would be read with no check of its own (the statement's check leaves such a source out:
+/// see `Checker::past_other`). Then the role needs SELECT on the table as it was, its owner and ACL of that moment, or
+/// it is refused (42501) as a read of the whole world as it was would be.
 pub(crate) fn past_source(past: &View, now: &View, name: &str) -> Result<()> {
     if !now.core.has_privileges() {
         return Ok(());
@@ -1507,7 +1591,8 @@ pub(crate) fn past_source(past: &View, now: &View, name: &str) -> Result<()> {
         return Ok(());
     }
     let Some(then) = rel(past, name)? else { return Ok(()) };
-    if rel(now, name)?.is_some_and(|o| o.owner == then.owner) {
+    // (the same table: the statement was checked against its privileges now, columns and all)
+    if same_rel(past, now, name, &then)? {
         return Ok(());
     }
     if then.has(&who, SELECT) {
@@ -2007,6 +2092,8 @@ fn ddl(v: &View, who: &Who, st: &Stmt) -> Result<()> {
             if !s.has(who, CREATE) {
                 return Err(s.denied());
             }
+            // USAGE on its operand types, as DefineOperator asks (42501 `permission denied for type t`: CHRONOS-367)
+            use_type_names(v, who, [&j["left"], &j["right"]].into_iter().filter_map(|t| t.as_str().map(String::from)))?;
             let types: Vec<Type> =
                 [&j["left"], &j["right"]].into_iter().filter_map(|t| t.as_str().and_then(Type::from_name)).collect();
             if let Some(name) = j["func"].as_str()
@@ -4506,6 +4593,19 @@ pub(super) fn drop_owned(db: &Db, branch: &str, roles: &[Spec], cascade: bool) -
             }
             "func" => {
                 let (name, args) = rest.split_once('(').unwrap_or((rest, ")"));
+                // a built-in function it was given (ALTER FUNCTION pg_catalog.f OWNER TO, see `builtin_func`) can't
+                // be dropped: Postgres refuses the whole DROP OWNED, and the role keeps owning it
+                if let Some(bare) = name.strip_prefix("pg_catalog.")
+                    && !catalog_schema::builtin_procs(bare).is_empty()
+                {
+                    return err(
+                        "2BP01",
+                        format!(
+                            "cannot drop function {bare}({} because it is required by the database system",
+                            args.replace(", ", ",")
+                        ),
+                    );
+                }
                 let p = functions::find_routine(&v, name, None).ok().flatten().is_some_and(|f| f.procedure);
                 stmts.push((
                     0,

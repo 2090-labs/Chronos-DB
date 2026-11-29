@@ -1,4 +1,4 @@
-//! SELECT ... FOR UPDATE / FOR SHARE, and SERIALIZABLE refused rather than ignored.
+//! SELECT ... FOR UPDATE / FOR SHARE, and SERIALIZABLE taken as itself, not as a weaker level (see tests/serializable.rs).
 //!
 //! A row lock is held until its transaction ends, and a statement that meets a row another transaction holds in a
 //! mode that conflicts waits for it (`lock_timeout` ends the wait with 55P03), as Postgres's does; NOWAIT refuses
@@ -292,7 +292,7 @@ fn what_for_update_refuses() {
 }
 
 #[test]
-fn serializable_is_refused_not_ignored() {
+fn serializable_is_taken_not_ignored() {
     let db = units();
     let mut s = Session::new(MAIN);
     for sql in [
@@ -303,16 +303,16 @@ fn serializable_is_refused_not_ignored() {
         "set session characteristics as transaction isolation level serializable",
         "set default_transaction_isolation = 'serializable'",
         "set default_transaction_isolation to serializable",
-        "set transaction_isolation = 'SERIALIZABLE'",
     ] {
-        let (code, message) = fails(&db, &mut s, sql);
-        assert_eq!(code, "0A000", "{sql}");
-        assert!(message.contains("FOR UPDATE"), "{message}");
+        s.run(&db, sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let shown = if s.status() == b'I' { "default_transaction_isolation" } else { "transaction_isolation" };
+        assert_eq!(q(&db, &mut s, &format!("show {shown}")).rows[0][0].to_text(), "serializable", "{sql}");
         if s.status() != b'I' {
             q(&db, &mut s, "rollback");
         }
+        q(&db, &mut s, "set default_transaction_isolation = 'read committed'");
     }
-    // what snapshot isolation gives, or more lenient, is accepted
+    // the other levels, and a value that only says the word
     for sql in [
         "begin isolation level repeatable read; commit",
         "begin isolation level read committed, read write; commit",

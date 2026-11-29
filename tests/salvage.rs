@@ -155,3 +155,53 @@ fn sequences_and_a_worlds_fork_point_salvage_too() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[test]
+fn a_worlds_owner_salvages_with_it() {
+    // (`World::meta` leaves out the keys only the database sets; salvage copies them all, so an agent's world stays
+    // its own)
+    let (dir, out) = (tmp("owner"), tmp("owner-out"));
+    {
+        let db = Db::open(&dir).unwrap();
+        q(&db, MAIN, "create table t (id int primary key, v text)");
+        q(&db, MAIN, "insert into t values (1, 'a')");
+        db.create_agent("bot", &chronos::AgentSpec::default()).unwrap();
+        db.as_agent("bot").unwrap().fork(MAIN, "mine", serde_json::Value::Null).unwrap();
+        q(&db, "mine", "insert into t values (2, 'the bot''s')");
+        db.checkpoint().unwrap();
+    }
+    let s = chronos::salvage::salvage(&dir, &out, None).unwrap();
+    assert!(s.whole(), "{}", chronos::salvage::report(&s, &out));
+    let db = Db::open(&out).unwrap();
+    let w = db.worlds().into_iter().find(|w| w.name == "mine").expect("world mine salvaged");
+    assert_eq!(w.owner.as_deref(), Some("bot"));
+    assert_eq!(q(&db, "mine", "select v from t where id = 2"), ["the bot's"]);
+    drop(db);
+    for d in [dir, out] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn a_world_whose_expiry_passed_while_closed_salvages_with_its_rows() {
+    // (its expiry is set back last: set first, it would refuse the writes that put its rows back)
+    let (dir, out) = (tmp("expired"), tmp("expired-out"));
+    {
+        let db = Db::open(&dir).unwrap();
+        q(&db, MAIN, "create table t (id int primary key, v text)");
+        q(&db, MAIN, "create world brief");
+        q(&db, "brief", "insert into t values (1, 'brief''s')");
+        q(&db, MAIN, "alter world brief set ttl '1 second'");
+        db.checkpoint().unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let s = chronos::salvage::salvage(&dir, &out, None).unwrap();
+    assert!(s.whole(), "{}", chronos::salvage::report(&s, &out));
+    let db = Db::open(&out).unwrap();
+    let w = db.worlds().into_iter().find(|w| w.name == "brief").expect("world brief salvaged");
+    assert!(w.expires.is_some(), "its expiry is kept");
+    drop(db);
+    for d in [dir, out] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

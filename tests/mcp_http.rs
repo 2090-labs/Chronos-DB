@@ -297,7 +297,7 @@ fn an_agents_mcp_merge_on_a_masked_table_shows_no_conflicting_rows() {
     let sql = |q: &str| post(port, Some(ADMIN), "sql", json!({ "sql": q }));
     sql("create table leads (id int primary key, email text, status text);
          insert into leads values (1, 'ann@secret.com', 'open'), (2, 'bob@secret.com', 'open');
-         alter table leads alter column email set masked");
+         alter table leads alter column email set masked with partial");
     let bot = agent(port, "mm_mcp", "read,fork,write_own,merge_own,write_main");
     let me = Some(bot.as_str());
     let ok = |name: &str, args: Value| {
@@ -323,4 +323,52 @@ fn an_agents_mcp_merge_on_a_masked_table_shows_no_conflicting_rows() {
             assert!(!out.contains(v), "{args} shows {v}: {out}");
         }
     }
+}
+
+#[test]
+fn an_agent_remembers_in_its_own_world_over_mcp_and_http() {
+    let (_s, port) = start("memory", &["--safe", "--admin-token", ADMIN]);
+    let bot = agent(port, "mem_bot", "read,fork,write_own");
+    let me = Some(bot.as_str());
+    let (_, r) = rpc(port, me, "tools/list", json!({}));
+    let names: Vec<&str> =
+        r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for t in ["memory_add", "memory_search", "memory_update", "memory_forget", "memory_profile", "memory_history"] {
+        assert!(names.contains(&t), "{t}: {names:?}");
+    }
+
+    // main isn't the agent's to write; its own world is
+    let fact = json!({ "user_id": "u1", "content": "Alice is vegetarian", "vector": [1.0, 0.0] });
+    let (out, err) = tool(port, me, "memory_add", fact.clone());
+    assert!(err, "main isn't the agent's to write: {out}");
+    assert!(!tool(port, me, "fork", json!({ "name": "mem_w" })).1);
+    let mut mine = fact.clone();
+    mine["branch"] = json!("mem_w");
+    let (out, err) = tool(port, me, "memory_add", mine);
+    assert!(!err, "{out}");
+    let id = serde_json::from_str::<Value>(&out).unwrap()["id"].as_str().unwrap().to_string();
+    let (out, err) =
+        tool(port, me, "memory_search", json!({ "branch": "mem_w", "user_id": "u1", "query": "vegetarian" }));
+    assert!(!err && out.contains(&id), "{out}");
+    let (out, err) = tool(port, me, "memory_search", json!({ "user_id": "u1", "query": "vegetarian" }));
+    assert!(!err && !out.contains(&id), "not in main before a merge: {out}");
+
+    // the HTTP API: the same ops, as the admin; the agent's merge lands its memory in main
+    post(port, Some(ADMIN), "merge", json!({ "branch": "mem_w" }));
+    let r = post(port, Some(ADMIN), "memory_search", json!({ "user_id": "u1", "vector": [0.9, 0.1] }));
+    assert_eq!(r["memories"][0]["id"], json!(id), "{r}");
+    let r = post(port, Some(ADMIN), "memory_profile", json!({ "user_id": "u1" }));
+    assert_eq!(r["total"], json!(1), "{r}");
+    let r = post(port, Some(ADMIN), "memory_history", json!({ "id": id }));
+    assert_eq!(r["versions"][0]["world"], json!("mem_w"), "{r}");
+    let (status, out) = send(port, "POST", "/v1/memory_search", Some(ADMIN), &json!({ "query": "x" }).to_string());
+    assert!(status >= 400 && out.contains("scope"), "{status} {out}");
+
+    // memory_add answers with the near memories it found: an agent that may write but not read is refused it
+    let blind = agent(port, "mem_blind", "write_main");
+    let probe = json!({ "user_id": "u1", "content": "Alice is vegetarian", "dry_run": true });
+    let (out, err) = tool(port, Some(&blind), "memory_add", probe.clone());
+    assert!(err && !out.contains(&id), "{out}");
+    let (status, out) = send(port, "POST", "/v1/memory_add", Some(&blind), &probe.to_string());
+    assert!(status == 403 && !out.contains(&id), "{status} {out}");
 }

@@ -82,8 +82,9 @@ fn column_type(ty: &str, sample: &str) -> (Type, Option<Value>) {
         "oidvector" => Type::Array(30),
         // an ACL: its items as text (`alice=r/owner`), as an array
         "_aclitem" => Type::Array(25),
-        // the other arrays, as arrays of their elements as Chronos types them (a name is text)
-        "_text" | "_name" => Type::Array(25),
+        // the other arrays, as arrays of their elements as Chronos types them
+        "_text" => Type::Array(25),
+        "_name" => Type::Array(19),
         "_char" => Type::Array(18),
         "_oid" => Type::Array(26),
         "_int2" => Type::Array(21),
@@ -94,6 +95,12 @@ fn column_type(ty: &str, sample: &str) -> (Type, Option<Value>) {
             Type::Array(t.strip_prefix('_').and_then(Reg::named).map_or(25, Reg::oid))
         }
         "timestamptz" => Type::TimestampTz,
+        // (a name is its own type, as Postgres has it: array_agg(attname) is a name[], which drivers read as
+        // text, as Sequelize's index query does)
+        "name" => Type::Name,
+        // (`typtype`, `relkind`, ...: Postgres's one-byte "char", which drivers read as one (rust-postgres's type
+        // lookup for an enum column reads typtype as an i8))
+        "char" => Type::Letter,
         _ => Type::Text,
     };
     let value = if null { None } else { column_value(ty, sample) };
@@ -592,6 +599,13 @@ pub(super) fn builtin_proc_rows() -> &'static [Vec<Value>] {
         rows
     });
     &ROWS
+}
+
+/// Where pg_proc's rows have `proowner` and `proacl`.
+pub(super) fn proc_owner_acl_cols() -> Option<(usize, usize)> {
+    let cols = SCHEMA.get("pg_proc")?;
+    let at = |n: &str| cols.iter().position(|(c, ..)| c == n);
+    Some((at("proowner")?, at("proacl")?))
 }
 
 /// The built-in rows `builtin_proc_rows` has for the functions with this oid, or this name.
