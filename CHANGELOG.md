@@ -15,6 +15,17 @@ never published:** its changes, listed under 0.7.0 below, ship for the first tim
 in how rows are stored: 0.8.0 opens and writes data format 8 as 0.6.0 does. Built and signed on the maintainer's
 Mac as 0.6.2 was.
 
+Release checks: the supply-chain step (no advisory, every licence on the list; SBOM attached as
+`chronos-0.8.0.cdx.json`); the release gate (crash points, kill -9 under concurrent merges, simulated interleavings,
+fuzz tests at 100,000 rounds); a 10-minute soak; the whole suite on the Mac (2,833 tests, no failure outside
+`tests/known_failures.txt`); the **Linux gate passed** on Ubuntu 24.04, x86_64, against Postgres 16.16 (commit
+3a82eeb: 2,853 tests, 2,841 passed, 12 known failures, 17 skipped; S3 against moto, doctests, the installer test and
+the latency budgets passed; summary attached as `linux-gate-summary.md`; a first run failed
+`pg::a_client_that_stops_reading_lets_its_locks_go` on timing and the rerun passed). Drivers and ORMs: psycopg,
+SQLAlchemy, Django, Alembic, LangGraph, the pytest fixture, node-postgres, Knex, Prisma, TypeORM, Sequelize, JDBC,
+Flyway and Hibernate passed; pgx and GORM were not run (no Go on the machine). The `cargo fuzz` targets were not run
+(no nightly toolchain on the machine).
+
 - **Agent memory.** Long-term memory for agents, like mem0 or Supermemory, built on the engine's own search and
   versioning: MCP tools and HTTP ops `memory_add`, `memory_search`, `memory_update`, `memory_forget`, `memory_get`,
   `memory_profile` and `memory_history`, and SQL's `memory_search(query, scope [, k [, options]])`. Memories are rows
@@ -185,6 +196,10 @@ Mac as 0.6.2 was.
   world's changes, then lands them in one step under the log lock: no other commit comes between them, and on
   recovery all or none replay (the merges are grouped by an `_tx_group` metadata record; no log format change). An
   agent may switch only to worlds it may change, or read in a `READ ONLY` transaction. API: `Core::merge_all`.
+
+- **An array of names goes out as `name[]`.** `array_agg(a.attname)` and other arrays of `name` went to clients typed
+  `text[]` (1009) instead of Postgres's `name[]` (1003). node-postgres parses a `text[]` but leaves a `name[]` as text,
+  so Sequelize's `sync()` failed reading indexes (`text.replace is not a function`). Found by the 0.8.0 driver run.
 
 ## 0.7.0 (beta), 2026-11-29 (tagged, not published: ships in 0.8.0)
 

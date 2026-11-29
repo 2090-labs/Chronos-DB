@@ -1798,3 +1798,27 @@ fn enum_columns_carry_their_types_oid() {
         .collect();
     assert_eq!(got, ["ok"]);
 }
+
+/// An array of names, as an ORM reads an index's columns (`array_agg(a.attname)`), goes out typed `name[]` (1003), as
+/// Postgres sends it: node-postgres leaves a `name[]` as its text and Sequelize's `showIndex` parses that text itself,
+/// so a `text[]` (1009), which node-postgres hands over already parsed, broke `sync()` ("text.replace is not a
+/// function").
+#[test]
+fn an_array_of_names_is_typed_name_array() {
+    let (_server, port) = start("name-array", None);
+    let mut c = connect(port, "").unwrap();
+    c.batch_execute("create table n (id int primary key, email text unique)").unwrap();
+    let s = c
+        .prepare(
+            "select i.relname, array_agg(a.attname) from pg_class t, pg_class i, pg_index ix, pg_attribute a \
+             where t.oid = ix.indrelid and i.oid = ix.indexrelid and a.attrelid = t.oid and a.attnum = any(ix.indkey) \
+             and t.relname = 'n' group by i.relname order by i.relname",
+        )
+        .unwrap();
+    assert_eq!(s.columns()[0].type_().oid(), 19, "relname is a name");
+    assert_eq!(s.columns()[1].type_().oid(), 1003, "array_agg of names is name[], not text[]");
+    let rows = c.query(&s, &[]).unwrap();
+    let cols: Vec<Vec<String>> = rows.iter().map(|r| r.get(1)).collect();
+    assert_eq!(cols, [vec!["email".to_string()], vec!["id".to_string()]]);
+    assert_eq!(c.prepare("select array['a'::name]").unwrap().columns()[0].type_().oid(), 1003);
+}

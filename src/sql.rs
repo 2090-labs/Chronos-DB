@@ -1534,7 +1534,7 @@ fn row_type_named(v: &View, ty: Type) -> Result<Option<Type>> {
 const VECTOR_OID: u32 = 90_000;
 
 /// Postgres's array type ids, by element type id.
-const ARRAYS: [(u32, u32); 37] = [
+const ARRAYS: [(u32, u32); 38] = [
     (23, 1007),
     (20, 1016),
     (21, 1005),
@@ -1574,6 +1574,9 @@ const ARRAYS: [(u32, u32); 37] = [
     (4191, 4192),
     // "char"[] (the catalog's `proargmodes`): its elements are one-letter text
     (18, 1002),
+    // name[] (`array_agg(attname)`, as ORMs read indexes): sent as Postgres types it, which drivers such as
+    // node-postgres leave as text, so Sequelize's `showIndex` reads it (a text[] reached it parsed, and failed)
+    (19, 1003),
     // the hstore and ltree extensions' types
     (hstore::OID, hstore::ARRAY_OID),
     (ltree::OID, ltree::ARRAY_OID),
