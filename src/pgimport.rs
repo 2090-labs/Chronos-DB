@@ -2471,7 +2471,9 @@ pub fn attach(
                 }
             })
             .collect();
-        let att = Attached::new(path, &url, tables).with_lazy(lazy.map(|c| attach::Lazy::new(c, via.clone())));
+        let att = Attached::new(path, &url, tables)
+            .with_lazy(lazy.map(|c| attach::Lazy::new(c, via.clone())))
+            .sealed_for(&db);
         // the marker saying which Postgres this folder is a copy of, checked before every write-back
         pg.query_params(
             "insert into chronos.merges (id, at) values ($1, now())",

@@ -350,7 +350,7 @@ fn reconcile_once(
         }
         let theirs = r.get("manifest")?.ok_or_else(|| io::Error::other(format!("{} has no manifest", r.url())))?;
         crate::remote::set_aside_database(dir)?;
-        crate::remote::take_settings(r, dir)?;
+        crate::remote::take_settings(r, dir, c)?;
         disk::write_file(&dir.join("manifest"), &theirs)?;
         crate::remote::saw(dir, &theirs)?;
         let again = reconcile(r, dir, c, owner, lease, false)?; // a folder with no log of its own now

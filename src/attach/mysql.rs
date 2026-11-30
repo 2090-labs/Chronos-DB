@@ -1073,7 +1073,7 @@ fn transaction(
         send(c, &stmts)?;
     }
     let pending = super::pending_record(&merge_id, world, world_id, json!(touched), json!([]));
-    crate::disk::write_file(&att.pending_path(), pending.to_string().as_bytes()).map_err(Error::Io)?;
+    att.write_pending(&pending).map_err(Error::Io)?;
     crash_point("before_commit");
     // 3. COMMIT
     let outcome = c.query("commit");
@@ -1711,7 +1711,7 @@ pub fn attach(dir: &str, opts: &crate::Open, named: &[String], yes: bool) -> std
             println!("{}: {n} rows", t.name);
         }
         c.query("commit").map_err(|e| format!("ending the read: {e}"))?;
-        let att = Attached::new_mysql(path, &url, made.into_iter().map(|(t, _, _)| t).collect(), maria);
+        let att = Attached::new_mysql(path, &url, made.into_iter().map(|(t, _, _)| t).collect(), maria).sealed_for(&db);
         c.query(&format!("insert into {MERGES} (id) values ({})", lit(Some(&att.marker()))))
             .map_err(|e| format!("recording the attach in {MERGES}: {e}{setup}"))?;
         att.save().map_err(|e| e.to_string())?;

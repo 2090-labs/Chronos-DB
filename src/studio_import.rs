@@ -11,6 +11,11 @@
 //! A database that already has tables is imported into a new world, forked from the one named, unless
 //! `same_world` says otherwise: the result is reviewed in the Changes view and merged, or discarded.
 //! One import runs at a time.
+//!
+//! Hosted (`serve --studio-api`, where the page's user is not the machine's owner), a host that resolves to a
+//! private, loopback or link-local address is refused: the import must not reach the server's own network. The
+//! name is resolved once: the connection goes to exactly the addresses checked (`Url::pinned`), the name serving
+//! only for TLS, so a name that answers public, then private (DNS rebinding) can't get past it.
 
 use crate::api::Fail;
 use crate::pgclient::Url;
@@ -139,7 +144,46 @@ fn url(a: &Value) -> Result<Url, Fail> {
         channel_binding: "prefer".into(),
         connect_timeout: 30,
         plain_password: a.get("allow_plaintext_password").and_then(Value::as_bool) == Some(true),
+        pinned: None,
     })
+}
+
+/// An address on the server's own network or machine: loopback, private (10/8, 172.16/12, 192.168/16, fc00::/7),
+/// link-local (169.254/16, fe80::/10, where cloud metadata services answer), unspecified, or 0/8.
+fn private(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(a) => {
+            a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified() || a.octets()[0] == 0
+        }
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => private(IpAddr::V4(v4)),
+            None => {
+                let first = a.segments()[0];
+                a.is_loopback() || a.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            }
+        },
+    }
+}
+
+/// The addresses `host` resolves to, refused (403) unless every one is public (see `private`): the import connects
+/// to these, never resolving the name again.
+fn public_only(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, Fail> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> =
+        (host, port).to_socket_addrs().map_err(|e| bad(format!("can't resolve {host}: {e}")))?.collect();
+    if addrs.is_empty() {
+        return Err(bad(format!("{host} resolves to no address")));
+    }
+    if let Some(ip) = addrs.iter().map(|a| a.ip()).find(|ip| private(*ip)) {
+        return Err(Fail(
+            403,
+            json!(format!(
+                "{host} is {ip}, a private, loopback or link-local address: this server imports only from public ones"
+            )),
+        ));
+    }
+    Ok(addrs)
 }
 
 /// The schemas and `schema.table`s to bring over: a list, or text split at commas and spaces.
@@ -162,7 +206,10 @@ fn include(a: &Value) -> Result<Vec<String>, Fail> {
 
 fn start(db: &Arc<Db>, a: &Value) -> Result<Value, Fail> {
     let dry = a.get("dry_run").and_then(Value::as_bool) == Some(true);
-    let url = url(a)?;
+    let mut url = url(a)?;
+    if chronos::sql::NO_SERVER_PATHS.load(Ordering::Relaxed) {
+        url.pinned = Some(public_only(&url.host, url.port)?);
+    }
     let include = include(a)?;
     let from = a.get("world").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or(chronos::MAIN);
     if db.private_world(from) {
@@ -254,6 +301,27 @@ fn stamp() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}{m:02}{d:02}_{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn private_loopback_and_link_local_addresses_are_refused() {
+        for ip in [
+            "127.0.0.1", "127.5.5.5", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254",
+            "0.0.0.0", "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1",
+        ] {
+            assert!(super::private(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "172.32.0.1", "192.169.0.1", "2001:4860:4860::8888", "::ffff:8.8.8.8"] {
+            assert!(!super::private(ip.parse().unwrap()), "{ip}");
+        }
+        assert_eq!(super::public_only("127.0.0.1", 5432).unwrap_err().0, 403);
+        assert_eq!(super::public_only("localhost", 5432).unwrap_err().0, 403);
+        // the addresses checked are the ones connected to (see `Url::pinned`)
+        let at: std::net::SocketAddr = "8.8.8.8:5432".parse().unwrap();
+        assert_eq!(super::public_only("8.8.8.8", 5432).ok(), Some(vec![at]));
+    }
 }
 
 /// A job as the page reads it: running (with how far), or done, failed or canceled (with its report).

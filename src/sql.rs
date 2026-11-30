@@ -260,6 +260,15 @@ impl From<crate::Error> for SqlError {
     }
 }
 
+/// A security audit target (see `secaudit`) with the role the statement runs as, when one is known: the audit's
+/// actor is the agent, empty for the database's own user, whichever Postgres role that logged in as.
+fn as_role(target: String) -> String {
+    match roles::current() {
+        Some(w) => format!("{target} (as {})", w.name),
+        None => target,
+    }
+}
+
 /// A plan row's columns as each side changed them, as JSON: `{"here": [..], "there": [..], "both": [..]}`.
 pub fn column_changes(c: &crate::ColumnChanges) -> Json {
     json!({ "here": c.here, "there": c.there, "both": c.both() })
@@ -408,7 +417,7 @@ fn key_detail(names: &[String], shown: &[String]) -> String {
     format!("Key ({})=({}) already exists.", names.join(", "), shown.join(", "))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     /// smallint (int2): values are `Value::Int`, in 16 bits (a column keeps it as an integer with `Col::small`)
     SmallInt,
@@ -488,8 +497,9 @@ pub enum Type {
     /// one of its labels; they order as the labels do (see `Func::EnumPos`).
     Enum(u64),
     /// A row of named, typed fields (what `ROW(..)` and a function returning several columns give; see
-    /// `RECORDS`): by its place there. Its values are Postgres's composite text, `(5,1)`; `(r).f` reads a field.
-    Record(u16),
+    /// `RECORDS`): by its place there, a number no other shape ever gets. Its values are Postgres's composite text,
+    /// `(5,1)`; `(r).f` reads a field.
+    Record(u64),
     /// The reg types (regproc, regclass, regtype, ...; see `Reg`): an object's oid, shown as the object's name
     /// (`int4in`, `pg_class`, `integer`). Values are the oid, so they compare and sort as Postgres's do; a result's
     /// are shown as names when it leaves the statement (see `Session::show_regs`), and `::text` shows one inside it.
@@ -595,14 +605,119 @@ impl Reg {
     }
 }
 
-/// The record shapes in use, each once: `Type::Record` is a place here. A shape is made when a
-/// function or a statement first needs it and kept (they come from a few definitions). A composite type's shape is
-/// its own, kept with its name: two composite types of the same fields are two types, as in Postgres, and neither is
-/// the anonymous record of those fields.
+/// A process-wide cache's lock, taken even if a holder panicked: each change to one is a single step, so it stays
+/// whole, and one panic doesn't make every later statement panic too.
+fn unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The record shapes in use, each once: `Type::Record` is a place here, a number never given twice (so a forgotten
+/// shape's place reads nothing, never another shape). A composite type's shape is its own, kept with its name: two
+/// composite types of the same fields are two types, as in Postgres, and neither is the anonymous record of those
+/// fields. Composite types' shapes are kept for good.
+///
+/// Anonymous shapes (what a statement's `ROW(..)` or subquery row makes) are swept at `limit` shapes (at least
+/// `SWEEP_AT`): one goes when nothing holds it (a running statement that made or read it, or a kept plan: see
+/// `holding`) and it isn't among the `KEEP_RECENT` last used; the caches of parsed CHECKs, functions, policies and
+/// schemas are emptied after, so what they hold is made again (see `forget_record_caches`). 54000 only past
+/// `MAX_SHAPES` live, or for one statement holding `STATEMENT_SHAPES`.
 type RecordShape = Arc<[(String, Type)]>;
-/// Each shape in use, with the composite type it was made for (its stored name), if one.
-type Shapes = Vec<(Option<Arc<str>>, RecordShape)>;
+#[derive(PartialEq, Eq, Hash)]
+struct Shape {
+    owner: Option<Arc<str>>, // the composite type it was made for (its stored name), if one
+    fields: RecordShape,
+}
+#[derive(Default)]
+struct Shapes {
+    by_place: HashMap<u64, (Arc<Shape>, u64)>, // each shape, and when it was last used (`tick`)
+    at: HashMap<Arc<Shape>, u64>,
+    next: u64,
+    tick: u64,
+    limit: usize, // shapes before the next sweep (0: SWEEP_AT)
+}
 static RECORDS: LazyLock<Mutex<Shapes>> = LazyLock::new(Default::default);
+const SWEEP_AT: usize = 1 << 16;
+const KEEP_RECENT: usize = 4096;
+const MAX_SHAPES: usize = 1 << 20;
+const STATEMENT_SHAPES: usize = 1 << 16;
+/// A sweep forgot shapes: the next statement to start empties the caches (see `holding`).
+static RECORDS_SWEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Shapes {
+    /// Forgets the anonymous shapes nothing holds (only this table: twice), but the `keep` last used; how many.
+    fn sweep(&mut self, keep: usize) -> usize {
+        let mut free: Vec<(u64, u64)> = (self.by_place.iter())
+            .filter(|(_, (t, _))| t.owner.is_none() && Arc::strong_count(t) <= 2)
+            .map(|(&i, &(_, used))| (used, i))
+            .collect();
+        // (the last used stay: a statement outside `holding` may have one in hand)
+        free.sort_unstable_by_key(|&x| std::cmp::Reverse(x));
+        let gone = free.len().saturating_sub(keep);
+        for &(_, i) in free.iter().skip(keep) {
+            if let Some((t, _)) = self.by_place.remove(&i) {
+                self.at.remove(&*t);
+            }
+        }
+        self.limit = 2 * self.by_place.len();
+        if gone > 0 {
+            RECORDS_SWEPT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        gone
+    }
+}
+
+/// Keeps anonymous shape `i` while this thread's statement runs, if one is (see `holding`).
+fn hold_record(i: u64, t: Arc<Shape>) {
+    if t.owner.is_some() {
+        return; // (kept for good)
+    }
+    HELD.with_borrow_mut(|h| {
+        if let Some(h) = h {
+            h.records.entry(i).or_insert(t);
+        }
+    })
+}
+
+/// How many anonymous shapes this thread's statement holds.
+fn held_records() -> usize {
+    HELD.with_borrow(|h| h.as_ref().map_or(0, |h| h.records.len()))
+}
+
+/// Empties the caches that hold record places, after a sweep (RECORDS not locked).
+fn forget_record_caches() {
+    unpoisoned(&CHECKS).clear();
+    functions::forget_parsed();
+    rls::forget_parsed();
+    unpoisoned(&PARSED).clear();
+}
+
+/// How many record shapes are kept; for tests.
+#[doc(hidden)]
+pub fn record_shapes() -> usize {
+    unpoisoned(&RECORDS).by_place.len()
+}
+
+/// How many record places were ever given; for tests.
+#[doc(hidden)]
+pub fn record_places_made() -> u64 {
+    unpoisoned(&RECORDS).next
+}
+
+/// Makes (or finds) the anonymous record shape of int fields named `names`, as a statement's row would; its place.
+/// For tests.
+#[doc(hidden)]
+pub fn make_record_shape(names: &[&str]) -> Result<u64> {
+    match Type::try_record(names.iter().map(|n| (n.to_string(), Type::Int)).collect())? {
+        Type::Record(i) => Ok(i),
+        _ => unreachable!("a record's type is a record"),
+    }
+}
+
+/// Sweeps the record shapes now, as one at `limit` would; how many it forgot. For tests.
+#[doc(hidden)]
+pub fn sweep_record_shapes() -> usize {
+    unpoisoned(&RECORDS).sweep(KEEP_RECENT)
+}
 
 impl Type {
     /// The record type of these fields.
@@ -615,32 +730,73 @@ impl Type {
         Type::shaped(Some(name), fields)
     }
 
-    fn shaped(owner: Option<&str>, fields: Vec<(String, Type)>) -> Type {
-        let mut all = RECORDS.lock().unwrap();
-        let at = match all.iter().position(|(o, f)| o.as_deref() == owner && **f == *fields) {
-            Some(i) => i,
-            None => {
-                all.push((owner.map(Arc::from), fields.into()));
-                all.len() - 1
-            }
-        };
-        Type::Record(at as u16)
+    /// `record`, or 54000 once no place for a new shape is left (see `RECORDS`).
+    pub(crate) fn try_record(fields: Vec<(String, Type)>) -> Result<Type> {
+        Type::try_shaped(None, fields)
     }
 
-    /// A record type's fields.
+    fn shaped(owner: Option<&str>, fields: Vec<(String, Type)>) -> Type {
+        // (a place reused would read another shape's fields: stop the statement instead)
+        Type::try_shaped(owner, fields).unwrap_or_else(|e| panic!("{}", e.message))
+    }
+
+    fn try_shaped(owner: Option<&str>, fields: Vec<(String, Type)>) -> Result<Type> {
+        let key = Shape { owner: owner.map(Arc::from), fields: fields.into() };
+        let mut all = unpoisoned(&RECORDS);
+        let s = &mut *all;
+        s.tick += 1;
+        let tick = s.tick;
+        if let Some(&i) = s.at.get(&key)
+            && let Some(e) = s.by_place.get_mut(&i)
+        {
+            e.1 = tick;
+            let t = e.0.clone();
+            drop(all);
+            hold_record(i, t);
+            return Ok(Type::Record(i));
+        }
+        if key.owner.is_none() && held_records() >= STATEMENT_SHAPES {
+            return err("54000", format!("a statement may make at most {STATEMENT_SHAPES} record types"));
+        }
+        if s.by_place.len() >= s.limit.max(SWEEP_AT) {
+            s.sweep(KEEP_RECENT);
+        }
+        if s.by_place.len() >= MAX_SHAPES || s.next >= i64::MAX as u64 {
+            return err("54000", format!("too many record types in use (at most {MAX_SHAPES})"));
+        }
+        let i = s.next;
+        s.next += 1;
+        let t = Arc::new(key);
+        s.by_place.insert(i, (t.clone(), tick));
+        s.at.insert(t.clone(), i);
+        drop(all);
+        hold_record(i, t);
+        Ok(Type::Record(i))
+    }
+
+    /// A record type's fields (None for one forgotten: see `RECORDS`). Read, it is held as a made one is.
     #[doc(hidden)]
     pub fn fields(self) -> Option<RecordShape> {
-        match self {
-            Type::Record(i) => RECORDS.lock().unwrap().get(i as usize).map(|(_, f)| f.clone()),
-            _ => None,
-        }
+        let Type::Record(i) = self else { return None };
+        let t = {
+            let mut all = unpoisoned(&RECORDS);
+            let s = &mut *all;
+            s.tick += 1;
+            let tick = s.tick;
+            let e = s.by_place.get_mut(&i)?;
+            e.1 = tick;
+            e.0.clone()
+        };
+        let f = t.fields.clone();
+        hold_record(i, t);
+        Some(f)
     }
 
     /// The composite type a record type was made the shape of (its stored name), if one was: still that type's, or
     /// one it had before ALTER TYPE changed it (see `stale_record`).
     pub(crate) fn composite_of(self) -> Option<Arc<str>> {
         match self {
-            Type::Record(i) => RECORDS.lock().unwrap().get(i as usize).and_then(|(o, _)| o.clone()),
+            Type::Record(i) => unpoisoned(&RECORDS).by_place.get(&i).and_then(|(t, _)| t.owner.clone()),
             _ => None,
         }
     }
@@ -797,7 +953,7 @@ fn holds_itself(v: &View, name: &str, text: &str) -> Result<bool> {
 /// policies (a cast to the type is its shape). Schemas and functions parsed with it are read again where
 /// `stale_record` says so.
 fn composites_changed() {
-    CHECKS.lock().unwrap().clear();
+    unpoisoned(&CHECKS).clear();
     rls::forget_parsed();
 }
 
@@ -950,22 +1106,38 @@ const NAME_SLOTS: usize = 4096;
 
 static UNKNOWN: LazyLock<Arc<EnumType>> = LazyLock::new(|| Arc::new(EnumType { name: "unknown".into(), labels: None }));
 
-thread_local! {
-    /// The label sets this thread's statement has looked up so far (see `holding`).
-    static HELD: std::cell::RefCell<Option<Vec<Arc<EnumType>>>> = const { std::cell::RefCell::new(None) };
+/// What a statement holds while it runs, or a plan kept with it (see `holding`): the enum label sets and the
+/// anonymous record shapes (by place) it looked up.
+#[derive(Clone, Default)]
+struct Held {
+    enums: Vec<Arc<EnumType>>,
+    records: HashMap<u64, Arc<Shape>>,
 }
 
-/// Runs `f`, holding every label set it looks up until it's done; gives them too, for a plan
+thread_local! {
+    /// What this thread's statement has looked up so far (see `holding`).
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, holding every label set and record shape it looks up until it's done; gives them too, for a plan
 /// kept longer to hold. Nested: the outer run holds them as well.
-fn holding<T>(f: impl FnOnce() -> T) -> (T, Vec<Arc<EnumType>>) {
-    struct Outer(Option<Vec<Arc<EnumType>>>);
+fn holding<T>(f: impl FnOnce() -> T) -> (T, Held) {
+    struct Outer(Option<Held>);
     impl Drop for Outer {
         fn drop(&mut self) {
             let mine = HELD.replace(self.0.take()).unwrap_or_default();
-            mine.into_iter().for_each(hold_enum);
+            mine.enums.into_iter().for_each(hold_enum);
+            for (i, t) in mine.records {
+                hold_record(i, t);
+            }
         }
     }
-    let outer = Outer(HELD.replace(Some(vec![])));
+    // a statement starting after a record sweep first empties the caches holding forgotten places (here, with no
+    // lock held)
+    if HELD.with_borrow(Option::is_none) && RECORDS_SWEPT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        forget_record_caches();
+    }
+    let outer = Outer(HELD.replace(Some(Held::default())));
     let out = f();
     let held = HELD.with_borrow(|h| h.clone().unwrap_or_default());
     drop(outer);
@@ -976,9 +1148,9 @@ fn holding<T>(f: impl FnOnce() -> T) -> (T, Vec<Arc<EnumType>>) {
 fn hold_enum(t: Arc<EnumType>) {
     HELD.with_borrow_mut(|h| {
         if let Some(h) = h
-            && !h.iter().any(|x| Arc::ptr_eq(x, &t))
+            && !h.enums.iter().any(|x| Arc::ptr_eq(x, &t))
         {
-            h.push(t);
+            h.enums.push(t);
         }
     })
 }
@@ -996,7 +1168,7 @@ fn enum_named(name: &str, labels: Option<Vec<String>>) -> Type {
 
 /// `enum_named`, and its name, for a statement to hold (see `Parser::pins`).
 fn enum_pinned(name: &str, labels: Option<Vec<String>>) -> (Type, Arc<str>) {
-    let mut enums = ENUMS.lock().unwrap();
+    let mut enums = unpoisoned(&ENUMS);
     let e = &mut *enums;
     let name = match e.names.get(name) {
         Some(n) => n.clone(),
@@ -1005,7 +1177,7 @@ fn enum_pinned(name: &str, labels: Option<Vec<String>>) -> (Type, Arc<str>) {
             // (the lock order is ENUMS, then CHECKS, PARSED_FUNCS or rls's PARSED: none is held
             // while taking ENUMS)
             if e.sweep() {
-                CHECKS.lock().unwrap().clear();
+                unpoisoned(&CHECKS).clear();
                 functions::forget_parsed();
                 rls::forget_parsed();
             }
@@ -1090,7 +1262,7 @@ impl Enums {
 /// How many label sets of the enum type named `name` are kept (see `Enums`); for tests.
 #[doc(hidden)]
 pub fn enum_label_sets(name: &str) -> usize {
-    ENUMS.lock().unwrap().at.keys().filter(|t| &*t.name == name && t.labels.is_some()).count()
+    unpoisoned(&ENUMS).at.keys().filter(|t| &*t.name == name && t.labels.is_some()).count()
 }
 
 /// How many collations are kept (built-in ones a statement named, and ones made with CREATE COLLATION that exist);
@@ -1103,7 +1275,7 @@ pub fn collations_in_use() -> usize {
 /// How many enum type names are kept (see `Enums`); for tests.
 #[doc(hidden)]
 pub fn enum_type_names() -> usize {
-    ENUMS.lock().unwrap().names.len()
+    unpoisoned(&ENUMS).names.len()
 }
 
 /// `Type::Enum` places with this bit are type names the parser has not looked up yet: the bit
@@ -1132,7 +1304,7 @@ static UNRESOLVED: LazyLock<Mutex<Unresolved>> = LazyLock::new(Default::default)
 /// in `ENUMS` (as a function's argument type is).
 fn enum_by_name(name: &str) -> Result<(Type, Option<Arc<str>>)> {
     type_name(name)?;
-    if ENUMS.lock().unwrap().names.contains(name) {
+    if unpoisoned(&ENUMS).names.contains(name) {
         let (t, n) = enum_pinned(name, None);
         return Ok((t, Some(n)));
     }
@@ -1165,7 +1337,7 @@ fn enum_by_name(name: &str) -> Result<(Type, Option<Arc<str>>)> {
 
 /// The enum type of this name, where this process knows one (see `ENUMS`): as a statement naming it would get it.
 fn known_enum(name: &str) -> Option<Type> {
-    let known = ENUMS.lock().unwrap().names.contains(name); // (unlocked before enum_pinned locks it)
+    let known = unpoisoned(&ENUMS).names.contains(name); // (unlocked before enum_pinned locks it)
     known.then(|| enum_pinned(name, None).0)
 }
 
@@ -1203,7 +1375,7 @@ fn enum_of(i: u64) -> Result<Arc<EnumType>> {
     if i & UNRESOLVED_BIT != 0 {
         return Ok(UNKNOWN.clone()); // not looked up yet: no labels
     }
-    ENUMS.lock().unwrap().by_place.get(&i).cloned().ok_or_else(|| SqlError {
+    unpoisoned(&ENUMS).by_place.get(&i).cloned().ok_or_else(|| SqlError {
         code: "0A000",
         message: "this statement uses an enum type's labels from too long ago; prepare it again".into(),
         info: None,
@@ -1501,11 +1673,11 @@ fn resolve_type(v: &View, ty: Type) -> Result<Type> {
     }
     if let Some(sub) = j["range"]["subtype"].as_str() {
         let c = Parser::new(lex(&format!("x {sub}"))?).column()?;
-        return Ok(Type::Range(range::register(&name, resolve_type(v, c.ty)?)));
+        return Ok(Type::Range(range::register(&name, resolve_type(v, c.ty)?, userdefs::scope_of(v))));
     }
     // a base type of a built-in type's I/O functions: its values that type's
     if let Some(repr) = j["base"]["repr"].as_str().and_then(Type::from_name) {
-        return Ok(userdefs::register_base(&name, repr));
+        return userdefs::register_base(&name, repr, userdefs::scope_of(v));
     }
     let labels = j["enum"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(String::from)).collect();
     Ok(enum_named(&name, Some(labels)))
@@ -1519,11 +1691,11 @@ fn row_type_named(v: &View, ty: Type) -> Result<Option<Type>> {
     let name = enum_name(i);
     if let Some(d) = view_def(v, &name)? {
         let types = d.types.iter().map(|t| Type::from_name(t).unwrap_or(Type::Text));
-        return Ok(Some(Type::record(d.cols.iter().cloned().zip(types).collect())));
+        return Ok(Some(Type::try_record(d.cols.iter().cloned().zip(types).collect())?));
     }
     Ok(match load(v, &name)? {
         Some(t) if t.schema => {
-            Some(Type::record(t.cols.iter().filter(|c| !c.hidden).map(|c| (c.name.clone(), c.ty)).collect()))
+            Some(Type::try_record(t.cols.iter().filter(|c| !c.hidden).map(|c| (c.name.clone(), c.ty)).collect())?)
         }
         _ => None,
     })
@@ -6759,7 +6931,7 @@ fn record_image(a: &[Value]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let shape = |v: &Value| match v {
-        Value::Int(i) => u16::try_from(*i).ok().and_then(|i| Type::Record(i).fields()),
+        Value::Int(i) => u64::try_from(*i).ok().and_then(|i| Type::Record(i).fields()),
         _ => None,
     };
     let (Some(t1), Some(t2)) = (shape(&a[3]), shape(&a[4])) else {
@@ -12499,6 +12671,8 @@ impl Parser {
             "show" if self.kw("agent_default_read") => Ok(Stmt::ShowSystem(crate::Setting::AgentDefaultRead)),
             "show" if self.kw("durable_worlds") => Ok(Stmt::ShowSystem(crate::Setting::DurableWorlds)),
             "show" if self.kw("audit_retention") => Ok(Stmt::ShowSystem(crate::Setting::AuditRetention)),
+            "show" if self.kw("audit_required") => Ok(Stmt::ShowSystem(crate::Setting::AuditRequired)),
+            "show" if self.kw("md5_logins") => Ok(Stmt::ShowSystem(crate::Setting::Md5Logins)),
             "show" if self.kw("scrub_interval") => Ok(Stmt::ShowSystem(crate::Setting::ScrubInterval)),
             "show" if self.kw("scrub_mb_per_sec") => Ok(Stmt::ShowSystem(crate::Setting::ScrubMbPerSec)),
             "show" if self.kw("max_depth") => Ok(Stmt::ShowSystem(crate::Setting::MaxDepth)),
@@ -13186,6 +13360,8 @@ impl Parser {
                     "max_depth",
                     "max_children",
                     "audit_retention",
+                    "audit_required",
+                    "md5_logins",
                     "scrub_interval",
                     "scrub_mb_per_sec",
                 ]
@@ -13241,7 +13417,9 @@ impl Parser {
                             },
                             _ => return self.fail(AUDIT_RETENTION),
                         },
-                        crate::Setting::ProtectMain | crate::Setting::OutboxKeepPayloads => match self.next() {
+                        crate::Setting::ProtectMain
+                        | crate::Setting::OutboxKeepPayloads
+                        | crate::Setting::AuditRequired => match self.next() {
                             Some(Tok::Word(w) | Tok::Str(w))
                                 if ["on", "true", "yes"].contains(&w.to_lowercase().as_str()) =>
                             {
@@ -13254,6 +13432,22 @@ impl Parser {
                             }
                             Some(Tok::Num(n)) if n == "0" || n == "1" => n.parse().unwrap_or(0),
                             _ => return self.fail(&format!("expected {} = on or off", k.name())),
+                        },
+                        // (kept as 0 for on, the default, and 1 for off)
+                        crate::Setting::Md5Logins => match self.next() {
+                            Some(Tok::Word(w) | Tok::Str(w))
+                                if ["on", "true", "yes"].contains(&w.to_lowercase().as_str()) =>
+                            {
+                                0
+                            }
+                            Some(Tok::Word(w) | Tok::Str(w))
+                                if ["off", "false", "no"].contains(&w.to_lowercase().as_str()) =>
+                            {
+                                1
+                            }
+                            Some(Tok::Num(n)) if n == "0" => 1,
+                            Some(Tok::Num(n)) if n == "1" => 0,
+                            _ => return self.fail("expected md5_logins = on or off"),
                         },
                         crate::Setting::AgentDefaultRead => match self.next() {
                             Some(Tok::Word(w) | Tok::Str(w)) => match w.replace(' ', "").to_lowercase().as_str() {
@@ -23784,7 +23978,7 @@ pub struct Statement(Stmt, PlanCache, bool);
 struct PlanCache(
     std::sync::Mutex<Option<Planned>>,
     Pins,
-    std::sync::Mutex<Vec<Arc<EnumType>>>,
+    std::sync::Mutex<Held>,
     std::sync::Mutex<Option<Vec<bool>>>,
     std::sync::Mutex<Vec<Arc<Rewritten>>>,
     std::sync::Mutex<Option<Arc<KeptColumns>>>,
@@ -23837,7 +24031,7 @@ struct KeptColumns {
     stamp: Mutex<Option<crate::Stamp>>,
     cols: Option<(Columns, Typmods)>,
     #[allow(dead_code)] // held, never read
-    held: Vec<Arc<EnumType>>, // the label sets working them out looked up (see `Planned`)
+    held: Held, // the label sets and record shapes working them out looked up (see `Planned`)
 }
 
 /// What a rewrite depends on besides what it reads of the world (and of the session's temporary tables): who
@@ -23951,7 +24145,7 @@ struct Planned {
     tables: Arc<Vec<Table>>,
     plan: Arc<Plan>,
     #[allow(dead_code)] // held, never read
-    held: Vec<Arc<EnumType>>, // the label sets planning looked up (see `Enums`)
+    held: Held, // the label sets and record shapes planning looked up (see `holding`)
 }
 
 impl Clone for PlanCache {
@@ -25089,7 +25283,7 @@ struct Check {
 static CHECKS: LazyLock<Mutex<HashMap<String, (Expr, Vec<Type>)>>> = LazyLock::new(Default::default);
 
 fn check_expr(text: &str) -> Result<Expr> {
-    let hit = CHECKS.lock().unwrap().get(text).cloned();
+    let hit = unpoisoned(&CHECKS).get(text).cloned();
     if let Some((e, shapes)) = hit
         && !shapes.iter().any(|t| stale_record(*t))
     {
@@ -25104,7 +25298,7 @@ fn check_expr(text: &str) -> Result<Expr> {
         Ok(e)
     });
     let e = e?;
-    CHECKS.lock().unwrap().insert(text.into(), (e.clone(), shapes));
+    unpoisoned(&CHECKS).insert(text.into(), (e.clone(), shapes));
     Ok(e)
 }
 
@@ -26361,9 +26555,14 @@ fn schema_in(v: Option<&View>, s: &Val) -> Result<Table> {
         None => stale_record(t),
     };
     // its enum columns' label sets held, unless one was forgotten, and its composite columns' types as they are now
-    // (not as they were before an ALTER TYPE): else it's parsed again
+    // (not as they were before an ALTER TYPE), and its record columns' shapes held unless one was swept: else it's
+    // parsed again
     let held = |t: &Table| {
-        t.cols.iter().all(|c| !matches!(c.ty, Type::Enum(i) if enum_of(i).map(hold_enum).is_err()) && !stale(c.ty))
+        t.cols.iter().all(|c| {
+            !matches!(c.ty, Type::Enum(i) if enum_of(i).map(hold_enum).is_err())
+                && !matches!(c.ty, Type::Record(_) if c.ty.fields().is_none())
+                && !stale(c.ty)
+        })
     };
     // (first the very text this thread found before: a statement reads its tables' schemas, and a commit all of
     // them, as rows the world shares, so most are found by their address, with no hash of the text and no lock)
@@ -26415,7 +26614,7 @@ fn parse_schema(name: &str, s: &str) -> Result<Table> {
                 }
                 (Some(name), _) if c["range_sub"].is_string() => {
                     let sub = c["range_sub"].as_str().and_then(Type::from_name).ok_or_else(bad)?;
-                    Type::Range(range::register(name, sub))
+                    Type::Range(range::id_of(name, sub))
                 }
                 // (a smallint is kept as an integer that is `small`)
                 (Some("integer"), _) if c["small"] == true => Type::SmallInt,
@@ -33761,6 +33960,40 @@ pub fn row_security_refuses(
     rls::agent_refused(db, agent, branch, tables)
 }
 
+/// For the HTTP and MCP row API, which reads and writes rows past SQL: refuses agent `agent` what `op` does to SQL
+/// table `table` in world `branch` when the role of its name lacks the privileges the same SQL needs (see
+/// `acl::check_as`): get and find a SELECT of every column, put an upsert of columns `cols` (INSERT and UPDATE of
+/// them), delete a DELETE. An agent that is no role is held by its capabilities alone, as its SQL is.
+pub fn grants_refuse(db: &Db, agent: &str, branch: &str, op: &str, table: &str, cols: &[String]) -> Result<()> {
+    if !db.core.has_privileges() {
+        return Ok(());
+    }
+    let reg = roles::registry(&db.core)?;
+    let Some(role) = reg.named(agent) else { return Ok(()) };
+    let who = roles::Who::for_role(&reg, role.oid);
+    let v = db.view_tx(branch)?;
+    // (a table of the row API's own, with no SQL definition, has no privileges)
+    let Some(t) = load(&v, table)? else { return Ok(()) };
+    let rel = ident_rel(table);
+    let cols: Vec<String> = cols.iter().filter(|c| t.cols.iter().any(|tc| tc.name == **c)).map(|c| ident(c)).collect();
+    let sql = match op {
+        "get" | "find" => format!("select * from {rel}"),
+        "delete" => format!("delete from {rel}"),
+        "put" if cols.is_empty() => format!("insert into {rel} default values"),
+        "put" => format!(
+            "insert into {rel} ({}) values ({}); update {rel} set {}",
+            cols.join(", "),
+            vec!["null"; cols.len()].join(", "),
+            cols.iter().map(|c| format!("{c} = null")).collect::<Vec<_>>().join(", ")
+        ),
+        _ => return Ok(()),
+    };
+    for st in parse(&sql)? {
+        acl::check_as(&v, &who, &st.0)?;
+    }
+    Ok(())
+}
+
 /// Whether agent `agent` reads masked columns of `tables` in world `branch` masked (it hasn't 'unmask', and one has
 /// masked columns): the row API, which shows rows as they are, mustn't show it theirs.
 pub fn masks_hide(db: &Db, agent: &str, branch: &str, tables: &[&str]) -> Result<bool> {
@@ -33861,23 +34094,17 @@ pub fn row_key_of(db: &Db, branch: &str, key: &str) -> String {
     }
 }
 
-/// A random (version 4) UUID. Random enough to be unique, not for secrets. With a seeded
-/// generator (setseed, a simulation), from it, so the same seed gives the same UUIDs.
+/// A random (version 4) UUID, from the operating system's generator: never one setseed seeds (a pooled
+/// connection's next client could otherwise guess them). Only a simulation (its seed and its frozen clock: see
+/// `simulate`) draws them from its seeded generator, so the same simulation gives the same UUIDs.
 fn new_uuid() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let keys = std::collections::hash_map::RandomState::new(); // randomly seeded per process
-    let half = |salt: u64| {
-        if funcs::SEEDED.get().is_some() {
-            return funcs::random_bits() as u128;
-        }
-        let mut h = keys.build_hasher();
-        h.write_u64(salt);
-        h.write_u64(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-        h.finish() as u128
+    let mut x = if time::FROZEN.get().is_some() && funcs::SEEDED.get().is_some() {
+        ((funcs::random_bits() as u128) << 64) | funcs::random_bits() as u128
+    } else {
+        let mut b = [0u8; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("random numbers");
+        u128::from_be_bytes(b)
     };
-    let mut x = (half(1) << 64) | half(2);
     x = (x & !(0xf << 76)) | (0x4 << 76); // version 4
     x = (x & !(0x3 << 62)) | (0x2 << 62); // RFC 4122 variant
     format!(
@@ -38771,6 +38998,11 @@ pub struct BackendInfo {
     pub state_change: i64,
     /// the statement it is running, or ran last
     pub query: String,
+    /// the database it is a connection of (its `Core`'s uid; `register_backend` sets it): pg_stat_activity
+    /// shows a database's own
+    pub core: u64,
+    /// the agent it acts for, if any: an agent sees what its own connections run only
+    pub agent: Option<String>,
 }
 
 /// An open connection: the flag that stops the statement it is running (which pg_cancel_backend
@@ -38789,12 +39021,14 @@ static BACKENDS: std::sync::LazyLock<Mutex<HashMap<i32, Backend>>> = std::sync::
 /// Makes a connection known to pg_cancel_backend(), pg_terminate_backend(), pg_stat_activity and
 /// pg_locks; the caller keeps the returned info current.
 pub fn register_backend(
+    db: &Db,
     pid: i32,
     session: &Session,
     socket: Option<Arc<std::net::TcpStream>>,
     info: BackendInfo,
 ) -> Arc<Mutex<BackendInfo>> {
-    let info = Arc::new(Mutex::new(info));
+    // (whose database, and which agent: what pg_stat_activity shows whom)
+    let info = Arc::new(Mutex::new(BackendInfo { core: db.core.uid, agent: session.agent.clone(), ..info }));
     let b = Backend { session: session.id, cancel: session.cancel.clone(), socket, info: info.clone() };
     BACKENDS.lock().unwrap_or_else(|p| p.into_inner()).insert(pid, b);
     info
@@ -40220,7 +40454,14 @@ impl Session {
             // (a rehearsal writes to Postgres, locking the rows, if only to roll back: as a merge's)
             // chunks split one merge into many, each under the policy's max_rows: for those who may do anything
             Stmt::MergeBranch { chunks: Some(_), .. } => me.may_admin()?,
-            Stmt::MergeBranch { name, rehearse: Some(_), .. } => me.may_merge(&world(name))?,
+            Stmt::MergeBranch { name, rehearse: Some(_), into, .. } => {
+                me.may_merge(&world(name))?;
+                if let Some(into) = into {
+                    me.may_see_between(&world(name), into)?; // (its plan shows the target's rows, as a dry run's)
+                }
+            }
+            // a dry run into another world shows that world's rows (`theirs`): both are checked, as a two-world DIFF
+            Stmt::MergeBranch { name, dry: true, into: Some(into), .. } => me.may_see_between(&world(name), into)?,
             Stmt::MergeBranch { name, dry: true, .. } => me.may_see_changes(&world(name))?,
             Stmt::MergeBranch { name, into: Some(into), .. } => me.may_merge_into(&world(name), into)?,
             Stmt::MergeBranch { name, .. } => me.may_merge(&world(name))?,
@@ -40626,6 +40867,12 @@ impl Session {
     /// None: it has none) and whether it is past its VALID UNTIL. See `scram::Login`.
     pub fn role_password(db: &Db, user: &str) -> Result<Option<(Option<String>, bool)>> {
         roles::password(&db.core, user)
+    }
+
+    /// How many roles keep their password as an MD5 hash (for the warning at `serve` start, see `md5_logins`).
+    pub fn md5_roles(db: &Db) -> Result<usize> {
+        let reg = roles::registry(&db.core)?;
+        Ok(reg.roles.iter().filter(|r| r.password.as_deref().is_some_and(scram::is_md5)).count())
     }
 
     /// Whether the session's role may connect to its world: CONNECT on it, and fewer connections
@@ -44964,6 +45211,8 @@ impl Statement {
             Stmt::ShowSystem(
                 k @ (crate::Setting::ProtectMain
                 | crate::Setting::OutboxKeepPayloads
+                | crate::Setting::AuditRequired
+                | crate::Setting::Md5Logins
                 | crate::Setting::AgentDefaultRead
                 | crate::Setting::DurableWorlds),
             ) => {
@@ -45550,6 +45799,10 @@ impl Statement {
             mask::ddl(&v, &self.0)?;
             mask::target(&v, &self.0)?;
         }
+        // (and a foreign key, which tests whether a value is in masked or other tenants' columns)
+        if (mask::on() || rls::tenant().is_some()) && matches!(self.0, Stmt::Create { .. } | Stmt::Alter { .. }) {
+            mask::foreign_keys(&x.view()?, &self.0)?;
+        }
         // (SET MASKED: the key masked values are hashed with, made now rather than by a read)
         if let Stmt::Alter { changes, .. } = &self.0
             && changes.iter().any(|c| matches!(c, Alter::ColOpt(_, ColOpt::Mask(Some(_)))))
@@ -45817,9 +46070,10 @@ impl Statement {
                             micros: (v % 86_400_000) as i64 * 1000,
                         })
                     }
-                    crate::Setting::ProtectMain | crate::Setting::OutboxKeepPayloads => {
-                        Value::Text(if v == 0 { "off" } else { "on" }.into())
-                    }
+                    crate::Setting::ProtectMain
+                    | crate::Setting::OutboxKeepPayloads
+                    | crate::Setting::AuditRequired => Value::Text(if v == 0 { "off" } else { "on" }.into()),
+                    crate::Setting::Md5Logins => Value::Text(if v == 0 { "on" } else { "off" }.into()),
                     crate::Setting::AgentDefaultRead => {
                         Value::Text(if v == 0 { "read_own,read_main" } else { "read" }.into())
                     }
@@ -45856,8 +46110,15 @@ impl Statement {
             Stmt::ShowTimeout => err(UNSUPPORTED, "SHOW statement_timeout needs a session"),
             Stmt::ShowZone => err(UNSUPPORTED, "SHOW TIME ZONE needs a session"),
             Stmt::SetRole(..) | Stmt::SetAuth(..) => err(UNSUPPORTED, "SET ROLE needs a session"),
-            Stmt::Role(r) => roles::run(db, r),
-            Stmt::Grant(g) => acl::run_grant(db, branch, g),
+            // (recorded in the security audit: never a password, only that one was set)
+            Stmt::Role(r) => {
+                let (action, target) = r.audit();
+                db.audited(action, &as_role(target), || roles::run(db, r))
+            }
+            Stmt::Grant(g) => {
+                let (action, target) = g.audit();
+                db.audited(action, &as_role(target), || acl::run_grant(db, branch, g))
+            }
             Stmt::Foreign(f) => foreign::run(db, branch, f),
             Stmt::AlterOwner(what, to) => acl::alter_owner(db, branch, what, to),
             Stmt::DropOwned(rs, cascade) => acl::drop_owned(db, branch, rs, *cascade),
@@ -47016,7 +47277,7 @@ impl Statement {
                 "BACKUP names a path on the server's machine, which this server's SQL may not: use the backup call or chronos <folder> backup <dir>",
             ),
             Stmt::Backup(path) => {
-                let b = db.backup(path).map_err(crate::Error::from)?;
+                let b = db.audited("backup", path, || db.backup(path).map_err(crate::Error::from))?;
                 let columns = self.columns(db, branch, &[])?;
                 Ok(Output {
                     typmods: vec![],
@@ -47339,7 +47600,7 @@ impl Statement {
                         );
                     }
                     userdefs::forget_composite(v, name);
-                    userdefs::register_base(name, repr);
+                    userdefs::register_base(name, repr, userdefs::scope_of(v))?;
                     let row = serde_json::json!({ "base": {
                         "repr": repr.name(), "input": input, "output": output, "like": like,
                     } });
@@ -61530,8 +61791,10 @@ impl Exec<'_> {
                     .chain(s.offset.iter())
                     .chain(s.joins.iter().filter_map(|j| j.on.as_ref())),
             );
+        // (a plan holding many record shapes isn't kept: kept plans would keep the shapes from every sweep)
         if let Some(c) = cache
             && plain
+            && held.records.len() <= KEEP_RECENT
         {
             let planned = Planned {
                 branch: self.branch.into(),
@@ -71875,7 +72138,7 @@ impl<'a> Binder<'a> {
                     }
                 };
                 let Type::Record(i) = t else { unreachable!("a record type") };
-                places.push(Expr::Lit(Value::Int(i64::from(i))));
+                places.push(Expr::Lit(Value::Int(i as i64)));
             }
             let mut args = vec![l, r, op.clone()];
             args.extend(places);
@@ -77980,6 +78243,9 @@ fn tenant_ddl_refused(x: &Exec, st: &Stmt) -> Result<()> {
         Stmt::DropFunction { .. } | Stmt::AlterRoutine { .. } => Some("change or drop a function"),
         Stmt::CreateFunction(_, true, _) => Some("replace a function"),
         Stmt::Foreign(_) => Some("change foreign tables or servers"),
+        // (casts and operators are the whole database's: every tenant's expressions read through them)
+        Stmt::UserDef { tag, .. } if tag.ends_with(" CAST") => Some("create or drop a cast"),
+        Stmt::UserDef { tag, .. } if tag.contains(" OPERATOR") => Some("create, change or drop an operator"),
         _ => None,
     };
     if let Some(what) = never {
@@ -78011,6 +78277,12 @@ fn tenant_ddl_refused(x: &Exec, st: &Stmt) -> Result<()> {
         }
         Stmt::RenameIndex { name, .. } | Stmt::IndexColumnAlter { name, .. } => indexes.push(name.clone()),
         Stmt::AttachIndex { parent, child } => indexes.extend([parent.clone(), child.clone()]),
+        // CREATE / DROP RULE, ALTER TABLE ENABLE / DISABLE RULE: a rule on a shared table runs for every tenant's
+        // writes
+        Stmt::UserDef { key, .. } => match rules::table_of(key) {
+            Some(t) => rels.push(t.to_string()),
+            None => return Ok(()),
+        },
         _ => return Ok(()),
     }
     for i in indexes {

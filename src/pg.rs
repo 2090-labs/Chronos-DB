@@ -268,6 +268,17 @@ pub fn serve(db: &Db, listen: &str, auth: &crate::Auth, tls: Option<crate::tls::
     let tokens = &Tokens::new(auth)?;
     let addr = l.local_addr()?; // the port the kernel picked, with --pg 127.0.0.1:0
     eprintln!("chronos: postgres protocol on {addr} (psql postgres://{addr}/main)");
+    // with a server token every other name gets SCRAM: an MD5 role is the one name asked for MD5
+    if auth.token.is_some() && db.setting(chronos::Setting::Md5Logins) == 0 {
+        match Session::md5_roles(db) {
+            Ok(0) | Err(_) => {}
+            Ok(n) => eprintln!(
+                "chronos: warning: {n} role{} keep MD5 passwords: their names can be told apart at login; set \
+                 md5_logins = off after giving them SCRAM passwords",
+                if n == 1 { "" } else { "s" }
+            ),
+        }
+    }
     let refuse = |c| too_many(c, tls.clone());
     crate::http::connections(&l, refuse, |c| {
         // (a slot kept for the admin token over HTTP: see `http::RESERVE`)
@@ -1008,6 +1019,7 @@ impl Conn<'_> {
             Err(e) => return self.refuse(&e),
         };
         let mock = tokens.mock(&user);
+        let md5_ok = self.db.setting(chronos::Setting::Md5Logins) == 0;
         let doomed = || Proof::Scram { secrets: vec![mock.clone()], doomed: true, tokens: false };
         // (a role's VALID UNTIL is its password's, as in Postgres: a certificate login doesn't use it)
         let expired = !by_cert && !is_agent && matches!(kept, Some((_, true)));
@@ -1027,9 +1039,9 @@ impl Conn<'_> {
         }
         let proof = match (&agent, kept) {
             _ if by_cert => Proof::Cert,
-            // a disabled agent's exchange is doomed, as a wrong token's
+            // a disabled or expired agent's exchange is doomed, as a wrong token's
             (Some(a), _) => match a.verifier() {
-                Some(v) => Proof::Scram { secrets: vec![v], doomed: a.disabled, tokens: false },
+                Some(v) => Proof::Scram { secrets: vec![v], doomed: a.disabled || a.expired(), tokens: false },
                 // one made before agents had verifiers, where every other name gets SCRAM (a server token): SCRAM
                 // too, which it can't pass (its token is kept only hashed), so the exchange doesn't tell an agent
                 // from any other name; its first use of its token over the HTTP API makes it a verifier (see
@@ -1040,7 +1052,9 @@ impl Conn<'_> {
             // a password past its VALID UNTIL is checked against nothing, as Postgres does, so that
             // the exchange doesn't tell whether it was right (and never MD5)
             (_, Some((Some(_), true))) => doomed(),
-            (_, Some((Some(p), false))) if scram::is_md5(&p) => Proof::Md5(p),
+            // (with md5_logins off, an MD5 role gets the doomed SCRAM path a wrong name gets: asking for MD5 would
+            // tell that a role of that name exists)
+            (_, Some((Some(p), false))) if scram::is_md5(&p) && md5_ok => Proof::Md5(p),
             (_, Some((Some(p), false))) => match scram::parse(&p) {
                 Some(v) => Proof::Scram { secrets: vec![v], doomed: false, tokens: false },
                 None => doomed(), // a password no login can use
@@ -1079,16 +1093,18 @@ impl Conn<'_> {
         }
         match proof {
             Proof::Trust => {}
-            // a disabled agent's certificate is refused, as its token would be
+            // a disabled or expired agent's certificate is refused, as its token would be
             Proof::Cert => match &agent {
-                Some(a) if a.disabled => {
-                    self.db.record_login(&user, "postgres cert, agent disabled", peer, false);
+                Some(a) if a.disabled || a.expired() => {
+                    let why = if a.disabled { "disabled" } else { "expired" };
+                    self.db.record_login(&user, &format!("postgres cert, agent {why}"), peer, false);
                     return self.refuse(&failed(&user));
                 }
                 Some(_) => self.session.agent = Some(user.clone()),
                 None => {}
             },
-            Proof::Md5(hash) => match self.md5(&user, &hash) {
+            // (with a server token its answer takes a SCRAM login's last step to check, as every name's does)
+            Proof::Md5(hash) => match self.md5(&user, &hash, token.is_some().then_some(tokens)) {
                 Ok(()) => {}
                 Err(Fail::Sql(e)) => {
                     crate::backoff::failed(&mut attempt);
@@ -1164,9 +1180,18 @@ impl Conn<'_> {
         if !user.is_empty() && !is_agent {
             // a role that proved its own password must still be that role: one dropped, renamed or given another
             // password while its login was under way is refused, never taken for a name that is no role
+            // a role a certificate named likewise: one dropped meanwhile is refused (28000), never the superuser
+            // that a name that is no role logs in as
             let logged = match &proved {
                 Some(p) => self.session.log_in_role(self.db, &user, p),
-                None => self.session.log_in(self.db, &user),
+                None => self.session.log_in(self.db, &user).and_then(|()| match self.session.login_role() {
+                    None if by_cert => {
+                        let message =
+                            format!("a client certificate logs in a role or an agent of its name; there is no \"{user}\"");
+                        Err(SqlError { code: "28000", message, info: None })
+                    }
+                    _ => Ok(()),
+                }),
             };
             if let Err(e) = logged {
                 self.db.record_login(&user, &format!("{how}, {}", e.message), peer, false);
@@ -1275,7 +1300,7 @@ impl Conn<'_> {
             state_change: now,
             ..Default::default()
         };
-        self.info = Some(sql::register_backend(id, &self.session, Some(self.sock.clone()), info));
+        self.info = Some(sql::register_backend(self.db, id, &self.session, Some(self.sock.clone()), info));
         sql::count_connection(self.db, &self.session.branch);
         self.key = Some(id);
         self.send(b'K', &[id.to_be_bytes(), secret.to_be_bytes()].concat())?;
@@ -1355,13 +1380,17 @@ impl Conn<'_> {
     }
 
     /// Postgres's MD5 challenge, for a role whose password is an md5 hash: a random 4-byte salt,
-    /// answered with `md5` and the hex md5 of the hash and the salt.
-    fn md5(&mut self, user: &str, hash: &str) -> Result<(), Fail> {
+    /// answered with `md5` and the hex md5 of the hash and the salt. With `pad` (a server token), the answer takes
+    /// `Tokens::last_step`'s time to check, as a SCRAM login's proof does.
+    fn md5(&mut self, user: &str, hash: &str, pad: Option<&Tokens>) -> Result<(), Fail> {
         let mut salt = [0u8; 4];
         SystemRandom::new().fill(&mut salt).map_err(|_| io::Error::other("no random numbers for an MD5 salt"))?;
         self.send(b'R', &[&5i32.to_be_bytes()[..], &salt].concat())?; // AuthenticationMD5Password
         self.w.flush()?;
         let msg = self.auth_message(false, user)?;
+        if let Some(t) = pad {
+            t.last_step(user, false);
+        }
         // a C string
         let Some((0, given)) = msg.split_last().map(|(z, g)| (*z, g)).filter(|(_, g)| !g.contains(&0)) else {
             return Err(protocol("invalid password packet size"));

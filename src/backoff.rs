@@ -1,9 +1,10 @@
 //! Failed logins, for both servers (the Postgres port, the HTTP API and the Studio's sign-in), counted per client
 //! address and per role or agent name: after `FREE` wrong passwords or tokens (CHRONOS_LOGIN_FREE_TRIES changes how
 //! many) under either, the next try waits, a wait that doubles with each further failure up to `CAP`, so guessing a
-//! token is slow however many connections, or addresses, it takes. A login counts from the moment it begins, so
-//! connections opened at once don't each get a free try before any has failed; one that succeeds gives its place
-//! back. Failures are forgotten `FORGET` after the last one (not when a login succeeds: a client holding one good
+//! token is slow however many connections, or addresses, it takes. A login counts from the moment it begins under
+//! its address, so connections opened at once don't each get a free try before any has failed; one that succeeds
+//! gives its place back. Under a name only failures count: anyone may open logins for a name, and a few left hanging
+//! before their proof would otherwise lock its own client out without one wrong guess. Failures are forgotten `FORGET` after the last one (not when a login succeeds: a client holding one good
 //! credential could otherwise go on guessing others at full speed). In memory only: a restart forgets them.
 //!
 //! A role's count means many addresses guessing its password slow its own logins too, for at most `CAP` a try, and
@@ -95,9 +96,10 @@ fn fails(c: &Count, now: Instant) -> u32 {
 /// many, so it waits for its turn (one of them ends) instead of going ahead. A pool opening many connections at once
 /// with the right password is let through as each before it succeeds; many guesses at once take their turns. With
 /// none under way it is never full: past the free tries, the wait (`left`) is what holds a login back, and once it
-/// is over the next one goes.
-fn full(c: &Count, now: Instant) -> bool {
-    c.in_flight > 0 && fails(c, now).saturating_add(c.in_flight) > *FREE_TRIES
+/// is over the next one goes. A name is never full: anyone may open logins for it without a credential, so only its
+/// failures hold it back (guesses at once from one address still take that address's turns).
+fn full(k: &Key, c: &Count, now: Instant) -> bool {
+    matches!(k, Key::Addr(_)) && c.in_flight > 0 && fails(c, now).saturating_add(c.in_flight) > *FREE_TRIES
 }
 
 /// Keeps the table under `MOST` keys before `k` is added: those quiet longest go first, never one with a login
@@ -139,7 +141,7 @@ fn begin_at(ip: Option<IpAddr>, name: Option<&str>, now: Instant, patience: Dura
         if !wait.is_zero() {
             return Err(wait);
         }
-        if !keys.iter().filter_map(|k| m.get(k)).any(|c| full(c, t)) {
+        if !keys.iter().any(|k| m.get(k).is_some_and(|c| full(k, c, t))) {
             break;
         }
         // its turn comes when one under way ends; past its patience, it is told to come back in a while
@@ -294,5 +296,27 @@ mod tests {
         assert!(begin_at(fresh, Some("bob-359"), now, Duration::ZERO).is_ok());
         // and its failures are forgotten in time
         assert!(begin_at(fresh, Some("alice-359"), now + FORGET, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn logins_left_hanging_for_a_name_dont_lock_it_out() {
+        if *FREE_TRIES != FREE {
+            return;
+        }
+        let now = Instant::now();
+        // many addresses open logins for one name and never send a proof
+        let ip = |s: String| -> Option<IpAddr> { Some(s.parse().unwrap()) };
+        let held: Vec<Attempt> = (0..3 * FREE)
+            .filter_map(|i| begin_at(ip(format!("198.51.100.{}", 100 + i)), Some("carol-m15"), now, Duration::ZERO).ok())
+            .collect();
+        assert_eq!(held.len(), 3 * FREE as usize, "a name isn't held for logins under way");
+        // the name's own client still logs in
+        assert!(begin_at(ip("203.0.113.15".into()), Some("carol-m15"), now, Duration::ZERO).is_ok());
+        // one address still takes turns for its own logins under way
+        let one = ip("192.0.2.150".into());
+        let mine: Vec<Attempt> =
+            (0..20).filter_map(|i| begin_at(one, Some(&format!("dave-m15-{i}")), now, Duration::ZERO).ok()).collect();
+        assert_eq!(mine.len(), FREE as usize + 1);
+        drop(held);
     }
 }

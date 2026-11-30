@@ -95,7 +95,8 @@ struct Unknown(Option<std::net::IpAddr>);
 impl Unknown {
     /// A place for a connection from `ip`, or None when its address has its fill of them.
     fn take(ip: Option<std::net::IpAddr>) -> Option<Unknown> {
-        let Some(ip) = ip else { return Some(Unknown(None)) };
+        // (an IPv6 client's /64 as one address: it has 2^64 of them)
+        let Some(ip) = ip.map(crate::rate::address_key) else { return Some(Unknown(None)) };
         let mut all = UNKNOWN.lock().unwrap_or_else(|p| p.into_inner());
         let n = all.entry(ip).or_default();
         if *n >= UNKNOWN_PER_ADDRESS {
@@ -124,10 +125,22 @@ thread_local! {
     static THIS_UNKNOWN: std::cell::RefCell<Option<Unknown>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The connection this thread serves has said who it is (it logged in, or a request of it was admitted): it no
-/// longer counts against its address's not-yet-known ones.
+/// The connection this thread serves has said who it is (it logged in, or a request of it was admitted with a token
+/// or a session): it no longer counts against its address's not-yet-known ones.
 pub fn known() {
     THIS_UNKNOWN.with(|u| u.borrow_mut().take());
+}
+
+thread_local! {
+    /// The request being admitted on this thread proved nobody (see `anonymous`).
+    static ANONYMOUS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Called by an `admit` that lets a request in without a token or a session (a health check, a page's file): the
+/// connection stays one of its address's not-yet-known ones, and closes after the reply. Kept open and counted as
+/// known, a client could hold every slot with health checks alone.
+pub fn anonymous() {
+    ANONYMOUS.set(true);
 }
 
 /// Runs `f` for each connection accepted on `l`, each on its own thread; a connection past
@@ -291,7 +304,7 @@ where
 {
     loop {
         deadline.set(None); // between requests, the connection may idle
-        let (mut req, len, keep) = match read(&mut r, deadline, max_body)? {
+        let (mut req, len, mut keep) = match read(&mut r, deadline, max_body)? {
             Next::Closed => return Ok(()),
             Next::Bad(status, msg) => {
                 let res = Response {
@@ -305,7 +318,12 @@ where
             Next::Req(req, len, keep) => (Request { peer, ..req }, len, keep),
         };
         // the body isn't read for a request refused on its headers, so the connection can't go on
+        ANONYMOUS.set(false);
         let who = match admit(&req) {
+            Ok(who) if ANONYMOUS.get() => {
+                keep = false; // one reply, then closed: it holds its place among the unknown ones only that long
+                who
+            }
             Ok(who) => {
                 known();
                 who

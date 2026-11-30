@@ -743,6 +743,83 @@ pub(crate) enum RoleStmt {
     },
 }
 
+impl Spec {
+    /// How the security audit names it.
+    pub(crate) fn audit_name(&self) -> String {
+        match self {
+            Spec::Name(n) => n.clone(),
+            Spec::CurrentUser => "CURRENT_USER".into(),
+            Spec::SessionUser => "SESSION_USER".into(),
+            Spec::Public => "PUBLIC".into(),
+        }
+    }
+}
+
+impl RoleStmt {
+    /// Its security audit entry (see `secaudit`): the action and what on, with the attributes CREATE or ALTER
+    /// changes. A password is only said to be set or cleared, never shown.
+    pub(crate) fn audit(&self) -> (&'static str, String) {
+        let names = |s: &[Spec]| s.iter().map(Spec::audit_name).collect::<Vec<_>>().join(", ");
+        let with = |o: &Opts| {
+            let mut w: Vec<String> = vec![];
+            let flags = [
+                (o.superuser, "SUPERUSER"),
+                (o.createrole, "CREATEROLE"),
+                (o.createdb, "CREATEDB"),
+                (o.replication, "REPLICATION"),
+                (o.bypassrls, "BYPASSRLS"),
+                (o.login, "LOGIN"),
+                (o.inherit, "INHERIT"),
+            ];
+            for (v, name) in flags {
+                if let Some(on) = v {
+                    w.push(if on { name.to_string() } else { format!("NO{name}") });
+                }
+            }
+            match &o.password {
+                Some(Some(_)) => w.push("PASSWORD (set)".into()),
+                Some(None) => w.push("PASSWORD NULL".into()),
+                None => {}
+            }
+            if let Some(v) = &o.valid_until {
+                w.push(format!("VALID UNTIL {v}"));
+            }
+            for (list, what) in [(&o.in_role, "IN ROLE"), (&o.role, "ROLE"), (&o.admin, "ADMIN")] {
+                if !list.is_empty() {
+                    w.push(format!("{what} {}", list.join(", ")));
+                }
+            }
+            if w.is_empty() { String::new() } else { format!(" WITH {}", w.join(" ")) }
+        };
+        match self {
+            RoleStmt::Create { name, opts, .. } => ("create role", format!("{name}{}", with(opts))),
+            RoleStmt::Alter { name, opts } => ("alter role", format!("{}{}", name.audit_name(), with(opts))),
+            RoleStmt::Rename { name, to } => ("alter role", format!("{name} RENAME TO {to}")),
+            RoleStmt::Config { name, setting } => {
+                let what = setting.as_ref().map_or("RESET ALL".to_string(), |(k, _)| format!("SET {k}"));
+                ("alter role", format!("{} {what}", name.audit_name()))
+            }
+            RoleStmt::DbConfig { name, setting } => {
+                let what = setting.as_ref().map_or("RESET ALL".to_string(), |(k, _)| format!("SET {k}"));
+                ("alter database", format!("{name} {what}"))
+            }
+            RoleStmt::Drop { names, .. } => ("drop role", names.join(", ")),
+            RoleStmt::AlterGroup { group, members, add } => {
+                let (verb, to) = if *add { ("grant role", "to") } else { ("revoke role", "from") };
+                (verb, format!("{group} {to} {}", names(members)))
+            }
+            RoleStmt::Grant { roles, members, admin, .. } => {
+                let admin = if *admin == Some(true) { " WITH ADMIN OPTION" } else { "" };
+                ("grant role", format!("{} to {}{admin}", roles.join(", "), names(members)))
+            }
+            RoleStmt::Revoke { roles, members, option, .. } => {
+                let option = option.map_or(String::new(), |o| format!("{} OPTION FOR ", o.to_uppercase()));
+                ("revoke role", format!("{option}{} from {}", roles.join(", "), names(members)))
+            }
+        }
+    }
+}
+
 impl Parser {
     /// A role's name where Postgres reads a RoleSpec: a name, CURRENT_USER, CURRENT_ROLE or SESSION_USER
     /// (and PUBLIC, where `public` allows it).
@@ -1107,9 +1184,17 @@ fn valid_until(text: &str) -> Result<i64> {
 fn kept_password(p: &Option<String>, role: &str) -> Result<Option<String>> {
     let Some(p) = p else { return Ok(None) };
     let encryption = setting_now("password_encryption").unwrap_or_else(|| "scram-sha-256".into());
+    // a verifier given already made: its iteration count bounded before anything is hashed with it
+    let given = super::scram::parse(p);
+    if let Some(v) = &given {
+        super::scram::given(v)?;
+    }
     // (a hash of the empty password is as good as the empty password)
-    let empty_hash = super::scram::is_md5(p) && *p == super::scram::md5_hash("", role)
-        || super::scram::parse(p).is_some_and(|v| super::scram::verifier("", &v.salt, v.iterations) == *p);
+    let empty_verifier = match &given {
+        Some(v) => super::scram::verifier_stopping("", &v.salt, v.iterations)? == *p,
+        None => false,
+    };
+    let empty_hash = super::scram::is_md5(p) && *p == super::scram::md5_hash("", role) || empty_verifier;
     if p.is_empty() || empty_hash {
         notice("NOTICE", "empty string is not a valid password, clearing password".into());
         return Ok(None);
@@ -1118,9 +1203,14 @@ fn kept_password(p: &Option<String>, role: &str) -> Result<Option<String>> {
 }
 
 /// The iteration count a new SCRAM verifier gets: the running statement's session's
-/// `scram_iterations`, as Postgres has it.
+/// `scram_iterations`, as Postgres has it, but at most `scram::MAX_ITERATIONS` (Postgres takes two billion): a
+/// verifier with more would cost each Studio sign-in as much.
 pub(super) fn scram_iterations() -> u32 {
-    setting_now("scram_iterations").and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(super::scram::ITERATIONS)
+    setting_now("scram_iterations")
+        .and_then(|n| n.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(super::scram::ITERATIONS)
+        .min(super::scram::MAX_ITERATIONS)
 }
 
 /// A setting as the running statement's session has it, if it set it.

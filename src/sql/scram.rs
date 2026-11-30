@@ -15,6 +15,12 @@ use std::borrow::Cow;
 
 /// Postgres's `scram_iterations` default.
 pub const ITERATIONS: u32 = 4096;
+/// The most iterations a verifier is made or checked with here: past it, hashing one password takes
+/// seconds of a core, and a verifier anyone may set for their own role would cost that at each check.
+pub const MAX_ITERATIONS: u32 = 10_000_000;
+/// The iteration counts a verifier given already made (`PASSWORD 'SCRAM-SHA-256$...'`) may have: any Postgres
+/// takes (a dump of a role made with a low `scram_iterations` restores), up to the bound.
+pub const GIVEN_ITERATIONS: std::ops::RangeInclusive<u32> = 1..=MAX_ITERATIONS;
 const SALT_LEN: usize = 16;
 
 /// A SCRAM-SHA-256 verifier's parts.
@@ -30,7 +36,11 @@ pub struct Verifier {
 /// verifier with `iterations` (`scram_iterations`), or with `password_encryption` set to md5,
 /// Postgres's md5 hash (`md5` and the hex md5 of the password followed by the role's name).
 pub(crate) fn kept(password: &str, role: &str, encryption: &str, iterations: u32) -> Result<String, SqlError> {
-    if parse(password).is_some() || is_md5(password) {
+    if let Some(v) = parse(password) {
+        given(&v)?;
+        return Ok(password.to_string());
+    }
+    if is_md5(password) {
         return Ok(password.to_string());
     }
     if encryption.eq_ignore_ascii_case("md5") {
@@ -39,15 +49,28 @@ pub(crate) fn kept(password: &str, role: &str, encryption: &str, iterations: u32
     fresh(password, iterations)
 }
 
-/// A new verifier of `password`: a random salt, `iterations` iterations. Inside a statement it stops
-/// (57014) when the statement is canceled or past its statement_timeout, as Postgres checks for
-/// interrupts while it hashes: `scram_iterations` may be set to two billion.
+/// 22023 unless a verifier given already made has an iteration count in `GIVEN_ITERATIONS`: one with
+/// four billion would take an hour of a core to check, each time, and couldn't be stopped.
+pub(crate) fn given(v: &Verifier) -> Result<(), SqlError> {
+    if GIVEN_ITERATIONS.contains(&v.iterations) {
+        return Ok(());
+    }
+    Err(refusal(
+        "22023",
+        format!("SCRAM secret has an invalid iteration count: {}", v.iterations),
+        Some(format!("The iteration count must be between 1 and {}.", MAX_ITERATIONS)),
+    ))
+}
+
+/// A new verifier of `password`: a random salt, `iterations` iterations (at most `MAX_ITERATIONS`, though
+/// `scram_iterations` may be set to two billion). Inside a statement it stops (57014) when the statement
+/// is canceled or past its statement_timeout, as Postgres checks for interrupts while it hashes.
 pub fn fresh(password: &str, iterations: u32) -> Result<String, SqlError> {
     let mut salt = [0u8; SALT_LEN];
     ring::rand::SystemRandom::new()
         .fill(&mut salt)
         .map_err(|_| refusal("XX000", "could not generate a random salt", None))?;
-    made(password, &salt, iterations, &mut super::stopped)
+    made(password, &salt, iterations.min(MAX_ITERATIONS), &mut super::stopped)
 }
 
 /// The salt of the mock verifier a login as `name` that can't succeed is checked against, as
@@ -121,6 +144,11 @@ pub fn verifier(password: &str, salt: &[u8], iterations: u32) -> String {
     made(password, salt, iterations, &mut || Ok(())).expect("nothing stops it")
 }
 
+/// `verifier`, stopping (57014) when the running statement is canceled or past its statement_timeout.
+pub(crate) fn verifier_stopping(password: &str, salt: &[u8], iterations: u32) -> Result<String, SqlError> {
+    made(password, salt, iterations, &mut super::stopped)
+}
+
 /// `verifier`, asking `stop` every 4096 iterations whether to give up.
 fn made(
     password: &str,
@@ -168,13 +196,16 @@ fn pbkdf2(
 /// md5 hash), as Postgres's plain_crypt_verify checks a password sent in the clear: a verifier is
 /// made again from its salt and iteration count and both its keys compared; an md5 hash is made
 /// again from the password and the role's name. Compared in a time that doesn't tell how much matched.
-/// A kept password of neither kind matches nothing.
+/// A kept password of neither kind matches nothing, nor does a verifier of more than `MAX_ITERATIONS`
+/// (one kept before they were bounded). The hashing stops when the running statement does, if any.
 pub fn plain_matches(kept: &str, password: &str, role: &str) -> bool {
     if is_md5(kept) {
         return same(md5_hash(password, role).as_bytes(), kept.as_bytes());
     }
-    let Some(v) = parse(kept) else { return false };
-    let salted = salted_password(password, &v.salt, v.iterations);
+    let Some(v) = parse(kept).filter(|v| v.iterations <= MAX_ITERATIONS) else { return false };
+    let Ok(salted) = pbkdf2(saslprep(password).as_bytes(), &v.salt, v.iterations, &mut super::stopped) else {
+        return false;
+    };
     let stored_key = digest::digest(&digest::SHA256, &hmac256(&salted, b"Client Key"));
     let server_key = hmac256(&salted, b"Server Key");
     // (both compared, whatever the first gives)
@@ -718,6 +749,25 @@ mod tests {
         let bad = format!("SCRAM-SHA-256$4096:{}${}:{}", b64(&v.salt), b64(&v.stored_key), b64(&[0u8; 32]));
         assert!(!plain_matches(&bad, "secret", "r"));
         assert!(!plain_matches("secret", "secret", "r"), "a kept password that is neither hash");
+    }
+
+    #[test]
+    fn a_given_verifiers_iterations_are_bounded() {
+        let v = parse(&verifier("pw", &[7u8; 16], 4096)).unwrap();
+        // (only the count is read: the keys needn't match it)
+        let with = |n: u32| format!("SCRAM-SHA-256${n}:{}${}:{}", b64(&v.salt), b64(&v.stored_key), b64(&v.server_key));
+        for n in [1, 4095, ITERATIONS, 100_000, MAX_ITERATIONS] {
+            assert!(given(&parse(&with(n)).unwrap()).is_ok(), "{n}");
+            assert!(kept(&with(n), "r", "scram-sha-256", ITERATIONS).is_ok(), "{n}");
+        }
+        for n in [MAX_ITERATIONS + 1, u32::MAX] {
+            let e = kept(&with(n), "r", "scram-sha-256", ITERATIONS).unwrap_err();
+            assert_eq!(e.code, "22023", "{n}");
+        }
+        // one kept before the bound is never hashed for a password in the clear (an hour of a core, each time)
+        let began = std::time::Instant::now();
+        assert!(!plain_matches(&with(u32::MAX), "pw", "r"));
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

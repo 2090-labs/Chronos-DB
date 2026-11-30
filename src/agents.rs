@@ -837,10 +837,12 @@ impl Core {
             token_hash: hash(&token),
             scram: Some(scram),
         };
-        a.apply(spec)?;
-        self.tenant_held(&a)?;
-        self.put_agent(&a)?;
-        self.record_security("create agent", name);
+        // (audited: with audit_required on, its line is written first, and it's refused if that can't be)
+        self.audited("create agent", name, || {
+            a.apply(spec)?;
+            self.tenant_held(&a)?;
+            self.put_agent(&a)
+        })?;
         Ok((a, token))
     }
 
@@ -906,12 +908,13 @@ impl Core {
                 )));
             }
         }
-        a.apply(spec)?;
-        if spec.tenant.as_ref().is_some_and(|t| !t.is_null()) {
-            self.tenant_held(&a)?;
-        }
-        self.put_agent(&a)?;
-        self.record_security("alter agent", name);
+        self.audited("alter agent", name, || {
+            a.apply(spec)?;
+            if spec.tenant.as_ref().is_some_and(|t| !t.is_null()) {
+                self.tenant_held(&a)?;
+            }
+            self.put_agent(&a)
+        })?;
         Ok(a)
     }
 
@@ -936,8 +939,7 @@ impl Core {
         a.token_hash = hash(&token);
         a.scram = Some(scram);
         a.rotated = disk::now_ms();
-        self.put_agent(&a)?;
-        self.record_security("rotate token", name);
+        self.audited("rotate token", name, || self.put_agent(&a))?;
         Ok(token)
     }
 
@@ -1005,8 +1007,7 @@ impl Core {
                 reviews.join(", ")
             )));
         }
-        self.write(MAIN, &[(&format!("{AGENTS}/{name}"), None)])?;
-        self.record_security("drop agent", name);
+        self.audited("drop agent", name, || self.write(MAIN, &[(&format!("{AGENTS}/{name}"), None)]).map(|_| ()))?;
         Ok(())
     }
 
@@ -2676,11 +2677,12 @@ impl Core {
         p.apply(j)?;
         let key = format!("{POLICIES}/{name}");
         // checked and written in one step: two creates at once can't both think they made it
-        self.batch_with(MAIN, |v| match v.get(&key)? {
-            Some(_) => Err(Error::Exists(format!("merge policy {name}"))),
-            None => Ok((vec![(key.clone(), Some(p.to_json()))], ())),
+        self.audited("create merge policy", name, || {
+            self.batch_with(MAIN, |v| match v.get(&key)? {
+                Some(_) => Err(Error::Exists(format!("merge policy {name}"))),
+                None => Ok((vec![(key.clone(), Some(p.to_json()))], ())),
+            })
         })?;
-        self.record_security("create merge policy", name);
         Ok(p)
     }
 
@@ -2689,13 +2691,14 @@ impl Core {
     /// isn't written back.
     pub fn alter_policy(&self, name: &str, j: &Json) -> Result<MergePolicy> {
         let key = format!("{POLICIES}/{name}");
-        let (_, p) = self.batch_with(MAIN, |v| {
-            let gone = || Error::NoBranch(format!("merge policy {name}"));
-            let mut p = v.get(&key)?.and_then(|raw| MergePolicy::from_json(name, &raw)).ok_or_else(gone)?;
-            p.apply(j)?;
-            Ok::<_, Error>((vec![(key.clone(), Some(p.to_json()))], p))
+        let (_, p) = self.audited("alter merge policy", name, || {
+            self.batch_with(MAIN, |v| {
+                let gone = || Error::NoBranch(format!("merge policy {name}"));
+                let mut p = v.get(&key)?.and_then(|raw| MergePolicy::from_json(name, &raw)).ok_or_else(gone)?;
+                p.apply(j)?;
+                Ok::<_, Error>((vec![(key.clone(), Some(p.to_json()))], p))
+            })
         })?;
-        self.record_security("alter merge policy", name);
         Ok(p)
     }
 
@@ -2705,33 +2708,34 @@ impl Core {
     /// `put_agent`), and a release never happens without the drop.
     pub fn drop_policy(&self, name: &str, release: bool) -> Result<Vec<String>> {
         let key = format!("{POLICIES}/{name}");
-        let (_, released) = self.batch_with(MAIN, |v| {
-            if v.get(&key)?.is_none() {
-                return Err(Error::NoBranch(format!("merge policy {name}")));
-            }
-            let prefix = format!("{AGENTS}/");
-            let using: Vec<Agent> = v
-                .prefix(&prefix)?
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .filter_map(|(k, raw)| Agent::from_json(&k[prefix.len()..], &raw))
-                .filter(|a| a.policy.as_deref() == Some(name))
-                .collect();
-            let names: Vec<String> = using.iter().map(|a| a.name.clone()).collect();
-            if !using.is_empty() && !release {
-                return Err(bad(format!(
-                    "agents {} keep to merge policy {name}; give them another (or none) first, or DROP MERGE POLICY {name} CASCADE",
-                    names.join(", ")
-                )));
-            }
-            let mut rows = vec![(key.clone(), None)];
-            for mut a in using {
-                a.policy = None;
-                rows.push((format!("{AGENTS}/{}", a.name), Some(a.to_json())));
-            }
-            Ok((rows, names))
+        let (_, released) = self.audited("drop merge policy", name, || {
+            self.batch_with(MAIN, |v| {
+                if v.get(&key)?.is_none() {
+                    return Err(Error::NoBranch(format!("merge policy {name}")));
+                }
+                let prefix = format!("{AGENTS}/");
+                let using: Vec<Agent> = v
+                    .prefix(&prefix)?
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter_map(|(k, raw)| Agent::from_json(&k[prefix.len()..], &raw))
+                    .filter(|a| a.policy.as_deref() == Some(name))
+                    .collect();
+                let names: Vec<String> = using.iter().map(|a| a.name.clone()).collect();
+                if !using.is_empty() && !release {
+                    return Err(bad(format!(
+                        "agents {} keep to merge policy {name}; give them another (or none) first, or DROP MERGE POLICY {name} CASCADE",
+                        names.join(", ")
+                    )));
+                }
+                let mut rows = vec![(key.clone(), None)];
+                for mut a in using {
+                    a.policy = None;
+                    rows.push((format!("{AGENTS}/{}", a.name), Some(a.to_json())));
+                }
+                Ok((rows, names))
+            })
         })?;
-        self.record_security("drop merge policy", name);
         Ok(released)
     }
 
@@ -2840,6 +2844,8 @@ impl Core {
     /// Queues world `b`'s merge for a person: policy `p` refused it for `reasons`, checked at
     /// the world's `version` (a write since then shows as `changed_since`).
     /// `person`: those of `reasons` only a person may approve it past (see `MergePolicy::person_only`).
+    /// `o`: the merge that was held. What it would merge (`only_tables`, `only_keys`, `into`, `target`) is kept with
+    /// the hold, so an approval merges that and nothing more (see `decide_review`).
     pub(crate) fn ask_review(
         &self,
         b: &str,
@@ -2847,12 +2853,14 @@ impl Core {
         reasons: &[String],
         person: &[String],
         version: u64,
+        o: &crate::MergeOptions,
     ) -> Result<()> {
         // `by`: the agent whose merge was held (none for a person's), which may not decide it (see `decide_review`)
         let actor = disk::actor();
         let by = if actor.is_empty() { Json::Null } else { json!(actor) };
         let v = json!({
             "policy": p, "reasons": reasons, "person": person, "at": disk::now_ms(), "version": version, "by": by,
+            "only_tables": o.only_tables, "only_keys": o.only_keys, "into": o.into, "target": o.target,
         });
         // (on disk, every write of it, before the hold is answered: see `durable_worlds`)
         self.hold_durable(b)?;
@@ -2927,13 +2935,33 @@ impl Core {
         }
         let by = if actor.is_empty() { Json::Null } else { json!(actor) };
         r["decision"] = json!({ "by": by, "verdict": verdict.name(), "reason": reason, "at": disk::now_ms() });
-        self.set_reserved(&w.name, REVIEW, Some(r))?;
+        self.set_reserved(&w.name, REVIEW, Some(r.clone()))?;
         if verdict != Verdict::Approve {
             return Ok(0);
         }
-        // past the policy that held it, as a person merging it is; only if it is still as it was held
+        // past the policy that held it, as a person merging it is; only if it is still as it was held, and only what
+        // was held: a part (`only_tables`, `only_keys`) or a merge into another world is replayed as it was asked,
+        // never widened to the whole world into its parent
+        let strs = |k: &str| -> Vec<String> {
+            r[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+        };
+        let o = crate::MergeOptions {
+            how: crate::Resolve::Fail,
+            expected: Some(held),
+            only_tables: strs("only_tables"),
+            only_keys: strs("only_keys"),
+            into: r["into"].as_str().map(String::from),
+            target: r["target"].as_u64(),
+            ..Default::default()
+        };
+        let into = o.into.is_some();
         let _person = disk::acting_as("");
-        self.merge_at(&w.name, crate::Resolve::Fail, Some(held))
+        let n = self.merge_with(&w.name, &o)?;
+        if into {
+            // the world stays open at its version: noted, so the same approval can't merge it a second time
+            self.partly_merged(&w.name)?;
+        }
+        Ok(n)
     }
 
     /// Notes on world `b`'s queue entry, if it has one, that part of it was merged (see

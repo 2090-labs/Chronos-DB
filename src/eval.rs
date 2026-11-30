@@ -274,10 +274,15 @@ pub fn run(db: &Arc<Db>, plan: &Plan, jobs: usize, keep: bool, port: Option<u16>
 fn command(cmd: &str, dir: &Path, world: &str, port: Option<u16>) -> Option<String> {
     let Some(port) = port else { return Some("no Postgres port to connect to".into()) };
     let url = format!("postgres://127.0.0.1:{port}/{world}");
+    // the command gets a clean environment: what it needs to run and reach the world, never this process's
+    // secrets (CHRONOS_KEY, CHRONOS_SOURCE_URL's password, the tokens)
+    let kept = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TZ"];
     let o = std::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .current_dir(dir)
+        .env_clear()
+        .envs(kept.iter().filter_map(|k| std::env::var_os(k).map(|v| (*k, v))))
         .env("CHRONOS_WORLD", world)
         .env("DATABASE_URL", &url)
         .env("PGHOST", "127.0.0.1")

@@ -521,8 +521,9 @@ pub(super) fn server_file(from: bool) -> Result<()> {
 
 impl Session {
     /// `server_file` for a COPY this session runs over the Postgres port (as its own identity: no
-    /// statement is running yet), checked before anything is read, written or run.
-    fn may_copy_file(&self, db: &Db, from: bool) -> Result<()> {
+    /// statement is running yet), checked before anything is read, written or run. One let through is
+    /// recorded in the security audit then, before the file (`path`) is touched.
+    fn may_copy_file(&self, db: &Db, from: bool, path: &str) -> Result<()> {
         let role = if from { roles::READ_SERVER_FILES } else { roles::WRITE_SERVER_FILES };
         let (current, _) = self.who(db)?;
         if self.agent.is_some() || !current.has_privs_of(role) {
@@ -531,7 +532,8 @@ impl Session {
         if !server_files_allowed() {
             return Err(server_files());
         }
-        Ok(())
+        let action = if from { "copy from server file" } else { "copy to server file" };
+        db.audited(action, &format!("{path} as {}", current.name), || Ok::<(), SqlError>(()))
     }
 }
 
@@ -657,8 +659,8 @@ impl Session {
         if self.status() == b'E' {
             return err("25P02", "current transaction is aborted, commands ignored until end of transaction block");
         }
-        if c.file.is_some() {
-            self.may_copy_file(db, true)?;
+        if let Some(path) = &c.file {
+            self.may_copy_file(db, true, path)?;
         }
         let table = c.table.clone().unwrap_or_default();
         let t = self.with_temp(|| need_table(&db.view_tx(self.target())?, &table))?;
@@ -846,8 +848,8 @@ impl Session {
     pub fn copy_out(&mut self, db: &Db, s: &Statement) -> Result<CopyOut> {
         let Stmt::Copy(c) = &s.0 else { return err(UNSUPPORTED, "not a COPY statement") };
         // TO a file: refused before its query (or its data-changing statement) runs
-        if c.file.is_some() {
-            self.may_copy_file(db, false)?;
+        if let Some(path) = &c.file {
+            self.may_copy_file(db, false, path)?;
         }
         // (a data-changing statement's RETURNING rows)
         if let Some(d) = &c.dml {

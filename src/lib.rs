@@ -744,7 +744,7 @@ pub struct Core {
     /// bumped, and waiters woken, whenever intents are let go (std's, not shuttle's: nothing in the simulations waits)
     intent_wake: (std::sync::Mutex<u64>, std::sync::Condvar),
     metrics: Metrics,
-    settings: Mutex<[u64; 12]>, // by `Setting`: loaded from the folder after replay, so replay never applies them
+    settings: Mutex<[u64; 14]>, // by `Setting`: loaded from the folder after replay, so replay never applies them
     replay_clock: AtomicU64,    // while replaying the log: the time it has reached (0 otherwise)
     running: Mutex<HashMap<String, u64>>, // agents' statements in flight (see `slot`)
     dropped: (AtomicU64, AtomicU64), // worlds discarded since the last cleanup, and the rows they changed
@@ -830,10 +830,18 @@ pub enum Setting {
     ScrubInterval = 10,
     /// How fast the scrub reads, in MB a second (0: the default, `scrub::DEFAULT_MB_PER_SEC`).
     ScrubMbPerSec = 11,
+    /// 1: a privileged action is refused when its security audit line can't be written, and is written before it
+    /// runs (see `Core::audited`); 0, the default: it goes ahead, and the failure is logged. Only the database's
+    /// own user may turn it off.
+    AuditRequired = 12,
+    /// 0, the default: a role whose password is kept as an MD5 hash logs in with MD5, as before; 1 (`md5_logins =
+    /// off`): it gets the SCRAM exchange every other name gets, which it can't pass, so the method asked for never
+    /// tells that an MD5 role of that name exists (its holder sets a new password, kept as SCRAM).
+    Md5Logins = 13,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 12] = [
+    pub const ALL: [Setting; 14] = [
         Setting::StatementTimeout,
         Setting::MaxWorlds,
         Setting::WorldIdleTtl,
@@ -846,6 +854,8 @@ impl Setting {
         Setting::AuditRetention,
         Setting::ScrubInterval,
         Setting::ScrubMbPerSec,
+        Setting::AuditRequired,
+        Setting::Md5Logins,
     ];
 
     pub fn name(self) -> &'static str {
@@ -862,6 +872,8 @@ impl Setting {
             Setting::AuditRetention => "audit_retention",
             Setting::ScrubInterval => "scrub_interval",
             Setting::ScrubMbPerSec => "scrub_mb_per_sec",
+            Setting::AuditRequired => "audit_required",
+            Setting::Md5Logins => "md5_logins",
         }
     }
 
@@ -1547,7 +1559,7 @@ impl Core {
             intents: Mutex::new(Intents::default()),
             intent_wake: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
             metrics: Metrics::default(),
-            settings: Mutex::new([0; 12]),
+            settings: Mutex::new([0; 14]),
             replay_clock: AtomicU64::new(0),
             running: Mutex::new(HashMap::new()),
             dropped: (AtomicU64::new(0), AtomicU64::new(0)),
@@ -1648,7 +1660,7 @@ impl Core {
                     *taken = Some((r.url().to_string(), owner.clone()));
                 }
                 // a fresh folder starts from the remote's manifest; a stale one doesn't hold the lease
-                set_aside = remote::adopt(r, dir, takeover)?;
+                set_aside = remote::adopt(r, dir, crypt.as_deref(), takeover)?;
                 // and from its log, shipped since that manifest (after a takeover, fenced first)
                 let rec = wal_ship::reconcile(r, dir, crypt.as_deref(), &owner, lease, takeover)?;
                 set_aside |= rec.set_aside;
@@ -1730,7 +1742,7 @@ impl Core {
         *db.tallies.get_mut().unwrap() = tally::load(dir, crypt.as_deref());
         db.migrate_tallies(); // (counts saved under a tenant agent's name, before they were its tenant's)
         *db.ledger.get_mut().unwrap() = outbox::load_ledger(dir, crypt.as_deref());
-        db.attached = attach::Attached::load(dir)?.map(Arc::new);
+        db.attached = attach::Attached::load(dir, crypt.clone())?.map(Arc::new);
         let saved = disk::settings(dir)?;
         for s in Setting::ALL {
             db.settings.get_mut().unwrap()[s as usize] = saved.get(s.name()).and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2122,8 +2134,17 @@ impl Core {
             policy,
             verdict: if held.is_some() { "approved" } else { "merged" },
             reasons: reasons.into_iter().filter_map(|r| r.as_str().map(String::from)).collect(),
-            operation: o.operation.clone().map(|id| (id.clone(), ledger::request(b, o))),
+            operation: o.operation.clone().map(|id| {
+                let wid = child.info.read().unwrap().id.clone(); // (bound to this world, not its name alone)
+                (id.clone(), ledger::request(b, &wid, o))
+            }),
+            key: self.ledger_key(),
         })
+    }
+
+    /// The merge ledger's hash key, in an encrypted database (see `ledger::KEY`).
+    fn ledger_key(&self) -> Option<[u8; 32]> {
+        self.log.as_ref()?.crypt.as_ref().map(|c| c.subkey(ledger::KEY))
     }
 
     /// The merge ledger checked (`VERIFY LEDGER`): each row of it in main, in order, with whether it holds and what
@@ -2138,7 +2159,7 @@ impl Core {
             }
             rows.push((k, v));
         }
-        Ok(ledger::verify(rows.into_iter()))
+        Ok(ledger::verify(rows.into_iter(), self.ledger_key().as_ref()))
     }
 
     /// The merge ledger's rows in main, oldest first, as JSON (see `ledger`).
@@ -2321,9 +2342,18 @@ impl Core {
         if most > 0 && ms > most {
             return Err(over_ceiling("history_retention", &format!("{ms} ms"), &format!("{most} ms")));
         }
-        disk::set_retention(&log.dir, ms)?;
-        self.past.lock().unwrap().clear();
-        Ok(())
+        // a shorter history hides what was done in it: only the database's own user shortens it (as audit_retention)
+        if ms < self.retention() && !disk::actor().is_empty() {
+            return Err(Error::Constraint {
+                code: "42501",
+                message: "only the database's own user may shorten history_retention".into(),
+            });
+        }
+        self.audited("alter system", &format!("history_retention = {ms} ms"), || -> Result<()> {
+            disk::set_retention(&log.dir, ms)?;
+            self.past.lock().unwrap().clear();
+            Ok(())
+        })
     }
 
     /// A database-wide setting's value (see `Setting`).
@@ -2351,7 +2381,9 @@ impl Core {
             | Setting::DurableWorlds
             | Setting::AuditRetention
             | Setting::ScrubInterval
-            | Setting::ScrubMbPerSec => 0,
+            | Setting::ScrubMbPerSec
+            | Setting::AuditRequired
+            | Setting::Md5Logins => 0,
         }
     }
 
@@ -2379,20 +2411,35 @@ impl Core {
                 message: "only the database's own user may shorten audit_retention".into(),
             });
         }
-        let mut all = self.settings.lock().unwrap(); // held while the file is written: one writer at a time
-        let mut next = *all;
-        next[s as usize] = v;
-        if let Some(log) = &self.log {
-            // the file's other entries (an older Chronos's `uniq_format`, or not numbers) stay
-            let mut m = disk::settings(&log.dir)?;
-            for s in Setting::ALL {
-                m.insert(s.name().into(), next[s as usize].into());
-            }
-            disk::set_settings(&log.dir, m)?;
+        // (and turning audit_required off is a way to act unrecorded)
+        if s == Setting::AuditRequired && v == 0 && self.setting(s) != 0 && !disk::actor().is_empty() {
+            return Err(Error::Constraint {
+                code: "42501",
+                message: "only the database's own user may turn audit_required off".into(),
+            });
         }
-        *all = next;
-        drop(all);
-        self.record_security("alter system", &format!("{} = {v}", s.name()));
+        // (and md5_logins back on lets a login tell MD5 roles' names apart again)
+        if s == Setting::Md5Logins && v == 0 && self.setting(s) != 0 && !disk::actor().is_empty() {
+            return Err(Error::Constraint {
+                code: "42501",
+                message: "only the database's own user may turn md5_logins back on".into(),
+            });
+        }
+        self.audited("alter system", &format!("{} = {v}", s.name()), || -> Result<()> {
+            let mut all = self.settings.lock().unwrap(); // held while the file is written: one writer at a time
+            let mut next = *all;
+            next[s as usize] = v;
+            if let Some(log) = &self.log {
+                // the file's other entries (an older Chronos's `uniq_format`, or not numbers) stay
+                let mut m = disk::settings(&log.dir)?;
+                for s in Setting::ALL {
+                    m.insert(s.name().into(), next[s as usize].into());
+                }
+                disk::set_settings(&log.dir, m)?;
+            }
+            *all = next;
+            Ok(())
+        })?;
         if s == Setting::AuditRetention {
             // (after its own line: lowering it is recorded in the trail it shortens)
             self.secaudit.set_retention(effective(v));
@@ -2479,8 +2526,9 @@ impl Core {
     /// Sets how far commits to `main` push the log; kept in the folder across restarts.
     pub fn set_sync_commit(&self, m: SyncCommit) -> Result<()> {
         let Some(log) = &self.log else { return Err(no_history("an in-memory database has no log to sync".into())) };
-        log.set_sync_commit(m)?;
-        Ok(())
+        self.audited("alter system", &format!("synchronous_commit = {}", m.name()), || -> Result<()> {
+            Ok(log.set_sync_commit(m)?)
+        })
     }
 
     /// How the log goes to the remote (see `Shipping`), and how long an `async` byte may wait,
@@ -2498,11 +2546,17 @@ impl Core {
     /// open still ships what checkpoints need).
     pub fn set_wal_shipping(&self, m: Shipping, delay_ms: u64) -> Result<()> {
         let Some(log) = &self.log else { return Err(no_history("an in-memory database has no log to ship".into())) };
-        match &log.ship {
-            Some(s) => s.set(&log.dir, m, delay_ms)?,
-            None => wal_ship::save_setting(&log.dir, m, delay_ms)?,
-        }
-        Ok(())
+        self.audited(
+            "alter system",
+            &format!("wal_shipping = {}, wal_shipping_delay = {delay_ms} ms", m.name()),
+            || -> Result<()> {
+                match &log.ship {
+                    Some(s) => s.set(&log.dir, m, delay_ms)?,
+                    None => wal_ship::save_setting(&log.dir, m, delay_ms)?,
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Log written but not yet in the remote, in bytes (0 when the log isn't shipped).
@@ -2708,7 +2762,7 @@ impl Core {
             let bytes = std::fs::read(log.dir.join("manifest"))?;
             pages.publish("manifest", bytes.clone())?; // after its pages; fenced
             remote::saw(&log.dir, &bytes)?;
-            pages.publish("folder-settings", remote::settings_object(&log.dir))?;
+            pages.publish("folder-settings", remote::settings_object(&log.dir, log.crypt.as_deref()))?;
             if let (Some(ship), Some(r)) = (&log.ship, pages.remote())
                 && let Err(e) = ship.collect(r, first_seg)
             {
@@ -3042,14 +3096,46 @@ impl Core {
         Err(disk_full(limit))
     }
 
-    /// Records a privileged, security-relevant action in the security audit (see `secaudit`), by
-    /// the agent acting now, or the database's own user when none is. Skipped while replaying the
-    /// log (recovery re-applies the rows directly, not through these calls).
-    pub(crate) fn record_security(&self, action: &str, target: &str) {
+    /// Runs a privileged action, `run`, recorded in the security audit (see `secaudit`), by the agent acting now, or
+    /// the database's own user when none is; skipped while replaying the log (recovery re-applies the rows directly,
+    /// not through these calls). With
+    /// `audit_required` on, its line is written first and the action refused if it can't be (then a second line,
+    /// `failed`, if the action fails); off, the line is written after the action succeeds, and a line that can't
+    /// be written is logged only. See `secaudit`.
+    pub(crate) fn audited<T, E: From<Error>>(
+        &self,
+        action: &str,
+        target: &str,
+        run: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         if RECOVERING.get() {
-            return;
+            return run();
         }
-        self.secaudit.record(&disk::actor(), action, target);
+        let actor = disk::actor();
+        if self.setting(Setting::AuditRequired) == 0 {
+            let out = run()?;
+            self.secaudit.record(&actor, action, target);
+            return Ok(out);
+        }
+        if let Err(e) = self.secaudit.try_record(&actor, action, target, "ok") {
+            return Err(Error::Constraint {
+                code: "58030",
+                message: format!(
+                    "{action} refused: the security audit can't be written ({e}), and audit_required is on"
+                ),
+            }
+            .into());
+        }
+        let out = run();
+        if out.is_err() {
+            let _ = self.secaudit.try_record(&actor, action, target, "failed");
+        }
+        out
+    }
+
+    /// Checks the hash chain over the security audit's lines (see `secaudit::Verified`).
+    pub fn verify_security_audit(&self) -> io::Result<secaudit::Verified> {
+        self.secaudit.verify()
     }
 
     /// The most recent `limit` security-audit events, newest first (see `secaudit`).
@@ -3273,6 +3359,8 @@ impl Core {
         reserved_keys(&patch)?;
         let br = self.branch(b)?; // a past state (`name@when`) says so
         not_tx(b)?;
+        // a world whose merge is proposed stays as proposed: its check_reads and scope with its rows
+        self.frozen(b)?;
         if let Some(on) = patch.remove("check_reads") {
             self.check_reads(b, &br, on)?;
         }
@@ -3369,7 +3457,10 @@ impl Core {
                 *br.reads.write().unwrap() = Some(Arc::new(Mutex::new(stale::ReadSet::complete())));
             }
             serde_json::Value::Bool(false) => {
-                if let Some(p) = self.acting_policy()?.filter(|p| p.check_reads) {
+                // the world's policies as well as the acting agent's (see `world_policies`): an agent can't turn off
+                // the check another agent's merge of this world keeps to. A person, or an admin agent, by its own
+                let (w, a) = self.world_policies(b)?;
+                if let Some(p) = [w, a].into_iter().flatten().find(|p| p.check_reads) {
                     return Err(Error::Constraint {
                         code: "42501",
                         message: format!(
@@ -6420,8 +6511,23 @@ impl Core {
     /// (or `o` has none). Another request by a used id is refused.
     fn repeat_of(&self, b: &str, o: &MergeOptions) -> Result<Option<usize>> {
         let Some(id) = &o.operation else { return Ok(None) };
-        let stored = self.val(&self.branch(MAIN)?.snapshot(), &ledger::op_key(id))?;
-        ledger::repeated(stored.as_deref(), id, &ledger::request(b, o))
+        let main = self.branch(MAIN)?.snapshot();
+        // (the acting agent's own ids: see `ledger::op_key`)
+        let Some(stored) = self.val(&main, &ledger::op_key(&disk::actor(), id))? else { return Ok(None) };
+        // the world's id: the world's now, or, merged away since, the one its ledger row recorded
+        let wid = match self.world(b) {
+            Ok(w) => w.id,
+            Err(_) => {
+                let op: serde_json::Value = serde_json::from_str(&stored).unwrap_or_default();
+                let row = match op["seq"].as_u64() {
+                    Some(seq) => self.val(&main, &ledger::key(seq))?,
+                    None => None,
+                };
+                let row: serde_json::Value = row.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+                row["source_id"].as_str().unwrap_or_default().to_string()
+            }
+        };
+        ledger::repeated(Some(&*stored), id, &ledger::request(b, &wid, o))
     }
 
     fn merge_kept_try(&self, b: &str, o: &MergeOptions) -> Result<(usize, Option<u64>)> {
@@ -6517,7 +6623,7 @@ impl Core {
             Merged::Done(n, pos, notes, kept) => (n, pos, notes, kept),
             Merged::Plan(..) => unreachable!("only a dry run plans"),
             Merged::Review(p, reasons, person, version) => {
-                self.ask_review(b, &p, &reasons, &person, version)?;
+                self.ask_review(b, &p, &reasons, &person, version, o)?;
                 return Err(agents::needs_review(b, &p, &reasons));
             }
         };
@@ -6651,7 +6757,8 @@ impl Core {
         if let Some((b, out)) = refused {
             let e = match out {
                 Ok(Merged::Review(p, reasons, person, version)) => {
-                    self.ask_review(&b, &p, &reasons, &person, version)?;
+                    let o = forks.iter().find(|f| f.0 == b).map(|f| f.1.clone()).unwrap_or_default();
+                    self.ask_review(&b, &p, &reasons, &person, version, &o)?;
                     agents::needs_review(&b, &p, &reasons)
                 }
                 Err(e) => e,
@@ -8159,8 +8266,10 @@ impl Core {
             true => Some(self.ledger_context(b, &child, policy.as_ref(), o, &theirs_state)?),
             false => None,
         };
-        if let Some((id, request)) = audit.as_ref().and_then(|a| a.operation.as_ref())
-            && let Some(done) = ledger::repeated(self.val(&theirs_state, &ledger::op_key(id))?.as_deref(), id, request)?
+        if let Some(a) = audit.as_ref()
+            && let Some((id, request)) = a.operation.as_ref()
+            && let Some(done) =
+                ledger::repeated(self.val(&theirs_state, &ledger::op_key(&a.actor, id))?.as_deref(), id, request)?
         {
             if !locked.is_empty() {
                 *lock(&child.locked) = locked; // unchanged

@@ -281,6 +281,10 @@ impl Core {
             return Ok(vec![]); // replaying the log: the merge was checked when it happened
         }
         let changed: std::collections::HashSet<&str> = keys.iter().filter_map(|k| table_of(k)).collect();
+        // a check runs as the database's own, unmasked: the rows it finds reach the merging agent in the refusal, so
+        // an agent that reads masked columns masked is told how many, not what they are
+        let actor = disk::actor();
+        let hide = !actor.is_empty() && self.db().is_some_and(|db| sql::reads_masked(&db, Some(&actor)));
         let mut out = vec![];
         for c in self.checks()? {
             if only.is_some_and(|o| !o.contains(&c.name)) {
@@ -291,6 +295,14 @@ impl Core {
             }
             match self.run_check(&c, world, state) {
                 Ok(o) if o.rows.is_empty() => {}
+                Ok(o) if hide => {
+                    let n = match o.rows.len() {
+                        1 => "1 row".to_string(),
+                        k if k > SHOWN => format!("more than {SHOWN} rows"),
+                        k => format!("{k} rows"),
+                    };
+                    out.push(format!("breaks merge check {}, which finds {n} (not shown: masked columns are read masked here)", c.name))
+                }
                 Ok(o) => {
                     out.push(format!("breaks merge check {}, which finds {}", c.name, crate::agents::value(shown(&o))))
                 }

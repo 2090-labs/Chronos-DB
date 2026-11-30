@@ -306,22 +306,24 @@ impl Core {
         // goes last: a crash between the log's records leaves it unassigned, so the statement can be run again
         tree.rotate_left(1);
         // (a world it reached already is checked again under the locks: one dropped and made again meanwhile isn't)
-        self.put_metas(&tree, |b, m| match done.iter().any(|d| d == b) {
-            false => assign(m),
-            true if reached(m, reason, &target) => Ok(()),
-            true => Err(Error::Constraint {
-                code: "40001",
-                message: format!("world {b} was dropped and made again meanwhile; nothing was changed"),
-            }),
-        })?;
-        tree.retain(|x| !done.contains(x));
+        // (audited before it is written: see `Core::audited`)
         let to_words = match &to {
             AssignTo::Tenant(t) => format!("tenant {}", tenant_sql(t)),
             AssignTo::Global => "no tenant".into(),
         };
-        for x in &tree {
-            self.record_security("assign world", &format!("{x} to {to_words}: {reason}"));
-        }
+        let assigned: Vec<String> = tree.iter().filter(|x| !done.contains(x)).cloned().collect();
+        let audit = format!("{} to {to_words}: {reason}", assigned.join(", "));
+        self.audited("assign world", &audit, || {
+            self.put_metas(&tree, |b, m| match done.iter().any(|d| d == b) {
+                false => assign(m),
+                true if reached(m, reason, &target) => Ok(()),
+                true => Err(Error::Constraint {
+                    code: "40001",
+                    message: format!("world {b} was dropped and made again meanwhile; nothing was changed"),
+                }),
+            })
+        })?;
+        tree.retain(|x| !done.contains(x));
         Ok(tree)
     }
 }

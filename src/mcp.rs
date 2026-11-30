@@ -156,6 +156,10 @@ impl Guard {
                 Some(to) => me.may_see_between(branch, to),
                 None => me.may_see_changes(branch),
             },
+            // a preview into another world shows that world's rows too: both are checked, as `diff` does
+            "merge_preview" if a.get("into").and_then(Value::as_str).is_some_and(|t| !t.is_empty()) => {
+                me.may_see_between(branch, a.get("into").and_then(Value::as_str).unwrap_or_default())
+            }
             // (check_merge_policy judges the world's real changes: which tables it changed shows in the answer)
             "merge_preview" | "history" | "check_reads" | "review" | "check_merge_policy" | "explain_merge" => {
                 me.may_see_changes(branch)
@@ -409,9 +413,31 @@ fn call(sh: &mut Shell, g: &mut Guard, name: &str, a: &Value) -> Result<String, 
                 Some(Value::Array(ps)) => ps.iter().map(chronos::sql::Value::from_json).collect(),
                 Some(_) => return Err("'params' must be an array of values for $1, $2, ...".into()),
             };
-            sh.sql_as(opt("sql").ok_or("'sql' is required")?, &params, g.agent.as_deref())
+            let confined = a.get("confined").and_then(Value::as_bool).unwrap_or(false);
+            sh.sql_in(opt("sql").ok_or("'sql' is required")?, &params, g.agent.as_deref(), confined)
         }
-        "branches" => sh.exec("branches"),
+        // the worlds the acting agent may list (`visible_worlds`, as the HTTP API's), not every agent's and tenant's
+        "branches" => {
+            let lines: Vec<String> = sh
+                .db
+                .visible_worlds()
+                .into_iter()
+                .filter(|w| !w.name.starts_with("_tx_")) // sessions' transactions: private to them
+                .map(|w| {
+                    let mark = if w.name == sh.branch { "*" } else { " " };
+                    let from = w
+                        .parent
+                        .as_ref()
+                        .map(|p| {
+                            let n = sh.db.diff(&w.name).map(|d| d.len()).unwrap_or(0);
+                            format!("  (from {p}, {})", crate::plural(n, "change"))
+                        })
+                        .unwrap_or_default();
+                    format!("{mark} {}{from}", w.name)
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
         n if n.starts_with("memory_") => {
             let op = &n["memory_".len()..];
             if !chronos::memory::OPS.contains(&op) {
@@ -647,11 +673,20 @@ fn call(sh: &mut Shell, g: &mut Guard, name: &str, a: &Value) -> Result<String, 
         }
         "merge_policies" => {
             let mut out = sh.sql_as("show merge policies", &[], g.agent.as_deref())?;
+            // every agent's policy for a person or an agent that may list every agent's doings; else its own alone
+            let only = match g.agent.as_deref() {
+                Some(agent) => {
+                    let me = sh.db.as_agent(agent).map_err(|e| e.to_string())?;
+                    me.may_list_all("every agent's merge policy").err().map(|_| agent.to_string())
+                }
+                None => None,
+            };
             let keeping: Vec<String> = sh
                 .db
                 .agents()
                 .map_err(|e| e.to_string())?
                 .into_iter()
+                .filter(|ag| only.as_deref().is_none_or(|o| ag.name == o))
                 .filter_map(|ag| Some(format!("agent {} keeps to {}", ag.name, ag.policy?)))
                 .collect();
             out.push('\n');

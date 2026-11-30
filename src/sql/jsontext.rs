@@ -91,13 +91,14 @@ pub(super) fn check(s: &str) -> Result<()> {
 pub(super) fn type_code(t: Type) -> Option<i64> {
     match t {
         Type::Array(e) => Some(i64::from(e)),
-        Type::Record(i) if t.fields().is_some() => Some(-1 - i64::from(i)),
+        // (places stay below i64::MAX: see `RECORDS`)
+        Type::Record(i) if t.fields().is_some() => Some(-1 - i as i64),
         _ => None,
     }
 }
 
 fn code_type(c: i64) -> Type {
-    if c >= 0 { Type::Array(c as u32) } else { Type::Record((-1 - c) as u16) }
+    if c >= 0 { Type::Array(c as u32) } else { Type::Record((-1 - c) as u64) }
 }
 
 pub(super) fn call(k: u8, a: &[Value]) -> Result<Value> {

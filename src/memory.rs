@@ -51,18 +51,47 @@ fn bad(message: impl Into<String>) -> Error {
 
 /// Runs memory operation `op` in world `world` with JSON arguments `a` (see the module doc and
 /// each operation for the arguments).
+/// An agent acting (not an admin agent) files, finds and changes only its own memories: its scope's `agent_id` is
+/// its own name, whatever the call gave, and a memory filed under another agent's (or none) is refused it.
 pub fn call(db: &Core, world: &str, op: &str, a: &Value) -> Result<Value> {
-    let a = a.as_object().cloned().unwrap_or_default();
+    let mut a = a.as_object().cloned().unwrap_or_default();
+    let me = held_agent(db);
+    if let Some(me) = &me {
+        // (a top-level key wins over `scope`'s: see `scope_arg`)
+        a.insert("agent_id".into(), Value::String(me.clone()));
+    }
+    let me = me.as_deref();
     match op {
         "add" => add(db, world, &a),
-        "update" => update(db, world, &a),
-        "forget" => forget(db, world, &a),
-        "get" => get(db, world, &a),
+        "update" => update(db, world, &a, me),
+        "forget" => forget(db, world, &a, me),
+        "get" => get(db, world, &a, me),
         "search" => search(db, world, &a),
-        "history" => history(db, world, &a),
+        "history" => history(db, world, &a, me),
         "profile" => profile(db, world, &a),
         _ => Err(bad(format!("memory: no operation {op} (one of {})", OPS.join(", ")))),
     }
+}
+
+/// The agent acting, held to its own memories: none for a person or an admin agent.
+fn held_agent(db: &Core) -> Option<String> {
+    let actor = crate::disk::actor();
+    if actor.is_empty() || db.agent(&actor).is_ok_and(|ag| ag.may(crate::agents::Can::Admin)) {
+        return None;
+    }
+    Some(actor)
+}
+
+/// Refuses memory `id` to agent `me` unless it is filed under `me` (see `call`).
+fn mine(me: Option<&str>, id: &str, row: &Map<String, Value>) -> Result<()> {
+    let Some(me) = me else { return Ok(()) };
+    if row.get("scope").and_then(|s| s.get("agent_id")).and_then(Value::as_str) == Some(me) {
+        return Ok(());
+    }
+    Err(Error::Constraint {
+        code: "42501",
+        message: format!("memory: {id} isn't agent {me}'s memory: an agent reads and changes its own memories only"),
+    })
 }
 
 /// The table a call names, checked: a plain table of rows, never a SQL table (whose rows are packed, and whose
@@ -461,10 +490,11 @@ fn add(db: &Core, world: &str, a: &Map<String, Value>) -> Result<Value> {
 /// `importance`, `kind`, `source`. Its earlier versions stay in its history. New content without a
 /// new vector drops the old vector (it described the old text): the reply says so.
 /// A forgotten memory is made active again with `restore: true`.
-fn update(db: &Core, world: &str, a: &Map<String, Value>) -> Result<Value> {
+fn update(db: &Core, world: &str, a: &Map<String, Value>, me: Option<&str>) -> Result<Value> {
     let table = table_in(db, world, a)?;
     let id = id_arg(a)?;
     let mut row = load(db, world, &table, &id)?.ok_or_else(|| bad(format!("memory: no memory {id}")))?;
+    mine(me, &id, &row)?;
     let (mut dropped, vector) = (false, vector_arg(a)?);
     if let Some(c) = content_arg(a)? {
         // the old vector embeds the old words: without a new one it goes
@@ -504,10 +534,11 @@ fn update(db: &Core, world: &str, a: &Map<String, Value>) -> Result<Value> {
 
 /// `forget`: hides a memory (`id`) from searches and profiles, keeping it in history and
 /// restorable (`update` with `restore`); `reason` is kept with it. `hard: true` deletes the row.
-fn forget(db: &Core, world: &str, a: &Map<String, Value>) -> Result<Value> {
+fn forget(db: &Core, world: &str, a: &Map<String, Value>, me: Option<&str>) -> Result<Value> {
     let table = table_in(db, world, a)?;
     let id = id_arg(a)?;
     let mut row = load(db, world, &table, &id)?.ok_or_else(|| bad(format!("memory: no memory {id}")))?;
+    mine(me, &id, &row)?;
     if a.get("hard").and_then(Value::as_bool) == Some(true) {
         db.del(world, &key(&table, &id))?;
         return Ok(json!({"id": id, "forgotten": true, "deleted": true}));
@@ -525,13 +556,16 @@ fn forget(db: &Core, world: &str, a: &Map<String, Value>) -> Result<Value> {
 }
 
 /// `get`: one memory by `id`, now or `as_of` a past time; `with_vector` includes its embedding.
-fn get(db: &Core, world: &str, a: &Map<String, Value>) -> Result<Value> {
+fn get(db: &Core, world: &str, a: &Map<String, Value>, me: Option<&str>) -> Result<Value> {
     let table = table_in(db, world, a)?;
     let id = id_arg(a)?;
     let (w, _) = read_world(world, a)?;
     let with_vector = a.get("with_vector").and_then(Value::as_bool).unwrap_or(false);
     Ok(match load(db, &w, &table, &id)? {
-        Some(row) => shown(&id, &row, with_vector),
+        Some(row) => {
+            mine(me, &id, &row)?;
+            shown(&id, &row, with_vector)
+        }
         None => Value::Null,
     })
 }
@@ -654,15 +688,24 @@ fn profile(db: &Core, world: &str, a: &Map<String, Value>) -> Result<Value> {
 /// Versions written in other worlds of the same line (a world forked from this one, or the one
 /// this was forked from) are included, with their world, so a memory an agent wrote in its own
 /// world and merged shows where it came from. `limit` (default 50).
-fn history(db: &Core, world: &str, a: &Map<String, Value>) -> Result<Value> {
+fn history(db: &Core, world: &str, a: &Map<String, Value>, me: Option<&str>) -> Result<Value> {
     let table = table_in(db, world, a)?;
     let id = id_arg(a)?;
     let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 1000) as usize;
+    // (another agent's memory is refused as it is now, before any history is read)
+    if let Some(r) = db.get(world, &key(&table, &id))?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        && let Some(r) = r.as_object()
+    {
+        mine(me, &id, r)?;
+    }
     let mut versions = db.key_history(world, &key(&table, &id))?; // oldest first
     let mut out = Vec::with_capacity(versions.len());
     let mut before: Option<Map<String, Value>> = None;
     for v in versions.drain(..) {
         let row = v.value.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|v| v.as_object().cloned());
+        if let Some(r) = &row {
+            mine(me, &id, r)?; // every version it shows: each one the agent's own
+        }
         let change = match (&before, &row) {
             (_, None) => "deleted",
             (None, Some(_)) => "added",

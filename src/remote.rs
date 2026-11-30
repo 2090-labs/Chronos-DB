@@ -267,18 +267,42 @@ const SEEN: &str = "remote.seen";
 /// to another host, or taken over) keeps them.
 const SETTINGS: [&str; 4] = ["settings", "retention", "sync", "wal_shipping"];
 
-/// The `folder-settings` object for folder `dir`: each settings file it has, by name.
-pub fn settings_object(dir: &std::path::Path) -> Vec<u8> {
+/// The `folder-settings` object for folder `dir`: each settings file it has, by name. Sealed with the database's
+/// key when it is encrypted (`crypt`), so whoever can write to the bucket can't hand a new folder settings of their
+/// own (`protect_main = off`, say).
+pub fn settings_object(dir: &std::path::Path, crypt: Option<&crate::crypt::Crypt>) -> Vec<u8> {
     let files: serde_json::Map<String, serde_json::Value> = SETTINGS
         .iter()
         .filter_map(|n| Some((n.to_string(), std::fs::read_to_string(dir.join(n)).ok()?.into())))
         .collect();
-    serde_json::Value::Object(files).to_string().into_bytes()
+    let bytes = serde_json::Value::Object(files).to_string().into_bytes();
+    match crypt {
+        Some(c) => c.seal_file(&bytes),
+        None => bytes,
+    }
 }
 
-/// Writes the remote's settings into `dir`, for those it has no file of yet (a fresh folder).
-pub(crate) fn take_settings(remote: &Remote, dir: &std::path::Path) -> io::Result<()> {
+/// Writes the remote's settings into `dir`, for those it has no file of yet (a fresh folder). An encrypted
+/// database takes a sealed object only: one in the clear (an older Chronos's, or planted) is ignored.
+pub(crate) fn take_settings(
+    remote: &Remote,
+    dir: &std::path::Path,
+    crypt: Option<&crate::crypt::Crypt>,
+) -> io::Result<()> {
     let Some(b) = remote.get("folder-settings")? else { return Ok(()) };
+    let b = match (crypt, b.starts_with(crate::crypt::FILE_MAGIC)) {
+        (Some(c), true) => crate::crypt::open_file(Some(c), b, "the remote's folder-settings")?,
+        (Some(_), false) => {
+            crate::obs::log_line(
+                "WARN",
+                "remote",
+                &[("error", "the remote's folder-settings isn't sealed with this database's key: ignored".into())],
+            );
+            return Ok(());
+        }
+        // (an unencrypted database's, as before; one sealed can't be read without the key)
+        (None, _) => b,
+    };
     let Ok(serde_json::Value::Object(files)) = serde_json::from_slice(&b) else { return Ok(()) };
     for (n, v) in files {
         if let (true, Some(text)) = (SETTINGS.contains(&n.as_str()), v.as_str())
@@ -307,7 +331,12 @@ pub fn saw(dir: &std::path::Path, manifest: &[u8]) -> io::Result<()> {
 /// work, reusing its pack numbers. That's refused; with `takeover` this folder's own database is
 /// set aside in `stale-<ms>` (kept, not deleted) and the remote's is opened.
 /// True if it set this folder's database aside.
-pub fn adopt(remote: &Remote, dir: &std::path::Path, takeover: bool) -> io::Result<bool> {
+pub fn adopt(
+    remote: &Remote,
+    dir: &std::path::Path,
+    crypt: Option<&crate::crypt::Crypt>,
+    takeover: bool,
+) -> io::Result<bool> {
     use std::fs;
     let Some(theirs) = remote.get("manifest")? else { return Ok(false) }; // nothing yet: ours goes up
     let ours = match fs::read(dir.join("manifest")) {
@@ -344,7 +373,7 @@ pub fn adopt(remote: &Remote, dir: &std::path::Path, takeover: bool) -> io::Resu
         set_aside_database(dir)?;
     }
     if ours.is_none() || set_aside {
-        take_settings(remote, dir)?;
+        take_settings(remote, dir, crypt)?;
     }
     crate::disk::write_file(&dir.join("manifest"), &theirs)?;
     saw(dir, &theirs)?;

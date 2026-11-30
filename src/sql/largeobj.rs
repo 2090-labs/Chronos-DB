@@ -472,10 +472,13 @@ pub(super) fn call(ctx: &Ctx, name: &str, a: &[Value]) -> Result<Value> {
             let oid = int(&a[0])?;
             let data = load(ctx, oid)?.ok_or_else(|| bad(oid))?;
             let path = a[1].to_text();
-            std::fs::write(&path, data).map_err(|e| SqlError {
-                code: "58P01",
-                message: format!("could not create server file \"{path}\": {e}"),
-                info: None,
+            // (a server file written: in the security audit)
+            ctx.core.audited("lo_export", &format!("large object {oid} to {path}"), || {
+                std::fs::write(&path, data).map_err(|e| SqlError {
+                    code: "58P01",
+                    message: format!("could not create server file \"{path}\": {e}"),
+                    info: None,
+                })
             })?;
             Int(1)
         }

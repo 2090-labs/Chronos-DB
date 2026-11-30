@@ -190,11 +190,15 @@ impl Parser {
         Ok(Stmt::RenameRule { name, table, to })
     }
 
-    /// One command of a rule, as SQL text.
+    /// One command of a rule, as SQL text: SELECT, INSERT, UPDATE, DELETE or NOTIFY, as Postgres's grammar has it
+    /// (anything else is its syntax error).
     fn rule_action(&mut self) -> Result<String> {
         let (start, toks) = (self.i, self.ahead(false));
         // (checked as a statement; run as text, with NEW and OLD filled in)
-        self.stmt()?;
+        if !action_allowed(&self.stmt()?) {
+            self.i = start;
+            return self.fail("");
+        }
         Ok(tokens_shown(self.since(&toks, start)?))
     }
 
@@ -221,6 +225,51 @@ impl Parser {
             cascade: false,
         })
     }
+}
+
+/// Whether `s` may be a rule's command: SELECT, INSERT, UPDATE, DELETE (with WITH) or NOTIFY.
+fn action_allowed(s: &Stmt) -> bool {
+    match s {
+        Stmt::InSchemas { stmt, .. } => action_allowed(stmt),
+        Stmt::Select(_)
+        | Stmt::Locking(..)
+        | Stmt::With(_)
+        | Stmt::Insert { .. }
+        | Stmt::Update { .. }
+        | Stmt::Delete { .. }
+        | Stmt::Notify(..)
+        | Stmt::NotifyOnMerge(..) => true,
+        _ => false,
+    }
+}
+
+/// Runs a rule's command, or its condition (`select (...)`), as the owner of `table`, the relation the rule is on:
+/// Postgres checks a rule's commands against the rule's owner, never the role that wrote the table. A command
+/// other than `action_allowed`'s (one kept from before they were refused) is refused, not run.
+fn run_rule_sql(db: &Db, branch: &str, table: &str, sql: &str) -> Result<Output> {
+    let stmts = parse(sql)?;
+    if !stmts.iter().all(|st| action_allowed(&st.0)) {
+        return err(
+            UNSUPPORTED,
+            format!(
+                "a rule on \"{}\" has a command other than SELECT, INSERT, UPDATE, DELETE or NOTIFY: drop the rule \
+                 and make it again",
+                rel_part(table)
+            ),
+        );
+    }
+    // (a session that runs as no role checks no privileges: as it is)
+    let owner = match roles::current() {
+        Some(_) => rls::owner(&db.view_tx(branch)?, table)?,
+        None => None,
+    };
+    roles::acting(owner, || {
+        let mut last = Output::tag("");
+        for st in stmts {
+            last = st.execute(db, branch, &[], &[])?;
+        }
+        Ok(last)
+    })
 }
 
 /// Whether a rule's command (SQL text) has a RETURNING list.
@@ -656,14 +705,21 @@ fn apply(
     params: &[Value],
     types: &[Type],
 ) -> Result<Output> {
-    // the table's columns, as they read
-    let star = run_stmt(
-        db,
-        branch,
-        Stmt::Select(Box::new(plain_select(table, vec![Item::Star], Some(Expr::Lit(Value::Bool(false)))))),
-        &[],
-        &[],
-    )?;
+    // the table's columns, as they read (read as its owner: a role may write a table it may not read, and the
+    // columns are no row of it)
+    let owner = match roles::current() {
+        Some(_) => rls::owner(&db.view_tx(branch)?, table)?,
+        None => None,
+    };
+    let star = roles::acting(owner, || {
+        run_stmt(
+            db,
+            branch,
+            Stmt::Select(Box::new(plain_select(table, vec![Item::Star], Some(Expr::Lit(Value::Bool(false)))))),
+            &[],
+            &[],
+        )
+    })?;
     let cols: Vec<(String, Type)> = star.columns.clone().unwrap_or_default();
     let n = cols.len();
     // a view's BEFORE and AFTER statement triggers (kept as its rules: see `Exec::view_trigger`), in name order
@@ -802,7 +858,7 @@ fn apply(
     }
     let holds = |rule: &Rule, old: Option<&[Value]>, new: Option<&[Value]>| -> Result<bool> {
         let Some(c) = &rule.cond else { return Ok(true) };
-        let out = run_sql(db, branch, &format!("select ({})", fill_cond(c, &cols, event, old, new)?))?;
+        let out = run_rule_sql(db, branch, table, &format!("select ({})", fill_cond(c, &cols, event, old, new)?))?;
         Ok(matches!(out.rows.first().and_then(|r| r.first()), Some(Value::Bool(true))))
     };
     // the rules (not a view's triggers kept as rules), in name order as Postgres fires them, and for each the rows
@@ -829,7 +885,7 @@ fn apply(
                     continue;
                 }
                 for a in &r.actions {
-                    let out = run_sql(db, branch, &fill(a, &cols, old.as_deref(), new.as_deref())?)?;
+                    let out = run_rule_sql(db, branch, table, &fill(a, &cols, old.as_deref(), new.as_deref())?)?;
                     if out.columns.is_none() || !(r.instead || returned.is_none()) {
                         continue;
                     }

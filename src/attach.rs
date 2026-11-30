@@ -238,6 +238,46 @@ pub struct Attached {
     my: Mutex<Option<crate::myclient::Client>>,
     /// Postgres's statistics of the attached tables at the last refresh that read them all (see `unwritten`)
     seen: Mutex<Seen>,
+    /// the database's key, when it is encrypted: the record, `IDS` and `PENDING` are sealed with it (see `Seal`)
+    seal: Seal,
+}
+
+/// The key the folder's side files (`FILE`, `IDS`, `PENDING`) are sealed with, as the tallies and the outbox are; None
+/// in an unencrypted database.
+#[derive(Clone, Default)]
+struct Seal(Option<Arc<crate::crypt::Crypt>>);
+
+impl std::fmt::Debug for Seal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "sealed" } else { "plain" })
+    }
+}
+
+impl Seal {
+    /// Writes `bytes` to `path`, sealed when there's a key.
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        match &self.0 {
+            Some(c) => crate::disk::write_file(path, &c.seal_file(bytes)),
+            None => crate::disk::write_file(path, bytes),
+        }
+    }
+
+    /// The file at `path` opened (None: there is none), and whether it was in the clear. One in the clear in an
+    /// encrypted database is an older Chronos's: read, and sealed when next written.
+    fn read(&self, path: &Path) -> io::Result<Option<(Vec<u8>, bool)>> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match (&self.0, bytes.starts_with(crate::crypt::FILE_MAGIC)) {
+            (Some(_), false) => Ok(Some((bytes, true))),
+            (c, _) => {
+                let what = path.display().to_string();
+                Ok(Some((crate::crypt::open_file(c.as_deref(), bytes, &what)?, false)))
+            }
+        }
+    }
 }
 
 /// What a refresh saw of Postgres's statistics (CHRONOS-291), or of MySQL's UPDATE_TIME (see `mysql::unwritten`):
@@ -494,14 +534,11 @@ struct Ids {
 }
 
 impl Ids {
-    fn load(dir: &Path) -> io::Result<Ids> {
-        let text = match std::fs::read_to_string(dir.join(IDS)) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Ids::default()),
-            Err(e) => return Err(e),
-        };
-        let runs = serde_json::from_str(&text).map_err(|e| other(format!("{}: {e}", dir.join(IDS).display())))?;
-        Ok(Ids { pool: HashMap::new(), runs })
+    /// The runs kept in `dir`, and whether they were in the clear in an encrypted database (see `Seal::read`).
+    fn load(dir: &Path, seal: &Seal) -> io::Result<(Ids, bool)> {
+        let Some((bytes, plain)) = seal.read(&dir.join(IDS))? else { return Ok((Ids::default(), false)) };
+        let runs = serde_json::from_slice(&bytes).map_err(|e| other(format!("{}: {e}", dir.join(IDS).display())))?;
+        Ok((Ids { pool: HashMap::new(), runs }, plain))
     }
 
     /// Whether `v` was reserved from sequence `seq`.
@@ -681,7 +718,14 @@ impl Attached {
             src: Box::new(source::Postgres),
             my: Mutex::default(),
             seen: Mutex::default(),
+            seal: Seal::default(),
         }
+    }
+
+    /// The record, its files sealed with `core`'s key when it is encrypted (see `Seal`).
+    pub fn sealed_for(mut self, core: &Core) -> Attached {
+        self.seal = Seal(core.log.as_ref().and_then(|l| l.crypt.clone()));
+        self
     }
 
     /// `new`, for a MySQL database, or a MariaDB one (`maria`): see `mysql`.
@@ -697,6 +741,7 @@ impl Attached {
             channel_binding: String::new(),
             connect_timeout: 0,
             plain_password: false,
+            pinned: None,
         };
         let mut a = Attached::new(dir, &pg, tables);
         a.src = Box::new(source::MySql { maria });
@@ -718,6 +763,7 @@ impl Attached {
             channel_binding: String::new(),
             connect_timeout: 0,
             plain_password: false,
+            pinned: None,
         };
         let mut a = Attached::new(dir, &pg, tables);
         a.src = Box::new(source::Mongo);
@@ -775,16 +821,15 @@ impl Attached {
         text_array(loaded.iter().map(|s| Some(s.as_str())))
     }
 
-    /// The folder's record, if it is attached.
-    pub fn load(dir: &Path) -> io::Result<Option<Attached>> {
-        let text = match std::fs::read_to_string(dir.join(FILE)) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
+    /// The folder's record, if it is attached; `crypt`, the database's key when it is encrypted. Files an older
+    /// Chronos left in the clear in an encrypted database are read, and sealed now.
+    pub(crate) fn load(dir: &Path, crypt: Option<Arc<crate::crypt::Crypt>>) -> io::Result<Option<Attached>> {
+        let seal = Seal(crypt);
+        let Some((bytes, plain)) = seal.read(&dir.join(FILE))? else { return Ok(None) };
         let bad = || other(format!("{}: not an attached folder's record", dir.join(FILE).display()));
-        let j: Json = serde_json::from_str(&text).map_err(|_| bad())?;
-        Ok(Some(Attached {
+        let j: Json = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        let (ids, ids_plain) = Ids::load(dir, &seal)?;
+        let att = Attached {
             id: j["id"].as_str().ok_or_else(bad)?.into(),
             host: j["host"].as_str().unwrap_or_default().into(),
             port: j["port"].as_u64().unwrap_or(5432) as u16,
@@ -799,7 +844,7 @@ impl Attached {
                     .collect::<Option<_>>()
                     .ok_or_else(bad)?,
             )),
-            ids: Mutex::new(Ids::load(dir)?),
+            ids: Mutex::new(ids),
             refreshed: j["refreshed"].as_u64().unwrap_or(0).into(),
             unsettled: Mutex::default(),
             dir: dir.to_path_buf(),
@@ -812,7 +857,16 @@ impl Attached {
             src: source::from_saved(j["source"].as_str(), j["flavor"].as_str()),
             my: Mutex::default(),
             seen: Mutex::default(),
-        }))
+            seal,
+        };
+        if plain {
+            att.save()?;
+        }
+        if ids_plain {
+            let ids = att.ids.lock().unwrap_or_else(|p| p.into_inner());
+            att.seal.write(&dir.join(IDS), serde_json::to_string(&ids.runs)?.as_bytes())?;
+        }
+        Ok(Some(att))
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -837,7 +891,13 @@ impl Attached {
             }
             SourceKind::Mongo => j["source"] = "mongo".into(),
         }
-        crate::disk::write_file(&self.dir.join(FILE), serde_json::to_string_pretty(&j)?.as_bytes())
+        self.seal.write(&self.dir.join(FILE), serde_json::to_string_pretty(&j)?.as_bytes())
+    }
+
+    /// Writes a write-back's pending record (see `pending_record`), sealed in an encrypted database: it holds the
+    /// primary keys of the rows the merge touches.
+    pub(crate) fn write_pending(&self, record: &Json) -> io::Result<()> {
+        self.seal.write(&self.pending_path(), record.to_string().as_bytes())
     }
 
     /// When main last took Postgres's rows (see `refresh`), 0: not since the attach.
@@ -939,9 +999,22 @@ pub fn source_url() -> std::result::Result<Url, String> {
     pgclient::parse(&text)
 }
 
+/// CHRONOS_SOURCE_URL as the process started with it: `chronos` takes it out of the environment once read, so the
+/// commands it runs don't inherit the password (see `keep_source_text`).
+static SOURCE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Keeps `url` (CHRONOS_SOURCE_URL's value) for `source_text`, before it is removed from the environment.
+pub fn keep_source_text(url: String) {
+    let _ = SOURCE_URL.set(url);
+}
+
 /// The source's connection string as given (see `source_url`).
 pub fn source_text() -> std::result::Result<String, String> {
-    let text = match (std::env::var("CHRONOS_SOURCE_URL"), std::env::var("CHRONOS_SOURCE_FILE")) {
+    let url = match SOURCE_URL.get() {
+        Some(u) => Ok(u.clone()),
+        None => std::env::var("CHRONOS_SOURCE_URL"),
+    };
+    let text = match (url, std::env::var("CHRONOS_SOURCE_FILE")) {
         (Ok(u), _) if !u.is_empty() => u,
         (_, Ok(f)) if !f.is_empty() => {
             #[cfg(unix)]
@@ -1083,7 +1156,7 @@ impl Attached {
             };
             let runs = serde_json::to_string(&ids.runs).map_err(|e| e.to_string())?;
             // on disk before any is handed out: a merge after a restart still knows them
-            crate::disk::write_file(&self.dir.join(IDS), runs.as_bytes()).map_err(|e| format!("{IDS}: {e}"))?;
+            self.seal.write(&self.dir.join(IDS), runs.as_bytes()).map_err(|e| format!("{IDS}: {e}"))?;
             ids.pool.entry(counter.to_string()).or_default().extend(got);
         }
         let pool = ids.pool.get_mut(counter).expect("filled above");
@@ -2063,7 +2136,7 @@ fn transaction(
     // (and the tables written besides: after a crash, recovery refreshes them, as nothing else would say they changed)
     let besides: Vec<&str> = others.iter().map(|&ti| tables[ti].name.as_str()).collect();
     let pending = pending_record(&merge_id, world, world_id, json!(touched), json!(besides));
-    crate::disk::write_file(&att.pending_path(), pending.to_string().as_bytes()).map_err(Error::Io)?;
+    att.write_pending(&pending).map_err(Error::Io)?;
     crash_point("before_commit");
     let record = [merge_id.clone()];
     let none: &[String] = &[];
@@ -3671,8 +3744,8 @@ fn committed(merge_id: &str) -> std::result::Result<bool, String> {
 pub fn resolve(core: &Core) -> std::result::Result<Option<String>, String> {
     let Some(att) = core.attached.as_deref() else { return Ok(None) };
     let _held = att.hold();
-    let Ok(text) = std::fs::read_to_string(att.pending_path()) else { return Ok(None) };
-    let p: Json = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", att.pending_path().display()))?;
+    let Ok(Some((bytes, _))) = att.seal.read(&att.pending_path()) else { return Ok(None) };
+    let p: Json = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", att.pending_path().display()))?;
     let (merge_id, world, world_id) =
         (p["merge"].as_str().unwrap_or_default(), p["world"].as_str().unwrap_or_default(), p["world_id"].as_str());
     let src = match att.kind() {
@@ -4986,7 +5059,7 @@ mod tests {
         };
         let a = Attached::new(&dir, &url, vec![t.clone()]);
         a.save().unwrap();
-        let b = Attached::load(&dir).unwrap().unwrap();
+        let b = Attached::load(&dir, None).unwrap().unwrap();
         assert_eq!(
             (b.id.as_str(), b.host.as_str(), b.port, b.database.as_str()),
             (a.id.as_str(), "db.example.com", 6543, "shop")
@@ -4994,7 +5067,7 @@ mod tests {
         assert_eq!(*b.tables(), vec![t]);
         // no secret goes into the folder
         assert!(!std::fs::read_to_string(dir.join(FILE)).unwrap().contains("secret"));
-        assert!(Attached::load(&dir.join("nowhere")).unwrap().is_none());
+        assert!(Attached::load(&dir.join("nowhere"), None).unwrap().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

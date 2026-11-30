@@ -294,7 +294,7 @@ static PARSED_FUNCS: LazyLock<Mutex<HashMap<String, Arc<Function>>>> = LazyLock:
 
 /// Empties `PARSED_FUNCS`, whose functions hold enum types' places (see `Enums::sweep`).
 pub(super) fn forget_parsed() {
-    PARSED_FUNCS.lock().unwrap().clear();
+    unpoisoned(&PARSED_FUNCS).clear();
 }
 
 impl Function {
@@ -485,7 +485,7 @@ impl Function {
             Some(p) => format!("{raw}\0{}", super::own_path_key(p, !f.definer)),
             None => raw.to_string(),
         };
-        let hit = PARSED_FUNCS.lock().unwrap().get(raw).cloned();
+        let hit = unpoisoned(&PARSED_FUNCS).get(raw).cloned();
         if let Some(f) = hit
             && held(&f)
         {
@@ -494,7 +494,7 @@ impl Function {
                 return Ok(f);
             }
             // (the cache unlocked before `held` locks ENUMS, the order a sweep takes them in)
-            let kept = PARSED_FUNCS.lock().unwrap().get(&key).cloned();
+            let kept = unpoisoned(&PARSED_FUNCS).get(&key).cloned();
             if let Some(g) = kept
                 && held(&g)
             {
@@ -505,7 +505,7 @@ impl Function {
         let (f, shapes) = userdefs::noting(|| Function::from_json(&j));
         let f = Arc::new(Function { shapes, ..f? });
         let key = keyed(&f);
-        let mut c = PARSED_FUNCS.lock().unwrap();
+        let mut c = unpoisoned(&PARSED_FUNCS);
         if c.len() >= 1024 {
             c.clear(); // ponytail: forget them all rather than track recency
         }

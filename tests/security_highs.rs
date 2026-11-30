@@ -47,7 +47,7 @@ fn a_rule_is_its_tables_owners_to_make_drop_and_switch() {
     let mut low = role(&db, "low");
     // not on a table it only has privileges on: its actions would run as the next role to write the table
     for sql in [
-        "create rule z as on insert to orders do also alter role low superuser",
+        "create rule z as on insert to orders do also insert into orders values (2, '0000')",
         "create rule z as on update to orders do instead nothing",
         "create or replace rule guard as on delete to orders do also delete from orders",
         "drop rule guard on orders",

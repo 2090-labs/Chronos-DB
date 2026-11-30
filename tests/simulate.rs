@@ -229,8 +229,16 @@ fn setseed_makes_random_repeatable() {
             s.run(&db, &format!("select setseed({seed}); select random(), random(), gen_random_uuid()"), &[]).unwrap();
         // it lasts for the session, across statements
         let next = s.run(&db, "select random()", &[]).unwrap();
-        (out[1].rows[0].clone(), next[0].rows[0].clone())
+        // (gen_random_uuid() is the operating system's, seeded or not: a seed set by one client of a pooled
+        // connection must not make the next one's ids guessable)
+        let mut row = out[1].rows[0].clone();
+        let uuid = row.pop().unwrap();
+        ((row, next[0].rows[0].clone()), uuid)
     };
+    let ((a, ua), (b, ub)) = (draw("0.5"), draw("0.5"));
+    assert_eq!(a, b);
+    assert_ne!(ua, ub, "gen_random_uuid() doesn't repeat after setseed");
+    let draw = |seed: &str| draw(seed).0;
     assert_eq!(draw("0.5"), draw("0.5"));
     assert_ne!(draw("0.5"), draw("-0.25"));
     let (row, _) = draw("0.5");

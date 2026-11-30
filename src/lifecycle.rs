@@ -494,16 +494,19 @@ impl Core {
             }
             ends.push((r.clone(), end));
         }
-        self.put_world_meta(&w, |meta| {
-            let mut grants = meta.get(GRANTS).and_then(Json::as_object).cloned().unwrap_or_default();
-            let mine = grants.entry(to.to_string()).or_insert_with(|| json!({}));
-            for (r, end) in &ends {
-                mine[r.as_str()] = json!({"until": end, "by": actor});
-            }
-            meta.insert(GRANTS.into(), Json::Object(grants));
-        })?;
+        // (audited before it is written: see `Core::audited`)
         let till = until.map(|u| format!(" until {u}")).unwrap_or_default();
-        self.record_security("grant on world", &format!("{} on world {w} to {to}{till}", rights.join(", ")));
+        let target = format!("{} on world {w} to {to}{till}", rights.join(", "));
+        self.audited("grant on world", &target, || {
+            self.put_world_meta(&w, |meta| {
+                let mut grants = meta.get(GRANTS).and_then(Json::as_object).cloned().unwrap_or_default();
+                let mine = grants.entry(to.to_string()).or_insert_with(|| json!({}));
+                for (r, end) in &ends {
+                    mine[r.as_str()] = json!({"until": end, "by": actor});
+                }
+                meta.insert(GRANTS.into(), Json::Object(grants));
+            })
+        })?;
         self.world(&w)
     }
 
@@ -529,22 +532,24 @@ impl Core {
                 )));
             }
         }
-        self.put_world_meta(&w, |meta| {
-            let mut grants = meta.get(GRANTS).and_then(Json::as_object).cloned().unwrap_or_default();
-            if let Some(Json::Object(mine)) = grants.get_mut(from) {
-                for r in &rights {
-                    mine.remove(r);
+        let target = format!("{} on world {w} from {from}", rights.join(", "));
+        self.audited("revoke on world", &target, || {
+            self.put_world_meta(&w, |meta| {
+                let mut grants = meta.get(GRANTS).and_then(Json::as_object).cloned().unwrap_or_default();
+                if let Some(Json::Object(mine)) = grants.get_mut(from) {
+                    for r in &rights {
+                        mine.remove(r);
+                    }
+                    if mine.is_empty() {
+                        grants.remove(from);
+                    }
                 }
-                if mine.is_empty() {
-                    grants.remove(from);
-                }
-            }
-            match grants.is_empty() {
-                true => meta.remove(GRANTS),
-                false => meta.insert(GRANTS.into(), Json::Object(grants)),
-            };
+                match grants.is_empty() {
+                    true => meta.remove(GRANTS),
+                    false => meta.insert(GRANTS.into(), Json::Object(grants)),
+                };
+            })
         })?;
-        self.record_security("revoke on world", &format!("{} on world {w} from {from}", rights.join(", ")));
         self.world(&w)
     }
 
@@ -599,32 +604,37 @@ impl Core {
             }),
         };
         let mut epoch = 0;
-        self.put_world_meta(&w, |meta| {
-            epoch = meta.get(EPOCH).and_then(Json::as_u64).unwrap_or(0) + 1;
-            let mut fenced: Vec<Json> = meta.get(FENCED).and_then(Json::as_array).cloned().unwrap_or_default();
-            fenced.retain(|n| n.as_str() != Some(to));
-            if let Some(old) = was.as_deref().filter(|o| *o != to)
-                && !fenced.iter().any(|n| n.as_str() == Some(old))
-            {
-                fenced.push(json!(old));
-            }
-            meta.insert(agents::OWNER.into(), json!(to));
-            meta.insert(EPOCH.into(), json!(epoch));
-            if let Some(p) = held {
-                meta.insert(agents::HELD_POLICY.into(), p);
-            }
-            match fenced.is_empty() {
-                true => meta.remove(FENCED),
-                false => meta.insert(FENCED.into(), Json::Array(fenced)),
-            };
-            // written back to Postgres as its new owner's end user, never the old one's
-            match &new.act_as {
-                Some(who) => meta.insert(agents::ACT_AS.into(), who.clone()),
-                None => meta.remove(agents::ACT_AS),
-            };
+        // (audited before it is written, with the epoch it should get: see `Core::audited`)
+        let next = world.meta.get(EPOCH).and_then(Json::as_u64).unwrap_or(0) + 1;
+        let from = was.as_deref().unwrap_or("the database's own users").to_string();
+        let target = format!("{w} from {from} to {to} (epoch {next})");
+        self.audited("transfer world", &target, || {
+            self.put_world_meta(&w, |meta| {
+                epoch = meta.get(EPOCH).and_then(Json::as_u64).unwrap_or(0) + 1;
+                let mut fenced: Vec<Json> = meta.get(FENCED).and_then(Json::as_array).cloned().unwrap_or_default();
+                fenced.retain(|n| n.as_str() != Some(to));
+                if let Some(old) = was.as_deref().filter(|o| *o != to)
+                    && !fenced.iter().any(|n| n.as_str() == Some(old))
+                {
+                    fenced.push(json!(old));
+                }
+                meta.insert(agents::OWNER.into(), json!(to));
+                meta.insert(EPOCH.into(), json!(epoch));
+                if let Some(p) = held {
+                    meta.insert(agents::HELD_POLICY.into(), p);
+                }
+                match fenced.is_empty() {
+                    true => meta.remove(FENCED),
+                    false => meta.insert(FENCED.into(), Json::Array(fenced)),
+                };
+                // written back to Postgres as its new owner's end user, never the old one's
+                match &new.act_as {
+                    Some(who) => meta.insert(agents::ACT_AS.into(), who.clone()),
+                    None => meta.remove(agents::ACT_AS),
+                };
+            })
         })?;
-        let from = was.as_deref().unwrap_or("the database's own users");
-        self.record_security("transfer world", &format!("{w} from {from} to {to} (epoch {epoch})"));
+        let _ = epoch;
         self.world(&w)
     }
 

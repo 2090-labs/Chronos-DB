@@ -1481,7 +1481,17 @@ pub(crate) fn copy_database(
 ) -> io::Result<(usize, u64)> {
     let (mut files, mut bytes) = (0, 0);
     let mut copy = |from: &Path, to: &Path, len: Option<u64>, tail: &[u8]| -> io::Result<()> {
-        let mut src = File::open(from)?;
+        // only regular files: a symbolic link (planted in a crafted backup, say) isn't followed out of the folder
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut src = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from).map_err(|e| {
+            match fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
+                true => io::Error::other(format!("{} is a symbolic link: refused", from.display())),
+                false => e,
+            }
+        })?;
+        if !src.metadata()?.is_file() {
+            return Err(io::Error::other(format!("{} is not a regular file: refused", from.display())));
+        }
         let mut dst = create_private(to)?;
         bytes += match len {
             Some(n) => io::copy(&mut io::Read::take(&mut src, n), &mut dst)?,
@@ -1512,6 +1522,10 @@ pub(crate) fn copy_database(
     // line cut short at its end is one a reader skips
     if dir.join("audit").is_dir() {
         private_dir_all(&to.join("audit"))?;
+        // its head first: the months copied after it reach at least as far
+        if dir.join("audit/head").is_file() {
+            copy(&dir.join("audit/head"), &to.join("audit/head"), None, &[])?;
+        }
         for e in fs::read_dir(dir.join("audit"))? {
             let e = e?;
             if e.file_name().to_str().is_some_and(|n| n.ends_with(".jsonl")) {

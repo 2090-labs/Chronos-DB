@@ -141,10 +141,15 @@ fn keyed(backend: Backend, name: &str, port: u16, open: bool) -> std::io::Result
             return refuse("requests from other web pages are refused");
         }
         if !req.path.starts_with(API) {
+            http::anonymous(); // (the page itself proves nobody: see `http::anonymous`)
             return Ok(()); // the page itself
         }
-        if req.path != WHOAMI && !req.header("X-Studio-Token").is_some_and(|t| crate::same_secret(t, &token)) {
+        let keyed = req.header("X-Studio-Token").is_some_and(|t| crate::same_secret(t, &token));
+        if req.path != WHOAMI && !keyed {
             return refuse("missing or wrong X-Studio-Token: open the link chronos studio printed");
+        }
+        if !keyed {
+            http::anonymous();
         }
         if !json_body(req) {
             return Err(json_reply(415, json!({ "error": "send the body with Content-Type: application/json" })));
@@ -306,6 +311,7 @@ fn signed(backend: Backend, name: &str, login: Login, open: bool) -> std::io::Re
             }
         }
         if !req.path.starts_with(API) {
+            http::anonymous(); // (proves nobody: see `http::anonymous`)
             return Ok(None); // the page itself
         }
         if !json_body(req) {
@@ -314,6 +320,9 @@ fn signed(backend: Backend, name: &str, login: Login, open: bool) -> std::io::Re
         let who = sessions.find(req.header("Cookie"));
         if who.is_none() && ![LOGIN, LOGOUT, WHOAMI].contains(&req.path.as_str()) {
             return Err(json_reply(401, json!({ "error": "sign in first: no session, or it ended" })));
+        }
+        if who.is_none() {
+            http::anonymous(); // (a sign-in, until it proves a password: the page signs in on a connection of its own)
         }
         Ok(who)
     };
@@ -467,11 +476,12 @@ fn sign_in(db: &Db, user: &str, password: &str) -> (u16, Value) {
 /// role only reads: `status`, the worlds (without their change counts: DIFF needs a superuser), the
 /// tables, and its own SQL (which may write what its privileges allow).
 fn call_as_role(db: &Arc<Db>, op: &str, a: &Value, role: &str, oid: Option<i64>) -> (u16, Value) {
+    let Some(oid) = oid else { return (401, json!({ "error": SIGNED_OUT })) };
     let superuser = {
         let mut s = crate::Closing(Session::new(chronos::MAIN), db);
         s.0.user = Some(role.to_string());
         match s.0.log_in(db, role).map(|()| s.0.login_role()) {
-            Ok(Some(o)) if Some(o) == oid && role != chronos::GUEST && db.agent(role).is_err() => s.0.superuser(db),
+            Ok(Some(o)) if o == oid && role != chronos::GUEST && db.agent(role).is_err() => s.0.superuser(db),
             _ => return (401, json!({ "error": SIGNED_OUT })),
         }
     };
@@ -481,8 +491,9 @@ fn call_as_role(db: &Arc<Db>, op: &str, a: &Value, role: &str, oid: Option<i64>)
     };
     let r = match op {
         "whoami" => Ok(json!({ "name": role, "superuser": superuser })),
-        "sql" => api::run_sql_as_role(db, a, role),
-        "tables" => tables(db, a.get("branch").and_then(Value::as_str).unwrap_or(chronos::MAIN), Some(role)),
+        // (each logs in again, by name: refused if the name is no longer the role with `oid`)
+        "sql" => api::run_sql_as_role(db, a, role, oid),
+        "tables" => tables(db, a.get("branch").and_then(Value::as_str).unwrap_or(chronos::MAIN), Some((role, oid))),
         "status" => return call(db, op, a),
         // (only the worlds it may connect to, as SQL would let it: names, owners and sizes of the others are not
         // its to see)
@@ -657,9 +668,10 @@ fn trim(v: &mut Value, list: &str) {
 /// A world's tables (the database's own `_sonos` ones left out), with row counts, and whether each
 /// has a SQL schema (`CREATE TABLE`) or was made by writing JSON rows; and its views and
 /// materialized views, with `kind` saying which (a view's rows aren't counted: that runs its query). With
-/// `role` (a signed-in Studio), rows are counted as that role: null where it may not read the table.
+/// `role` (a signed-in Studio, with the oid it signed in as), rows are counted as that role: null where it may not
+/// read the table; and it needs CONNECT on the world, as `sql` does.
 // ponytail: counts every row of every table on each call; keep counts if big databases feel slow
-fn tables(db: &Db, branch: &str, role: Option<&str>) -> Result<Value, api::Fail> {
+fn tables(db: &Db, branch: &str, role: Option<(&str, i64)>) -> Result<Value, api::Fail> {
     if db.private_world(branch) {
         return Err(api::Fail(404, format!("no world {branch}").into()));
     }
@@ -685,10 +697,11 @@ fn tables(db: &Db, branch: &str, role: Option<&str>) -> Result<Value, api::Fail>
         }
     }
     let mut as_role = match role {
-        Some(r) => {
+        Some((r, oid)) => {
             let mut s = crate::Closing(Session::new(branch), db);
             s.0.user = Some(r.to_string());
-            s.0.log_in(db, r).map_err(|e| api::Fail(401, e.message.into()))?;
+            api::log_in_as(db, &mut s.0, r, oid)?;
+            s.0.may_connect(db).map_err(api::sql_fail)?;
             Some(s)
         }
         None => None,

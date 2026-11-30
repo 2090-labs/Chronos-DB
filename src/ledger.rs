@@ -2,7 +2,10 @@
 //! record (`disk::Op::Applied`), in the same frame and fsync as the rows it merged: a crash leaves the merge with
 //! its ledger row, or neither. Each row holds the hash of the one before it (`prev_hash`) and its own (`hash`):
 //! blake3 over the previous hash and the row without its hash, so a row changed, dropped or put out of order breaks
-//! the chain at that row (`VERIFY LEDGER`, see `verify`).
+//! the chain at that row (`VERIFY LEDGER`, see `verify`). In an encrypted database a row written since 2026-11
+//! carries `hash_v: 2` and its hash is keyed, with a key derived from the database's (`KEY`): only a holder of the key
+//! can make a row that holds. Older rows (no `hash_v`) keep their plain hash and verify as before.
+//! ponytail: the head (last sequence and hash) isn't anchored outside main, so rows cut from the end aren't found.
 //!
 //! A merge given an operation id (`MergeOptions::operation`) also writes `_sonos_ops/<id>` with what it was asked
 //! (a digest of the request) and what it did: asked again with the same id and the same request it returns that
@@ -15,6 +18,9 @@ use serde_json::{Map, Value as Json, json};
 
 pub(crate) const PREFIX: &str = "_sonos_ledger/";
 pub(crate) const OPS: &str = "_sonos_ops/";
+/// What the keyed hash's key is derived for (see `Crypt::subkey`).
+pub(crate) const KEY: &str = "chronos 2026-11 merge ledger chain";
+
 /// The hash before the first row.
 pub(crate) const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -23,9 +29,13 @@ pub(crate) fn key(seq: u64) -> String {
     format!("{PREFIX}{seq:020}")
 }
 
-/// An operation row's key.
-pub(crate) fn op_key(id: &str) -> String {
-    format!("{OPS}{id}")
+/// An operation row's key: the id in the namespace of the agent that merges (`actor`), so no other agent takes or
+/// replays it. A person's (no actor) is the id alone, as before, so rows written before still read.
+pub(crate) fn op_key(actor: &str, id: &str) -> String {
+    match actor {
+        "" => format!("{OPS}{id}"),
+        a => format!("{OPS}@{a}/{id}"), // ('@' is in no agent's name)
+    }
 }
 
 /// A row of the ledger or the operations: never merged, undone or restored, only appended.
@@ -33,9 +43,14 @@ pub(crate) fn reserved(key: &str) -> bool {
     key.starts_with(PREFIX) || key.starts_with(OPS)
 }
 
-/// The hash of `entry` (a row without its `hash`) following `prev`.
-pub(crate) fn hash(prev: &str, entry: &Map<String, Json>) -> String {
-    let mut h = blake3::Hasher::new();
+/// The hash of `entry` (a row without its `hash`) following `prev`: keyed with `key` for a row of `hash_v` 2, plain
+/// for an older one (and for a v2 row with no key to check it by, which then doesn't hold).
+pub(crate) fn hash(prev: &str, entry: &Map<String, Json>, key: Option<&[u8; 32]>) -> String {
+    let mut h = match (entry.get("hash_v").and_then(Json::as_u64), key) {
+        (Some(2), Some(k)) => blake3::Hasher::new_keyed(k),
+        (Some(2), None) => return String::new(),
+        _ => blake3::Hasher::new(),
+    };
     h.update(prev.as_bytes());
     h.update(b"\n");
     h.update(Json::Object(entry.clone()).to_string().as_bytes());
@@ -54,10 +69,13 @@ pub(crate) struct Context {
     pub(crate) reasons: Vec<String>,
     /// the caller's operation id, with the digest of the request (see `request`)
     pub(crate) operation: Option<(String, String)>,
+    /// the keyed hash's key, in an encrypted database (see `KEY`)
+    pub(crate) key: Option<[u8; 32]>,
 }
 
-/// The digest of a merge request: what an operation id is bound to.
-pub(crate) fn request(world: &str, o: &crate::MergeOptions) -> String {
+/// The digest of a merge request: what an operation id is bound to. With the world's id as well as its name, so a
+/// new world given an old one's name is another request, not the old one's merge again.
+pub(crate) fn request(world: &str, world_id: &str, o: &crate::MergeOptions) -> String {
     // each pick with how it settles its row: the same keys settled another way are another request
     let mut picks: Vec<(&String, Json)> = o
         .picks
@@ -74,6 +92,7 @@ pub(crate) fn request(world: &str, o: &crate::MergeOptions) -> String {
     picks.sort_by(|a, b| a.0.cmp(b.0));
     let r = json!({
         "world": world,
+        "world_id": world_id,
         "how": format!("{:?}", o.how),
         "expected": o.expected,
         "columns": o.columns,
@@ -142,12 +161,15 @@ pub(crate) fn rows(
     e.insert("at".into(), json!(at));
     e.insert("operation".into(), json!(ctx.operation.as_ref().map(|o| &o.0)));
     e.insert("prev_hash".into(), json!(prev));
-    let h = hash(&prev, &e);
+    if ctx.key.is_some() {
+        e.insert("hash_v".into(), json!(2));
+    }
+    let h = hash(&prev, &e, ctx.key.as_ref());
     e.insert("hash".into(), json!(h));
     let mut out = vec![(key(seq), Some(Json::Object(e).to_string()))];
     if let Some((id, request)) = &ctx.operation {
         let row = json!({ "operation": id, "request": request, "merge_id": merge_id, "seq": seq, "rows": applied });
-        out.push((op_key(id), Some(row.to_string())));
+        out.push((op_key(&ctx.actor, id), Some(row.to_string())));
     }
     (out, (seq, h))
 }
@@ -161,9 +183,14 @@ pub(crate) fn head_of(last: Option<(String, crate::Val)>) -> Option<(u64, String
 }
 
 /// The ledger checked row by row, in order: (sequence, whether it holds, what's wrong). A row holds when its hash is
-/// its own, it follows the row before by sequence and by `prev_hash`.
-pub(crate) fn verify(rows: impl Iterator<Item = (String, crate::Val)>) -> Vec<(i64, bool, String)> {
+/// its own, it follows the row before by sequence and by `prev_hash`, and, in an encrypted database (`key`), it is
+/// keyed once a keyed row has been (a plain row after one is a downgrade).
+pub(crate) fn verify(
+    rows: impl Iterator<Item = (String, crate::Val)>,
+    key: Option<&[u8; 32]>,
+) -> Vec<(i64, bool, String)> {
     let (mut out, mut prev, mut want) = (vec![], GENESIS.to_string(), 1u64);
+    let mut keyed = false;
     for (k, v) in rows {
         let seq = k.strip_prefix(PREFIX).and_then(|s| s.parse::<u64>().ok());
         let row: Option<Map<String, Json>> = serde_json::from_str(&v).ok();
@@ -183,7 +210,12 @@ pub(crate) fn verify(rows: impl Iterator<Item = (String, crate::Val)>) -> Vec<(i
         if linked != prev {
             wrong.push("its prev_hash isn't the hash of the row before".into());
         }
-        let own = hash(&linked, &row);
+        match row.get("hash_v").and_then(Json::as_u64) {
+            Some(2) => keyed = true,
+            _ if keyed && key.is_some() => wrong.push("its hash isn't keyed, though the rows before it were".into()),
+            _ => {}
+        }
+        let own = hash(&linked, &row, key);
         if own != stored {
             wrong.push("its hash doesn't match its contents (changed since it was written)".into());
         }

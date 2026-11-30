@@ -643,7 +643,7 @@ fn transaction(
         touched.entry(t.name.clone()).or_default().extend(rs.iter().map(|r| r.key_texts(t)));
     }
     let pending = super::pending_record(&merge_id, world, world_id, json!(touched), json!([]));
-    crate::disk::write_file(&att.pending_path(), pending.to_string().as_bytes()).map_err(Error::Io)?;
+    att.write_pending(&pending).map_err(Error::Io)?;
     crash_point("before_commit");
     let outcome = session.commit_transaction().run();
     crash_point("after_commit");
@@ -1519,7 +1519,8 @@ pub fn attach(
             println!("{}: {n} documents", t.name);
         }
         let (host, port) = host_of(&super::source_text()?);
-        let att = Attached::new_mongo(path, &host, port, db.name(), made.into_iter().map(|(t, _)| t).collect());
+        let att = Attached::new_mongo(path, &host, port, db.name(), made.into_iter().map(|(t, _)| t).collect())
+            .sealed_for(&odb);
         db.collection::<Document>(MERGES)
             .insert_one(doc! { "_id": att.marker(), "at": bson::DateTime::now() })
             .run()

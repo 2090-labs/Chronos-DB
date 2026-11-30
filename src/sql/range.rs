@@ -4,6 +4,8 @@
 
 use super::{SqlError, Type, Value, coerce, compare, err};
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 type Result<T> = std::result::Result<T, SqlError>;
 
@@ -21,14 +23,14 @@ pub(super) fn by_name(name: &str) -> Option<u32> {
     if let Some(r) = RANGES.iter().find(|r| r.1 == name) {
         return Some(r.0);
     }
-    USER.lock().unwrap().iter().find(|x| x.1 == name).map(|x| x.0)
+    named(name)
 }
 
 pub(super) fn name_of(oid: u32) -> Option<std::borrow::Cow<'static, str>> {
     if let Some(r) = RANGES.iter().find(|r| r.0 == oid) {
         return Some(r.1.into());
     }
-    USER.lock().unwrap().iter().find(|x| x.0 == oid).map(|x| x.1.clone().into())
+    user().types.get(&oid).map(|x| x.0.clone().into())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,17 +40,79 @@ pub(super) struct Kind {
     pub canon: bool,
 }
 
-static USER: std::sync::Mutex<Vec<(u32, String, Type)>> = std::sync::Mutex::new(Vec::new());
+/// The range types made with CREATE TYPE ... AS RANGE. An id stands for a name and a subtype together, and never
+/// changes what it stands for, so a value or a parsed statement holding one reads it the same anywhere. Which one a
+/// name finds is each world's own (its database's `Core::uid` and its name), as composite types are (see
+/// `userdefs::scope`): a range made in an agent's world changes no other world's, or another database's.
+#[derive(Default)]
+struct User {
+    /// id: (name, subtype)
+    types: HashMap<u32, (String, Type)>,
+    /// (database, world, name): id
+    named: HashMap<(u64, String, String), u32>,
+    /// name: the id any world made known last, which lookups outside any world find
+    last: HashMap<String, u32>,
+}
 
-/// A range made with CREATE TYPE ... AS RANGE: its id comes from its name, so every session agrees on it.
-pub(super) fn register(name: &str, sub: Type) -> u32 {
-    let h = name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    let oid = 100_000 + (h % 1_900_000_000) as u32;
-    let mut u = USER.lock().unwrap();
-    match u.iter_mut().find(|x| x.0 == oid) {
-        Some(x) => *x = (oid, name.to_string(), sub),
-        None => u.push((oid, name.to_string(), sub)),
+static USER: LazyLock<Mutex<User>> = LazyLock::new(Default::default);
+
+fn user() -> std::sync::MutexGuard<'static, User> {
+    super::unpoisoned(&USER)
+}
+
+/// The range a name finds now: the world's own (see `User`).
+fn named(name: &str) -> Option<u32> {
+    let scope = super::userdefs::scope();
+    let u = user();
+    match scope {
+        Some((uid, world)) => u.named.get(&(uid, world, name.to_string())).copied(),
+        None => u.last.get(name).copied(),
     }
+}
+
+/// Every range name the world finds now, with its id.
+fn all_named() -> Vec<(String, u32)> {
+    let scope = super::userdefs::scope();
+    let u = user();
+    match scope {
+        Some((uid, world)) => (u.named.iter())
+            .filter(|((d, w, _), _)| *d == uid && *w == world)
+            .map(|((_, _, n), o)| (n.clone(), *o))
+            .collect(),
+        None => u.last.iter().map(|(n, o)| (n.clone(), *o)).collect(),
+    }
+}
+
+const FIRST_USER: u32 = 100_000;
+const USER_IDS: u32 = 1_900_000_000;
+
+/// Range `name` of subtype `sub`'s id, without making it the one its name finds anywhere: its name's hash, or the next
+/// one no other range (another name's, or this name's over another subtype) has.
+pub(super) fn id_of(name: &str, sub: Type) -> u32 {
+    let h = name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let mut oid = FIRST_USER + (h % u64::from(USER_IDS)) as u32;
+    let mut u = user();
+    loop {
+        match u.types.get(&oid) {
+            Some((n, t)) if n == name && *t == sub => return oid,
+            Some(_) => oid = FIRST_USER + (oid - FIRST_USER + 1) % USER_IDS,
+            None => {
+                u.types.insert(oid, (name.to_string(), sub));
+                return oid;
+            }
+        }
+    }
+}
+
+/// A range made with CREATE TYPE ... AS RANGE, or read from its row: what its name finds in world `scope` (see
+/// `userdefs::scope`) from now on.
+pub(super) fn register(name: &str, sub: Type, scope: Option<(u64, String)>) -> u32 {
+    let oid = id_of(name, sub);
+    let mut u = user();
+    if let Some((uid, world)) = scope {
+        u.named.insert((uid, world, name.to_string()), oid);
+    }
+    u.last.insert(name.to_string(), oid);
     oid
 }
 
@@ -57,7 +121,7 @@ pub(super) fn kind(oid: u32) -> Option<Kind> {
         let sub = Type::from_oid(r.2)?;
         return Some(Kind { sub, canon: matches!(sub, Type::Int | Type::BigInt | Type::Date) });
     }
-    USER.lock().unwrap().iter().find(|x| x.0 == oid).map(|x| Kind { sub: x.2, canon: false })
+    user().types.get(&oid).map(|x| Kind { sub: x.1, canon: false })
 }
 
 pub(super) fn subtype(oid: u32) -> Option<Type> {
@@ -79,7 +143,7 @@ pub(super) fn multi_of(range: u32) -> Option<u32> {
     if let Some(r) = RANGES.iter().find(|r| r.0 == range) {
         return Some(r.3);
     }
-    USER.lock().unwrap().iter().any(|x| x.0 == range).then_some(range + USER_MULTI)
+    user().types.contains_key(&range).then_some(range + USER_MULTI)
 }
 
 /// The range a multirange id is of.
@@ -88,14 +152,14 @@ pub(super) fn of_multi(multi: u32) -> Option<u32> {
         return Some(r.0);
     }
     let range = multi.checked_sub(USER_MULTI)?;
-    USER.lock().unwrap().iter().any(|x| x.0 == range).then_some(range)
+    user().types.contains_key(&range).then_some(range)
 }
 
 pub(super) fn multi_by_name(name: &str) -> Option<u32> {
     if let Some(r) = RANGES.iter().find(|r| multi_name(r.1) == name) {
         return Some(r.3);
     }
-    USER.lock().unwrap().iter().find(|x| multi_name(&x.1) == name).map(|x| x.0 + USER_MULTI)
+    all_named().into_iter().find(|(n, _)| multi_name(n) == name).map(|(_, o)| o + USER_MULTI)
 }
 
 /// The range a multirange constructor's name (`int4multirange`) is of.
@@ -619,7 +683,7 @@ pub(super) fn call(f: Scalar, a: &[Value]) -> Result<Value> {
     })
 }
 
-/// Makes the database's own range types known before a script is read (a restart forgets the registry). One made
+/// Makes the database's own range and base types known before a script is read (a restart forgets the registry). One made
 /// over another that sorts after it by name is made in a later pass. (The composite types one may be over are the
 /// world's own, read in first: see `userdefs::hydrate_composites`.)
 pub(super) fn hydrate() {
@@ -633,21 +697,26 @@ pub(super) fn hydrate() {
                     serde_json::from_str::<serde_json::Value>(&r.1).unwrap_or_default(),
                 )
             })
-            .filter(|(_, j)| j["range"]["subtype"].is_string())
             .collect();
+        // the world's base types first (a range may be over one): a fork reads its parent's rows, not the registry
+        // entries its parent made (see `userdefs::Bases`), so a table of one reads in any world that has its row
+        for (name, j) in &todo {
+            if let Some(repr) = j["base"]["repr"].as_str().and_then(super::Type::from_name) {
+                let _ = super::userdefs::register_base(name, repr, super::userdefs::scope_of(v));
+            }
+        }
+        todo.retain(|(_, j)| j["range"]["subtype"].is_string());
         // (each pass takes what resolves; a pass that takes nothing ends it: what's left is over a type that isn't
         // there)
         while !todo.is_empty() {
             let before = todo.len();
             todo.retain(|(name, j)| {
                 let Some(sub) = j["range"]["subtype"].as_str() else { return false };
-                if by_name(name).is_some() {
-                    return false;
-                }
+                // (made known again even where its name finds one: a merge may have brought another subtype)
                 if let Ok(c) = super::Parser::new(super::lex(&format!("x {sub}")).unwrap_or_default()).column()
                     && let Ok(t) = super::resolve_type(v, c.ty)
                 {
-                    register(name, t);
+                    register(name, t, super::userdefs::scope_of(v));
                     return false;
                 }
                 true

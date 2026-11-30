@@ -2573,6 +2573,48 @@ pub(crate) struct Grant {
     pub cascade: bool,
 }
 
+impl Grant {
+    /// Its security audit entry (see `secaudit`): `grant` or `revoke`, and what on, to or from whom.
+    pub(crate) fn audit(&self) -> (&'static str, String) {
+        let privs = match &self.privs {
+            None => "ALL".to_string(),
+            Some(ps) => ps
+                .iter()
+                .map(|(p, cols)| {
+                    if cols.is_empty() {
+                        p.to_uppercase()
+                    } else {
+                        format!("{} ({})", p.to_uppercase(), cols.join(", "))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let on = match &self.on {
+            On::Rels(names, _) => format!("TABLE {}", names.join(", ")),
+            On::Schemas(names) => format!("SCHEMA {}", names.join(", ")),
+            On::Routines(r, _) => {
+                format!("FUNCTION {}", r.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "))
+            }
+            On::Databases(names) => format!("DATABASE {}", names.join(", ")),
+            On::AllIn(what, schemas) => format!("ALL {what} IN SCHEMA {}", schemas.join(", ")),
+            On::Types(names, _) => format!("TYPE {}", names.join(", ")),
+            On::Foreign(kind, names) => format!("{} {}", kind.noun().to_uppercase(), names.join(", ")),
+            On::LargeObjects(oids) => {
+                format!("LARGE OBJECT {}", oids.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(", "))
+            }
+            On::Tablespaces(names) => format!("TABLESPACE {}", names.join(", ")),
+            On::Defaults(_) => "DEFAULT PRIVILEGES".to_string(),
+        };
+        let who = self.grantees.iter().map(Spec::audit_name).collect::<Vec<_>>().join(", ");
+        let option = if self.option { " (GRANT OPTION)" } else { "" };
+        match self.grant {
+            true => ("grant", format!("{privs} ON {on} TO {who}{option}")),
+            false => ("revoke", format!("{privs} ON {on} FROM {who}{option}")),
+        }
+    }
+}
+
 impl Parser {
     /// After GRANT or REVOKE: privileges ON objects TO | FROM roles, or roles TO | FROM roles.
     pub(super) fn grant(&mut self, grant: bool) -> Result<Stmt> {

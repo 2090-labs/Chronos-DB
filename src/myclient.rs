@@ -406,6 +406,7 @@ impl Client {
                 channel_binding: "disable".into(),
                 connect_timeout: url.connect_timeout,
                 plain_password: false,
+                pinned: None,
             };
             pgclient::tls(&pg_url, tcp)?.0
         } else {

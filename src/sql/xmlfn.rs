@@ -234,9 +234,19 @@ pub fn ident_name(s: &str) -> String {
     out
 }
 
+/// How deep elements may nest: libxml's xmlParserMaxDepth (past it, without XML_PARSE_HUGE, it stops). Every walk
+/// over a tree (serializing, xpath, dropping it) recurses once per level, so this also bounds them.
+const MAX_XML_DEPTH: usize = 256;
+
+/// How deep an XPath expression may nest (parentheses, predicates, function arguments, signs).
+const MAX_XPATH_DEPTH: usize = 1000;
+
 struct P<'a> {
     s: &'a str,
     i: usize,
+    /// the elements open where the parser is, and about where the stack was when it started
+    depth: usize,
+    stack: usize,
     /// the errors libxml reports and reads on after (an entity, an end tag that doesn't match), before the one that
     /// stops it, if any
     errs: Vec<Fault>,
@@ -253,7 +263,18 @@ struct P<'a> {
 
 impl<'a> P<'a> {
     fn new(s: &'a str, ns: bool) -> Self {
-        P { s, i: 0, errs: vec![], warns: vec![], ents: vec![], external: false, doctype: None, ns: ns.then(Vec::new) }
+        P {
+            s,
+            i: 0,
+            depth: 0,
+            stack: super::stack_at(),
+            errs: vec![],
+            warns: vec![],
+            ents: vec![],
+            external: false,
+            doctype: None,
+            ns: ns.then(Vec::new),
+        }
     }
     fn rest(&self) -> &'a str {
         let s: &'a str = self.s;
@@ -350,6 +371,13 @@ impl<'a> P<'a> {
             }
             self.i += 2 + e + 2;
         } else if r.starts_with('<') {
+            // (libxml's limit; the stack's is a second guard, for a thread already deep in it)
+            if self.depth > MAX_XML_DEPTH || super::stack_at().abs_diff(self.stack) > super::MAX_STACK {
+                return Err((
+                    format!("Excessive depth in document: {MAX_XML_DEPTH} use XML_PARSE_HUGE option"),
+                    self.i,
+                ));
+            }
             self.i += 1;
             let Some(name) = self.name() else { return Err(("StartTag: invalid element name".into(), self.i)) };
             let open = self.line();
@@ -365,7 +393,9 @@ impl<'a> P<'a> {
                         out.push(Node::Elem { name, attrs, kids: vec![] });
                     } else {
                         self.i += 1;
+                        self.depth += 1;
                         let kids = self.nodes(Some((&name, open)))?;
+                        self.depth -= 1;
                         out.push(Node::Elem { name, attrs, kids });
                     }
                     if let Some(scopes) = &mut self.ns {
@@ -1113,6 +1143,9 @@ struct X<'a> {
     i: usize,
     /// the namespaces the call registers: each prefix and its URI
     ns: &'a [(String, String)],
+    /// how deep `or` is nested where it reads, and about where the stack was when it started
+    depth: usize,
+    stack: usize,
 }
 
 fn to_str(doc: &Doc, v: &Val) -> String {
@@ -1168,7 +1201,22 @@ impl X<'_> {
         yes
     }
 
+    /// Refused past MAX_XPATH_DEPTH levels, or when the stack it used is past MAX_STACK: each level recurses.
+    fn too_deep(&self, depth: usize) -> Result<(), String> {
+        if depth > MAX_XPATH_DEPTH || super::stack_at().abs_diff(self.stack) > super::MAX_STACK {
+            return Err("XPath expression too complex: it nests too deep".into());
+        }
+        Ok(())
+    }
+
     fn or(&mut self, ctx: &Ref, pos: usize, size: usize) -> Result<Val, String> {
+        self.too_deep(self.depth + 1)?;
+        self.depth += 1;
+        let v = self.or_in(ctx, pos, size);
+        self.depth -= 1;
+        v
+    }
+    fn or_in(&mut self, ctx: &Ref, pos: usize, size: usize) -> Result<Val, String> {
         let mut l = self.and(ctx, pos, size)?;
         while self.word("or") {
             let r = self.and(ctx, pos, size)?;
@@ -1287,13 +1335,21 @@ impl X<'_> {
         }
         Ok(Val::Nodes(self.sorted(all)))
     }
+    /// `-` signs, counted in a loop (not a call each), then what they apply to.
     fn unary(&mut self, ctx: &Ref, pos: usize, size: usize) -> Result<Val, String> {
-        if matches!(self.peek(), Some(Tok::Op(o)) if o == "-") {
+        let mut signs = 0;
+        while matches!(self.peek(), Some(Tok::Op(o)) if o == "-") {
             self.i += 1;
-            let v = self.unary(ctx, pos, size)?;
-            return Ok(Val::Num(-to_num(self.doc, &v)));
+            signs += 1;
+            self.too_deep(self.depth + signs)?;
         }
-        self.path(ctx, pos, size)
+        let v = self.path(ctx, pos, size)?;
+        if signs == 0 {
+            return Ok(v);
+        }
+        // (negating twice is the number itself, NaN and -0 included)
+        let n = to_num(self.doc, &v);
+        Ok(Val::Num(if signs % 2 == 1 { -n } else { n }))
     }
 
     /// Document order, without repeats.
@@ -1792,7 +1848,7 @@ fn eval_path(d: &Doc, path: &str, ns: &[(String, String)]) -> Result<Val, XErr> 
     if toks.is_empty() {
         return Err(XErr::Path("Invalid expression".into()));
     }
-    let mut x = X { doc: d, t: toks, i: 0, ns };
+    let mut x = X { doc: d, t: toks, i: 0, ns, depth: 0, stack: super::stack_at() };
     let v = x
         .or(&Ref::Root, 1, 1)
         .map_err(|e| if e == "Undefined namespace prefix" { XErr::Eval(e) } else { XErr::Path(e) })?;
@@ -1862,7 +1918,8 @@ pub fn table(
                 continue;
             }
             let path = c.path.clone().unwrap_or_else(|| name.clone());
-            let mut cx = X { doc: &d, t: lex(&path).map_err(XErr::Path)?, i: 0, ns };
+            let mut cx =
+                X { doc: &d, t: lex(&path).map_err(XErr::Path)?, i: 0, ns, depth: 0, stack: super::stack_at() };
             let v = cx.or(r, 1, 1).map_err(XErr::Path)?;
             row.push(match v {
                 Val::Nodes(found) if found.is_empty() => None,

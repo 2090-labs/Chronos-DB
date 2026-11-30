@@ -184,6 +184,19 @@ fn sees_all() -> bool {
     !super::acl::agents() && super::roles::current().is_none_or(|w| w.has_privs_of(READ_ALL_STATS))
 }
 
+/// Whether the running statement may see what a connection of role `role` (None: a login that is no
+/// role, the bootstrap superuser) and agent `agent` runs and where from, as Postgres's
+/// pg_stat_activity: a caller that sees all (see `sees_all`), or a role with that role's privileges.
+/// An agent sees its own connections only, never a role's.
+pub(super) fn sees_backend(role: Option<i64>, agent: Option<&str>) -> bool {
+    if super::acl::agents() {
+        let me = super::STOP.with_borrow(|s| s.as_ref().and_then(|s| s.ctx.as_ref()?.caller.agent.clone()));
+        return me.is_some_and(|me| agent == Some(&*me));
+    }
+    let privs = super::roles::current().is_some_and(|w| w.has_privs_of(role.unwrap_or(BOOTSTRAP)));
+    sees_all() || (agent.is_none() && privs)
+}
+
 /// `pg_read_all_stats`.
 const READ_ALL_STATS: i64 = 3375;
 

@@ -610,6 +610,62 @@ pub(super) fn ddl(v: &View, st: &Stmt) -> Result<()> {
     ))
 }
 
+/// A foreign key (CREATE TABLE's, ALTER TABLE ... ADD CONSTRAINT's or ADD COLUMN's) tests whether a value is in the
+/// columns it references: an insert of a guess tells. So where masks apply, one to masked columns is refused, and for
+/// an agent held to a tenant, one to a table held to the tenant (other tenants' keys are there).
+pub(super) fn foreign_keys(v: &View, st: &Stmt) -> Result<()> {
+    let mut fks: Vec<&ConstraintDef> = vec![];
+    match st {
+        Stmt::Create { constraints, cols, .. } => {
+            fks.extend(constraints);
+            fks.extend(cols.iter().flat_map(|c| &c.constraints));
+        }
+        Stmt::Alter { changes, .. } => {
+            for c in changes {
+                match c {
+                    Alter::AddConstraint(c) => fks.push(c),
+                    Alter::AddColumn(col, _) => fks.extend(&col.constraints),
+                    _ => {}
+                }
+            }
+        }
+        _ => return Ok(()),
+    }
+    let tenant = rls::tenant().map(|c| rls::tenant_column(&c));
+    for c in fks {
+        let ConstraintDef::Foreign { table, refcols, .. } = c else { continue };
+        if on() {
+            let masked = of(v, table)?;
+            if !masked.is_empty() {
+                // (no columns named: the primary key's)
+                let refs: Vec<String> = match refcols.is_empty() {
+                    true => load(v, table)?
+                        .map(|t| t.key_cols().iter().map(|&i| t.cols[i].name.clone()).collect())
+                        .unwrap_or_default(),
+                    false => refcols.clone(),
+                };
+                if let Some((m, _)) = masked.iter().find(|(m, _)| refs.contains(m)) {
+                    return refuse(format!(
+                        "column \"{m}\" of table \"{}\" is masked: an agent without 'unmask' may not make a foreign \
+                         key to it (an insert would tell whether a value is there)",
+                        rel_part(table)
+                    ));
+                }
+            }
+        }
+        if let Some(col) = &tenant
+            && matches!(rls::reach(v, table, col)?, Some(rls::Reach::Column | rls::Reach::Through { .. }))
+        {
+            return refuse(format!(
+                "an agent held to a tenant may not make a foreign key to \"{}\": it is held to the tenant, and an \
+                 insert would tell whether another tenant's key is there",
+                rel_part(table)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `search()` over a table with masked columns, whose text index holds their values as they are: refused where
 /// masks apply.
 pub(super) fn search(v: &View, table: &str) -> Result<()> {

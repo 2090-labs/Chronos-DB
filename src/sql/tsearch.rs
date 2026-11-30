@@ -87,7 +87,7 @@ pub fn default_config() -> Config {
 pub fn config(name: &str) -> Result<Config, String> {
     let n = name.trim().to_ascii_lowercase();
     let n = n.trim_start_matches("pg_catalog.").trim_start_matches("public.");
-    if let Some(i) = CONFIGS.lock().unwrap().iter().position(|c| c.name == n) {
+    if let Some(i) = super::unpoisoned(&CONFIGS).iter().position(|c| c.name == n) {
         return Ok(Config::User(i as u16));
     }
     match n {
@@ -143,7 +143,7 @@ static DICTS: std::sync::Mutex<Vec<(String, Dict)>> = std::sync::Mutex::new(vec!
 static CONFIGS: std::sync::Mutex<Vec<UserConfig>> = std::sync::Mutex::new(vec![]);
 
 pub fn register_dict(name: &str, d: Dict) {
-    let mut all = DICTS.lock().unwrap();
+    let mut all = super::unpoisoned(&DICTS);
     match all.iter_mut().find(|(n, _)| n == name) {
         Some(x) => x.1 = d,
         None => all.push((name.to_string(), d)),
@@ -151,7 +151,7 @@ pub fn register_dict(name: &str, d: Dict) {
 }
 
 pub fn register_config(c: UserConfig) {
-    let mut all = CONFIGS.lock().unwrap();
+    let mut all = super::unpoisoned(&CONFIGS);
     match all.iter_mut().find(|x| x.name == c.name) {
         Some(x) => *x = c,
         None => all.push(c),
@@ -159,11 +159,11 @@ pub fn register_config(c: UserConfig) {
 }
 
 pub fn forget_dict(name: &str) {
-    DICTS.lock().unwrap().retain(|(n, _)| n != name);
+    super::unpoisoned(&DICTS).retain(|(n, _)| n != name);
 }
 
 pub fn forget_config(name: &str) {
-    CONFIGS.lock().unwrap().retain(|c| c.name != name);
+    super::unpoisoned(&CONFIGS).retain(|c| c.name != name);
 }
 
 /// The token classes of the default parser, as ts_token_type lists them: alias and description.
@@ -271,7 +271,7 @@ pub fn thesaurus_file(name: &str, sub: &str) -> Result<Vec<(Vec<String>, Vec<Str
 
 /// The dictionary `name` as registered.
 fn dict_named(name: &str) -> Option<Dict> {
-    DICTS.lock().unwrap().iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())
+    super::unpoisoned(&DICTS).iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())
 }
 
 /// A thesaurus among the dictionaries asked for the token at `i` that has a phrase starting there: how many tokens
@@ -327,7 +327,7 @@ pub fn lexize(name: &str, token: &str) -> Result<Lexized, String> {
         }
         _ => {}
     }
-    let all = DICTS.lock().unwrap();
+    let all = super::unpoisoned(&DICTS);
     let Some((_, d)) = all.iter().find(|(n, _)| n == name) else {
         return Err(format!("text search dictionary \"{name}\" does not exist"));
     };
@@ -390,9 +390,7 @@ fn dict_chain(cfg: Config, class: &str) -> Vec<String> {
     match cfg {
         Config::English if WORDS.contains(&class) => vec!["english_stem".into()],
         Config::English | Config::Simple if WORDS.contains(&class) || OTHERS.contains(&class) => vec!["simple".into()],
-        Config::User(i) => CONFIGS
-            .lock()
-            .unwrap()
+        Config::User(i) => super::unpoisoned(&CONFIGS)
             .get(i as usize)
             .and_then(|c| c.maps.iter().find(|(k, _)| k == class).map(|(_, d)| d.clone()))
             .unwrap_or_default(),

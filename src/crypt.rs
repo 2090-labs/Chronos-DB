@@ -91,6 +91,12 @@ impl Crypt {
         self.open_with(data[..NONCE_LEN].try_into().unwrap(), aad, &data[NONCE_LEN..], what)
     }
 
+    /// A key for `context` (a MAC's, say), derived from this one's: whoever lacks the database's key can't
+    /// make it, and it reveals nothing of the key.
+    pub(crate) fn subkey(&self, context: &str) -> [u8; 32] {
+        blake3::derive_key(context, &self.names)
+    }
+
     /// A whole file (a manifest): FILE_MAGIC, then sealed.
     pub fn seal_file(&self, data: &[u8]) -> Vec<u8> {
         let mut out = FILE_MAGIC.to_vec();

@@ -35,6 +35,10 @@ pub struct Url {
     /// wasn't checked (sslmode prefer or require: anyone on the way could have answered), `chronos import
     /// --allow-plaintext-password`; else only SCRAM-SHA-256, which never sends it, may there
     pub plain_password: bool,
+    /// the addresses to connect to, resolved and checked already (Studio's hosted import, see `studio_import`): the
+    /// host name is then never resolved again, so it can't answer differently in between (DNS rebinding), and serves
+    /// only for TLS, as the SNI and the name the certificate is checked against
+    pub pinned: Option<Vec<std::net::SocketAddr>>,
 }
 
 /// How long connecting may take unless the URL's connect_timeout says.
@@ -101,6 +105,7 @@ pub fn parse(url: &str) -> Result<Url, String> {
         channel_binding: "prefer".into(),
         connect_timeout: CONNECT_TIMEOUT,
         plain_password: false,
+        pinned: None,
     };
     if u.host.is_empty() {
         u.host = "localhost".into();
@@ -529,10 +534,20 @@ pub fn connect_tcp(addr: &str, secs: u64) -> io::Result<TcpStream> {
     if secs == 0 {
         return TcpStream::connect(addr);
     }
+    let addrs: Vec<_> = addr.to_socket_addrs()?.collect();
+    connect_addrs(&addrs, secs)
+}
+
+/// A TCP connection to the first of `addrs` that takes it, at most `secs` seconds each (as `connect_tcp`), with
+/// no name resolved.
+pub fn connect_addrs(addrs: &[std::net::SocketAddr], secs: u64) -> io::Result<TcpStream> {
+    if secs == 0 {
+        return TcpStream::connect(addrs);
+    }
     let wait = std::time::Duration::from_secs(secs.max(2));
     let mut last = io::Error::other("the host name resolves to no address");
-    for a in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&a, wait) {
+    for a in addrs {
+        match TcpStream::connect_timeout(a, wait) {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
@@ -549,7 +564,14 @@ impl Client {
     pub fn connect_as(url: &Url, app: &str) -> io::Result<Client> {
         let addr = format!("{}:{}", url.host, url.port);
         let start = std::time::Instant::now();
-        let mut tcp = connect_tcp(&addr, url.connect_timeout).map_err(|e| err(format!("connecting to {addr}: {e}")))?;
+        let mut tcp = match &url.pinned {
+            // (only the addresses checked: the name isn't looked up again)
+            Some(at) => connect_addrs(at, url.connect_timeout).map_err(|e| {
+                let at: Vec<String> = at.iter().map(ToString::to_string).collect();
+                err(format!("connecting to {addr} at {}: {e}", at.join(", ")))
+            }),
+            None => connect_tcp(&addr, url.connect_timeout).map_err(|e| err(format!("connecting to {addr}: {e}"))),
+        }?;
         tcp.set_nodelay(true)?;
         // a server that stops answering (or never does) doesn't hold the import for ever
         tcp.set_read_timeout(Some(READ_TIMEOUT))?;
@@ -1083,6 +1105,26 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(5), "{mode}: {:?}", t.elapsed());
         }
         silent.join().unwrap();
+    }
+
+    /// A URL with pinned addresses connects to exactly those, never resolving its host name: a name that resolves to
+    /// nothing, pinned to a closed local port, fails as a refused connection to that address, not a lookup.
+    #[test]
+    fn pinned_addresses_are_not_resolved_again() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        for secs in [0, 2] {
+            let mut url =
+                parse(&format!("postgres://u@unresolvable.invalid:5432/d?sslmode=disable&connect_timeout={secs}"))
+                    .unwrap();
+            url.pinned = Some(vec![closed]);
+            let e = match Client::connect(&url) {
+                Ok(_) => panic!("connected to a closed port"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains(&closed.to_string()), "{e}");
+            assert!(e.to_lowercase().contains("refused"), "{e}");
+            assert!(!e.contains("lookup") && !e.contains("resolve"), "{e}");
+        }
     }
 
     #[test]

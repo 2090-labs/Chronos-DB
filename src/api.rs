@@ -140,6 +140,17 @@ fn admit(db: &Db, auth: &crate::Auth, req: &http::Request) -> Result<Who, Fail> 
         return Err(fail(413, format!("{} takes no body (at most {} KB)", req.path, MAX_UNAUTH_BODY >> 10)));
     }
     if req.path == "/v1/health" {
+        // (proves nobody, unless it brings the server's or the admin token, or the server has none and listens only
+        // locally: else the connection stays one of its address's unknown ones, and closes after the reply)
+        let bearer = req.header("Authorization").and_then(|v| v.strip_prefix("Bearer "));
+        let proved = token.is_none()
+            || bearer.is_some_and(|b| {
+                token.is_some_and(|t| crate::same_secret(b, t))
+                    || auth.admin.as_deref().is_some_and(|a| crate::same_secret(b, a))
+            });
+        if !proved {
+            http::anonymous();
+        }
         return Ok((None, false));
     }
     // (from the header, before the body is read)
@@ -557,6 +568,10 @@ pub fn mask_conflicts(db: &Db, agent: Option<&str>, a: &Value, body: &mut Value)
 /// SQL applies the policies instead.
 /// `agent` None: a session that reads masked columns masked with no agent acting (see `sql::masks_refuse`).
 pub fn row_security(db: &Db, agent: Option<&str>, op: &str, a: &Value) -> Result<(), Fail> {
+    // the privileges the same SQL would need, first: they hold whether or not any table has row security
+    if let Some(agent) = agent {
+        grants(db, agent, op, a)?;
+    }
     if !sql::row_security_possible(db) {
         return Ok(());
     }
@@ -610,6 +625,38 @@ pub fn row_security(db: &Db, agent: Option<&str>, op: &str, a: &Value) -> Result
     Ok(())
 }
 
+/// The table and column privileges an agent's row op (get, find, put, delete, batch) needs, as the same SQL statement
+/// would need them of the role of its name (see `sql::grants_refuse`): 403 (42501) without them.
+fn grants(db: &Db, agent: &str, op: &str, a: &Value) -> Result<(), Fail> {
+    let s = |k: &str| a.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let branch = s("branch").unwrap_or(chronos::MAIN);
+    let fields = |r: Option<&Value>| -> Vec<String> {
+        r.and_then(Value::as_object).map(|o| o.keys().cloned().collect()).unwrap_or_default()
+    };
+    let mut asks: Vec<(&str, String, Vec<String>)> = vec![];
+    match op {
+        "get" | "find" | "delete" => asks.extend(s("table").map(|t| (op, t.to_string(), vec![]))),
+        "put" => asks.extend(s("table").map(|t| ("put", t.to_string(), fields(a.get("record"))))),
+        "batch" => {
+            for r in a.get("rows").and_then(Value::as_array).into_iter().flatten() {
+                let Some(t) = r.get("table").and_then(Value::as_str) else { continue };
+                match r.get("record") {
+                    None | Some(Value::Null) => asks.push(("delete", t.to_string(), vec![])),
+                    rec => asks.push(("put", t.to_string(), fields(rec))),
+                }
+            }
+        }
+        _ => return Ok(()),
+    }
+    for (op, t, cols) in asks {
+        if let Err(e) = sql::grants_refuse(db, agent, branch, op, &t, &cols) {
+            let status = if e.code == "42501" { 403 } else { 400 };
+            return Err(Fail(status, json!({ "message": e.message, "code": e.code })));
+        }
+    }
+    Ok(())
+}
+
 /// The `sql` op: one result per statement. With `agent`, it runs as that agent.
 fn run_sql(db: &Db, a: &Value, agent: Option<&str>) -> Result<Value, Fail> {
     let branch = a.get("branch").and_then(Value::as_str).unwrap_or(chronos::MAIN);
@@ -618,25 +665,41 @@ fn run_sql(db: &Db, a: &Value, agent: Option<&str>) -> Result<Value, Fail> {
     session.0.agent = agent.map(String::from);
     session.0.remote = true; // a client of the server: main's protection stays on for it
     session.0.client = Some(agent.unwrap_or("http").to_string()); // its reads are recorded (see `chronos::Read`)
+    // `"confined": true`: its own world only (no merge, switch or statement on other worlds, roles, agents or
+    // settings), for a caller that relays SQL it did not write (a gateway's run). Only ever narrows what it may do.
+    session.0.confined = a.get("confined").and_then(Value::as_bool).unwrap_or(false);
     sql_in(db, a, session)
 }
 
 /// The `sql` op as role `role` (a Studio signed in with it): its statements run with the role's
 /// privileges, as over the Postgres port (GRANTs, row-level security, what SET ROLE may become),
 /// and it needs CONNECT on the world, as a connection to it does.
-pub fn run_sql_as_role(db: &Db, a: &Value, role: &str) -> Result<Value, Fail> {
+/// `oid` is the role's when it signed in: a name that is no longer that role (dropped, or dropped and made again) is
+/// refused (401), never logged in as what the name is now (no role at all: the bootstrap superuser).
+pub fn run_sql_as_role(db: &Db, a: &Value, role: &str, oid: i64) -> Result<Value, Fail> {
     private_worlds(db, a)?;
     let branch = a.get("branch").and_then(Value::as_str).unwrap_or(chronos::MAIN);
     let mut session = crate::Closing(sql::Session::new(branch), db);
     session.0.remote = true; // signed in over the network
     session.0.user = Some(role.to_string()); // current_user, session_user
     session.0.client = Some(role.to_string());
-    session.0.log_in(db, role).and_then(|()| session.0.may_connect(db)).map_err(sql_fail)?;
+    log_in_as(db, &mut session.0, role, oid)?;
+    session.0.may_connect(db).map_err(sql_fail)?;
     sql_in(db, a, session)
 }
 
+/// `session` logged in as role `role`, which must still be the role with oid `oid`: 401 (28000) if it isn't.
+pub fn log_in_as(db: &Db, session: &mut sql::Session, role: &str, oid: i64) -> Result<(), Fail> {
+    session.log_in(db, role).map_err(sql_fail)?;
+    if session.login_role() != Some(oid) {
+        let message = format!("role \"{role}\" is no longer the role that signed in: sign in again");
+        return Err(Fail(401, json!({ "message": message, "code": "28000" })));
+    }
+    Ok(())
+}
+
 /// A SQL error as the `sql` op replies with it.
-fn sql_fail(e: sql::SqlError) -> Fail {
+pub fn sql_fail(e: sql::SqlError) -> Fail {
     let status = match e.code {
         "42501" => 403,
         "53400" | "53300" => 429,
@@ -1057,6 +1120,13 @@ fn call_op(db: &Db, op: &str, a: &Value) -> Result<Value, Fail> {
             Ok(json!({ "since": (out.since > 0).then_some(out.since), "outcomes": rows }))
         }
         "backup" => {
+            // a path on the server's machine: refused where SQL's BACKUP is (`serve --studio-api`, see NO_SERVER_PATHS)
+            if sql::NO_SERVER_PATHS.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(fail(
+                    403,
+                    "backup names a path on the server's machine, which --studio-api refuses: run chronos <folder> backup <dir>",
+                ));
+            }
             let b = db.backup(need("to")?).map_err(Error::from)?;
             Ok(json!({ "files": b.files, "bytes": b.bytes }))
         }

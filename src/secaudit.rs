@@ -19,7 +19,28 @@
 //! An in-memory database (no folder) keeps the newest `MAX` events in a ring, as before. Every
 //! event is also written to the structured log (see `obs`), for shipping elsewhere. Passwords and
 //! tokens are never recorded.
-//! ponytail: no hash chain over the lines (the merge ledger, `ledger`, is the model for one).
+//!
+//! The lines are chained: each new one carries `prev`, a hash of the line stored before it (keyed with a key
+//! derived from the database's key when encrypted, so only a holder of the key can forge one; plain BLAKE3
+//! otherwise, which finds careless edits only). `verify` walks the chain: a line removed, changed or moved
+//! breaks it. Lines written before the chain (no `prev`) verify as an unchained prefix. The oldest month
+//! kept starts the chain (older ones are pruned).
+//!
+//! The chain's head is kept apart from the months, in `audit/head` (sealed with the database's key when
+//! encrypted): the oldest month kept, and the newest line synced (its month, its number there and its link).
+//! It is rewritten, durably, after each privileged action's line is synced, and when pruning moves the oldest
+//! month on. `verify` checks the files reach it: lines after it are fine (logins written since, not yet synced),
+//! but fewer lines, another line in its place, or its oldest month gone is tampering. Lines written with a head
+//! carry `anchored`, so a head deleted from such a trail is found too; a trail with no head and no such line
+//! (an older Chronos's) verifies as before. At open, a trail that doesn't reach its head is reported in the log
+//! (as an ERROR) and anchored anew from what's there.
+//! ponytail: the head is in the folder, so whoever puts back an older folder (months and head together) isn't
+//! found here (`--anchor` finds a rolled-back folder); unencrypted, whoever can write the folder can rewrite the
+//! head as they can the lines.
+//!
+//! With `audit_required` on (off by default), a privileged action that goes through `Core::audited` is
+//! written before it runs, and refused when its line can't be written; one that then fails gets a second
+//! line, `failed`. Off, the line is written after the action, and a write that fails is logged only.
 
 use crate::crypt::Crypt;
 use std::collections::VecDeque;
@@ -37,6 +58,22 @@ pub const DEFAULT_RETENTION_MS: u64 = 365 * 86_400_000;
 /// What a sealed line is bound to, so a line can't be passed off as another file's.
 const AAD: &[u8] = b"chronos security audit";
 
+/// What the chain's key is derived for, from the database's key (see `Crypt::subkey`).
+const CHAIN: &str = "chronos 2026-11 security audit chain";
+
+/// The file in `audit` that keeps the chain's head (see the module docs).
+const HEAD: &str = "head";
+
+/// The chain's head: the oldest month kept, and the newest line synced: its month (empty: no line yet), its number
+/// in that month's file (from 1, as `str::lines` counts) and its link.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Head {
+    first: String,
+    month: String,
+    line: usize,
+    link: String,
+}
+
 /// One action: when, who did it (empty is the database's own user; for a login, the name it gave), what, on what,
 /// from which client address (empty: not over the network, or not known) and how it ended (`ok`, or `refused`).
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +88,10 @@ pub struct Event {
 
 impl Event {
     fn json(&self) -> String {
+        self.value().to_string()
+    }
+
+    fn value(&self) -> serde_json::Value {
         serde_json::json!({
             "at": self.at,
             "actor": self.actor,
@@ -59,7 +100,6 @@ impl Event {
             "addr": self.addr,
             "outcome": self.outcome,
         })
-        .to_string()
     }
 
     fn parse(line: &str) -> Option<Event> {
@@ -87,6 +127,24 @@ struct Sink {
     retention_ms: u64,
     /// a login was written since the last sync
     unsynced: bool,
+    /// the chain's key (None: plain BLAKE3, an unencrypted database)
+    key: Option<[u8; 32]>,
+    /// the link to the line stored last (None: no line yet)
+    last: Option<String>,
+    /// lines in the open month's file
+    lines: usize,
+    /// the head as last written to `audit/head`
+    head: Head,
+}
+
+/// What `verify` found: lines read, lines that carry a link, lines that can't be read (the tail of one being
+/// written when the process stopped, or one changed), and the breaks in the chain (none: it holds).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Verified {
+    pub lines: usize,
+    pub chained: usize,
+    pub unreadable: usize,
+    pub problems: Vec<String>,
 }
 
 /// The trail (see the module docs).
@@ -102,8 +160,32 @@ impl Log {
     pub(crate) fn open(&self, dir: &Path, crypt: Option<Arc<Crypt>>, retention_ms: u64) -> io::Result<()> {
         let dir = dir.join("audit");
         crate::disk::private_dir_all(&dir)?;
-        let sink = Sink { dir, crypt, open: None, retention_ms, unsynced: false };
-        prune(&sink.dir, crate::disk::now_ms(), sink.retention_ms);
+        let key = crypt.as_ref().map(|c| c.subkey(CHAIN));
+        // the files must reach the head left last time (checked before pruning, which may take its oldest month):
+        // a trail that doesn't was cut while the database was down
+        let c = crypt.as_deref();
+        let found = match read_head(&dir, c) {
+            Ok(Some(h)) => check_head(&dir, key.as_ref(), &h),
+            Ok(None) => match head_now(&dir, key.as_ref(), c) {
+                Ok((_, true)) => vec!["its head (audit/head) is missing: deleted?".to_string()],
+                _ => vec![], // (an older Chronos's trail, or a new one)
+            },
+            Err(e) => vec![format!("its head (audit/head) can't be read: {e}")],
+        };
+        if !found.is_empty() {
+            let why = format!("the security audit was cut or changed: {}; anchored anew", found.join("; "));
+            crate::obs::log_line("ERROR", "security", &[("error", why.into())]);
+        }
+        prune(&dir, crate::disk::now_ms(), retention_ms);
+        // (a month that can't be read doesn't stop the database: the chain then restarts, which `verify` says)
+        let head = head_now(&dir, key.as_ref(), c).map(|(h, _)| h).unwrap_or_default();
+        if let Err(e) = write_head(&dir, c, &head) {
+            // (nor a head that can't be written: the next privileged action's line tries again)
+            let why = format!("the security audit's head can't be written: {e}");
+            crate::obs::log_line("ERROR", "security", &[("error", why.into())]);
+        }
+        let last = Some(head.link.clone()).filter(|l| !l.is_empty());
+        let sink = Sink { dir, crypt, open: None, retention_ms, unsynced: false, key, last, lines: 0, head };
         *self.sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(sink);
         Ok(())
     }
@@ -112,13 +194,37 @@ impl Log {
     pub(crate) fn set_retention(&self, ms: u64) {
         if let Some(s) = self.sink.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             s.retention_ms = ms;
-            prune(&s.dir, crate::disk::now_ms(), ms);
+            // the head's oldest month moves on with the pruning, so it isn't taken for months cut
+            if prune(&s.dir, crate::disk::now_ms(), ms)
+                && let Err(e) = s.reanchor()
+            {
+                let why = format!("the security audit's head can't be written: {e}");
+                crate::obs::log_line("ERROR", "security", &[("error", why.into())]);
+            }
         }
     }
 
     /// Records one privileged action by `actor` (empty is the database's own user), synced to disk before it returns.
     pub fn record(&self, actor: &str, action: &str, target: &str) {
-        self.add(Event::now(actor, action, target, "", "ok"), true);
+        let _ = self.add(Event::now(actor, action, target, "", "ok"), true);
+    }
+
+    /// As `record`, with its outcome (`ok`, `failed`), saying whether its line reached the file (an in-memory
+    /// trail's always does).
+    pub(crate) fn try_record(&self, actor: &str, action: &str, target: &str, outcome: &str) -> io::Result<()> {
+        self.add(Event::now(actor, action, target, "", outcome), true)
+    }
+
+    /// Checks the chain over the trail's lines (see the module docs). An in-memory trail has none.
+    pub fn verify(&self) -> io::Result<Verified> {
+        let sink = self.sink.lock().unwrap_or_else(|p| p.into_inner());
+        match sink.as_ref() {
+            Some(s) => verify_dir(&s.dir, s.crypt.as_deref()),
+            None => {
+                let lines = self.ring.lock().unwrap_or_else(|p| p.into_inner()).len();
+                Ok(Verified { lines, ..Verified::default() })
+            }
+        }
     }
 
     /// Records a login or a token's use: by the name it gave (`actor`), how (`target`, like `postgres scram`), from
@@ -127,10 +233,10 @@ impl Log {
         let addr = addr.map(|a| a.to_string()).unwrap_or_default();
         let outcome = if ok { "ok" } else { "refused" };
         let action = if ok { "login" } else { "login failed" };
-        self.add(Event::now(actor, action, target, &addr, outcome), false);
+        let _ = self.add(Event::now(actor, action, target, &addr, outcome), false);
     }
 
-    fn add(&self, event: Event, sync: bool) {
+    fn add(&self, event: Event, sync: bool) -> io::Result<()> {
         let who = if event.actor.is_empty() { "owner" } else { event.actor.as_str() };
         crate::obs::log_line(
             "INFO",
@@ -147,13 +253,16 @@ impl Log {
         match sink.as_mut() {
             Some(s) => {
                 if let Err(e) = s.append(&event, sync) {
-                    // the action has happened: it isn't undone for want of its line, but the operator hears of it
+                    // (unless audit_required refuses it, the action goes ahead without its line: the operator
+                    // hears of it)
                     crate::obs::log_line(
                         "ERROR",
                         "security",
                         &[("error", format!("the security audit file can't be written: {e}").into())],
                     );
+                    return Err(e);
                 }
+                Ok(())
             }
             None => {
                 let mut q = self.ring.lock().unwrap_or_else(|p| p.into_inner());
@@ -161,6 +270,7 @@ impl Log {
                     q.pop_front();
                 }
                 q.push_back(event);
+                Ok(())
             }
         }
     }
@@ -192,7 +302,7 @@ impl Event {
 }
 
 impl Sink {
-    fn append(&mut self, e: &Event, sync: bool) -> io::Result<()> {
+    fn append(&mut self, e: &Event, mut sync: bool) -> io::Result<()> {
         let month = month_of(e.at);
         if self.open.as_ref().is_none_or(|(m, _)| *m != month) {
             if let Some((_, f)) = self.open.take() {
@@ -202,27 +312,242 @@ impl Sink {
             }
             let path = self.dir.join(format!("{month}.jsonl"));
             let fresh = !path.exists();
-            let f = append_private(&path)?;
+            let mut f = append_private(&path)?;
+            // a line cut short (a crash, a full disk) ends where the next begins: it is closed first
+            if !fresh && ends_torn(&path)? {
+                f.write_all(b"\n")?;
+            }
+            self.lines = match fresh {
+                true => 0,
+                false => String::from_utf8_lossy(&fs::read(&path)?).lines().count(),
+            };
             if fresh {
                 crate::disk::sync_dir(&self.dir)?;
-                prune(&self.dir, e.at, self.retention_ms);
+                // (months pruned: this line is synced and anchored, so the head's oldest month moves on now)
+                sync |= prune(&self.dir, e.at, self.retention_ms);
             }
             self.open = Some((month, f));
         }
+        // linked to the line stored before it (a new trail's first line: an empty link), and marked as written
+        // with a head (see the module docs)
+        let mut v = e.value();
+        v["prev"] = self.last.clone().unwrap_or_default().into();
+        v["anchored"] = true.into();
         let line = match &self.crypt {
-            Some(c) => format!("enc:{}\n", to_hex(&c.seal(AAD, e.json().as_bytes()))),
-            None => format!("{}\n", e.json()),
+            Some(c) => format!("enc:{}", to_hex(&c.seal(AAD, v.to_string().as_bytes()))),
+            None => v.to_string(),
         };
-        let (_, f) = self.open.as_mut().unwrap();
-        f.write_all(line.as_bytes())?;
-        if sync {
-            f.sync_data()?;
-            self.unsynced = false;
-        } else {
-            self.unsynced = true;
+        let (month, f) = self.open.as_mut().unwrap();
+        if let Err(e) = f.write_all(format!("{line}\n").as_bytes()) {
+            self.open = None; // (reopened, and its tail closed, at the next line)
+            return Err(e);
         }
-        Ok(())
+        self.lines += 1;
+        let mine = link(self.key.as_ref(), &line);
+        self.last = Some(mine.clone());
+        if !sync {
+            self.unsynced = true;
+            return Ok(());
+        }
+        f.sync_data()?;
+        self.unsynced = false;
+        // synced: the head moves on to it
+        self.head = Head { first: oldest(&self.dir), month: month.clone(), line: self.lines, link: mine };
+        write_head(&self.dir, self.crypt.as_deref(), &self.head)
     }
+
+    /// Rewrites the head after pruning: its oldest month is the oldest left, and if the month of its newest line
+    /// went too, its newest line is the newest left (synced first).
+    fn reanchor(&mut self) -> io::Result<()> {
+        if !self.head.month.is_empty() && !self.dir.join(format!("{}.jsonl", self.head.month)).exists() {
+            if let Some((_, f)) = &self.open
+                && self.unsynced
+            {
+                f.sync_data()?;
+                self.unsynced = false;
+            }
+            self.head = head_now(&self.dir, self.key.as_ref(), self.crypt.as_deref())?.0;
+        }
+        self.head.first = oldest(&self.dir);
+        write_head(&self.dir, self.crypt.as_deref(), &self.head)
+    }
+}
+
+/// The oldest month kept in `dir` (empty: none).
+fn oldest(dir: &Path) -> String {
+    months(dir).into_iter().next().map(|(m, _)| m).unwrap_or_default()
+}
+
+/// The head as the files in `dir` are now (at their newest line), and whether that line was written with a head.
+fn head_now(dir: &Path, key: Option<&[u8; 32]>, crypt: Option<&Crypt>) -> io::Result<(Head, bool)> {
+    let first = oldest(dir);
+    for (month, path) in months(dir).into_iter().rev() {
+        let text = match fs::read(&path) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if let Some((n, l)) = text.lines().enumerate().filter(|(_, l)| !l.is_empty()).last() {
+            let marked = line_value(l, crypt).is_some_and(|v| v.get("anchored").is_some());
+            return Ok((Head { first, month, line: n + 1, link: link(key, l) }, marked));
+        }
+    }
+    Ok((Head { first, ..Head::default() }, false))
+}
+
+/// The head kept in `dir`; None if there is none (a trail an older Chronos wrote).
+fn read_head(dir: &Path, crypt: Option<&Crypt>) -> io::Result<Option<Head>> {
+    let bytes = match fs::read(dir.join(HEAD)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let plain = crate::crypt::open_file(crypt, bytes, "the security audit's head")?;
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "the security audit's head is corrupt");
+    let v: serde_json::Value = serde_json::from_slice(&plain).map_err(|_| bad())?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from).ok_or_else(bad);
+    let line = v.get("line").and_then(|x| x.as_u64()).ok_or_else(bad)? as usize;
+    Ok(Some(Head { first: s("first")?, month: s("month")?, line, link: s("link")? }))
+}
+
+/// Writes the head to `dir`, durably (sealed when the trail is encrypted).
+fn write_head(dir: &Path, crypt: Option<&Crypt>, h: &Head) -> io::Result<()> {
+    let plain = serde_json::json!({ "first": h.first, "month": h.month, "line": h.line, "link": h.link })
+        .to_string()
+        .into_bytes();
+    let bytes = match crypt {
+        Some(c) => c.seal_file(&plain),
+        None => plain,
+    };
+    crate::disk::write_file(&dir.join(HEAD), &bytes)
+}
+
+/// Whether the files in `dir` reach head `h` (see the module docs): what doesn't, one problem each.
+fn check_head(dir: &Path, key: Option<&[u8; 32]>, h: &Head) -> Vec<String> {
+    let mut out = vec![];
+    if !h.first.is_empty() && !dir.join(format!("{}.jsonl", h.first)).exists() {
+        out.push(format!("month {} is gone, though its head keeps it (deleted, not pruned)", h.first));
+    }
+    if h.month.is_empty() {
+        return out;
+    }
+    let text = match fs::read(dir.join(format!("{}.jsonl", h.month))) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(_) => {
+            out.push(format!("month {}, which holds the newest line its head records, is gone", h.month));
+            return out;
+        }
+    };
+    match text.lines().nth(h.line.saturating_sub(1)) {
+        None => out.push(format!(
+            "{} has {} lines, its head records {}: lines were cut from its end",
+            h.month,
+            text.lines().count(),
+            h.line
+        )),
+        Some(l) if link(key, l) != h.link => {
+            out.push(format!("line {} of {}: not the line its head records (changed or replaced)", h.line, h.month))
+        }
+        Some(_) => {}
+    }
+    out
+}
+
+/// A stored line's JSON, opened with `crypt` when sealed; None if it can't be read.
+fn line_value(line: &str, crypt: Option<&Crypt>) -> Option<serde_json::Value> {
+    match (line.strip_prefix("enc:"), crypt) {
+        (Some(hex), Some(c)) => from_hex(hex)
+            .and_then(|b| c.open(AAD, &b, "a security audit line").ok())
+            .and_then(|p| serde_json::from_slice(&p).ok()),
+        (None, _) => serde_json::from_str(line).ok(),
+        (Some(_), None) => None,
+    }
+}
+
+/// Whether the file's last line has no newline (a write cut short).
+fn ends_torn(path: &Path) -> io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    if f.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(-1))?;
+    let mut b = [0];
+    f.read_exact(&mut b)?;
+    Ok(b[0] != b'\n')
+}
+
+/// A line's link: what the line stored after it carries as `prev`. Keyed with the chain's key when the trail is
+/// encrypted (see the module docs).
+fn link(key: Option<&[u8; 32]>, line: &str) -> String {
+    let h = match key {
+        Some(k) => blake3::keyed_hash(k, line.as_bytes()),
+        None => blake3::hash(line.as_bytes()),
+    };
+    h.to_hex().to_string()
+}
+
+/// Walks the chain over the trail kept in `dir`, oldest line first (see the module docs and `Verified`).
+pub(crate) fn verify_dir(dir: &Path, crypt: Option<&Crypt>) -> io::Result<Verified> {
+    let key = crypt.map(|c| c.subkey(CHAIN));
+    let mut out = Verified::default();
+    // the link to the line before (None: the oldest line kept), and the one before that when the line before
+    // couldn't be read (a line cut short: the next was linked past it)
+    let (mut before, mut past): (Option<String>, Option<String>) = (None, None);
+    let (mut begun, mut marked) = (false, false);
+    for (month, path) in months(dir) {
+        let text = match fs::read(&path) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
+            out.lines += 1;
+            let at = format!("line {} of {month}", n + 1);
+            let value = line_value(line, crypt);
+            let mine = link(key.as_ref(), line);
+            let Some(v) = value.filter(|v| v.get("at").is_some_and(|a| a.is_u64())) else {
+                out.unreadable += 1;
+                past = past.or(before.take());
+                before = Some(mine);
+                continue;
+            };
+            marked |= v.get("anchored").is_some();
+            match v.get("prev").and_then(|p| p.as_str()) {
+                Some(prev) => {
+                    out.chained += 1;
+                    begun = true;
+                    let fits = |l: &Option<String>| l.as_deref() == Some(prev);
+                    if before.is_some() && !fits(&before) && !fits(&past) {
+                        out.problems.push(format!(
+                            "{at}: its link doesn't match the line before it (a line was removed, changed or moved)"
+                        ));
+                    }
+                }
+                None if begun => out.problems.push(format!("{at}: a line without a link after the chain began")),
+                None => {}
+            }
+            if crypt.is_some() && begun && !line.starts_with("enc:") {
+                out.problems.push(format!("{at}: a line in the clear in an encrypted trail"));
+            }
+            before = Some(mine);
+            past = None;
+        }
+    }
+    // the files must reach the head (see the module docs)
+    match read_head(dir, crypt) {
+        Ok(Some(h)) => out.problems.extend(check_head(dir, key.as_ref(), &h)),
+        Ok(None) if marked => out.problems.push("its head (audit/head) is missing: deleted?".into()),
+        Ok(None) => {} // (an older Chronos's trail: as before)
+        Err(e) => out.problems.push(format!("its head (audit/head) can't be read: {e}")),
+    }
+    Ok(out)
+}
+
+/// `verify` for the folder `dir`, read from its files only (as `export`); an encrypted folder needs its `key`.
+pub fn verify(dir: &Path, key: Option<&[u8; 32]>) -> io::Result<Verified> {
+    let crypt = crate::crypt::setup(dir, key, false)?;
+    verify_dir(&dir.join("audit"), crypt.as_ref())
 }
 
 fn append_private(path: &Path) -> io::Result<File> {
@@ -230,17 +555,19 @@ fn append_private(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
 }
 
-/// Removes the months' files of `dir` that end before `now - retention_ms` (0 keeps every month).
-fn prune(dir: &Path, now: u64, retention_ms: u64) {
+/// Removes the months' files of `dir` that end before `now - retention_ms` (0 keeps every month); whether any went.
+fn prune(dir: &Path, now: u64, retention_ms: u64) -> bool {
     if retention_ms == 0 {
-        return;
+        return false;
     }
     let cutoff = now.saturating_sub(retention_ms);
+    let mut gone = false;
     for (month, path) in months(dir) {
         if month_end(&month).is_some_and(|end| end <= cutoff) {
-            let _ = fs::remove_file(path);
+            gone |= fs::remove_file(path).is_ok();
         }
     }
+    gone
 }
 
 /// The months' files in `dir`, oldest first.

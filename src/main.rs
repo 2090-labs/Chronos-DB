@@ -224,9 +224,29 @@ fn main() {
     let tls_client_cert = flag(&["--tls-client-cert"])
         .or_else(|| std::env::var("CHRONOS_TLS_CLIENT_CERT").ok())
         .filter(|t| !t.is_empty());
-    let token = flag(&["--token"]).or_else(|| std::env::var("CHRONOS_TOKEN").ok()).filter(|t| !t.is_empty());
-    let admin =
-        flag(&["--admin-token"]).or_else(|| std::env::var("CHRONOS_ADMIN_TOKEN").ok()).filter(|t| !t.is_empty());
+    let (token_flag, admin_flag) = (flag(&["--token"]), flag(&["--admin-token"]));
+    for (given, name, var) in
+        [(&token_flag, "--token", "CHRONOS_TOKEN"), (&admin_flag, "--admin-token", "CHRONOS_ADMIN_TOKEN")]
+    {
+        if given.is_some() {
+            eprintln!(
+                "chronos: warning: {name} on the command line can be read by other users in the process list; set {var} instead"
+            );
+        }
+    }
+    let token = token_flag.or_else(|| std::env::var("CHRONOS_TOKEN").ok()).filter(|t| !t.is_empty());
+    let admin = admin_flag.or_else(|| std::env::var("CHRONOS_ADMIN_TOKEN").ok()).filter(|t| !t.is_empty());
+    // the secrets leave the environment once read, so no child process (eval's commands, say) inherits them; the
+    // source's URL is kept in the process instead (see `attach::keep_source_text`)
+    if let Ok(u) = std::env::var("CHRONOS_SOURCE_URL") {
+        chronos::attach::keep_source_text(u);
+    }
+    // SAFETY: no other thread runs yet, so none reads the environment while it changes
+    unsafe {
+        for var in ["CHRONOS_TOKEN", "CHRONOS_ADMIN_TOKEN", "CHRONOS_SOURCE_URL"] {
+            std::env::remove_var(var);
+        }
+    }
     let anchor = flag(&["--anchor"]).or_else(|| std::env::var("CHRONOS_ANCHOR").ok()).filter(|a| !a.is_empty());
     let safe = args.iter().position(|a| a == "--safe").map(|i| args.remove(i)).is_some();
     let follow = args.iter().position(|a| a == "--follow").map(|i| args.remove(i)).is_some();
@@ -1370,15 +1390,36 @@ fn wait_for(set: libc::sigset_t) {
 
 /// The database key, from CHRONOS_KEY (64 hex digits) or the file CHRONOS_KEY_FILE names: never a
 /// command-line flag, which other users could read in the process list.
+/// Read once, at start: CHRONOS_KEY then leaves the environment (no child process inherits it), and the hex read
+/// is wiped.
 fn db_key() -> std::io::Result<Option<[u8; 32]>> {
-    let hex = match (std::env::var("CHRONOS_KEY").ok(), std::env::var("CHRONOS_KEY_FILE").ok()) {
+    let from_env = std::env::var("CHRONOS_KEY").ok();
+    // SAFETY: called at start, before any other thread runs, so none reads the environment while it changes
+    unsafe { std::env::remove_var("CHRONOS_KEY") };
+    let mut hex = match (from_env, std::env::var("CHRONOS_KEY_FILE").ok()) {
         (Some(k), _) if !k.is_empty() => k,
         (_, Some(f)) if !f.is_empty() => {
+            // as CHRONOS_SOURCE_FILE: a key others can read is no secret
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&f)
+                .map_err(|e| std::io::Error::other(format!("CHRONOS_KEY_FILE {f}: {e}")))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(std::io::Error::other(format!(
+                    "CHRONOS_KEY_FILE {f} can be read by others (mode {:o}): chmod 600 it, as it holds the key",
+                    mode & 0o777
+                )));
+            }
             std::fs::read_to_string(&f).map_err(|e| std::io::Error::other(format!("CHRONOS_KEY_FILE {f}: {e}")))?
         }
         _ => return Ok(None),
     };
-    chronos::crypt::parse_key(&hex).map(Some)
+    let key = chronos::crypt::parse_key(&hex).map(Some);
+    // SAFETY: zero bytes are valid UTF-8
+    unsafe { hex.as_mut_vec().fill(0) };
+    std::hint::black_box(&hex);
+    key
 }
 
 fn usage() -> ! {
@@ -1880,8 +1921,20 @@ impl Shell {
         params: &[chronos::sql::Value],
         agent: Option<&str>,
     ) -> Result<String, String> {
+        self.sql_in(q, params, agent, false)
+    }
+
+    /// `sql_as`, `confined` to its own world if so (see `api::run_sql`'s `confined`).
+    pub(crate) fn sql_in(
+        &self,
+        q: &str,
+        params: &[chronos::sql::Value],
+        agent: Option<&str>,
+        confined: bool,
+    ) -> Result<String, String> {
         let mut s = Closing(chronos::sql::Session::new(&self.branch), &self.db);
         s.0.agent = agent.map(String::from);
+        s.0.confined = confined;
         s.0.masked = self.sql.masked; // (a plain chronos mcp reads masked columns masked)
         s.0.run(&self.db, q, params).map(|o| show(&o)).map_err(|e| e.described())
     }

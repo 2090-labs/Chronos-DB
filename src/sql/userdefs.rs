@@ -41,50 +41,97 @@ pub(super) struct AggDef {
     pub(super) key: String,
 }
 
-/// The base types made with CREATE TYPE name (INPUT = ..., OUTPUT = ...) of a built-in type's I/O functions: each one's
-/// name and the type its values are (see `Type::Base`).
-static BASES: Mutex<Vec<(String, Type)>> = Mutex::new(vec![]);
+/// The base types made with CREATE TYPE name (INPUT = ..., OUTPUT = ...) of a built-in type's I/O functions. A place
+/// (`Type::Base`) stands for a name and the type its values are together, and never changes what it stands for; which
+/// one a name finds is each world's own (see `scope`), so one made in an agent's world changes no other world's.
+#[derive(Default)]
+struct Bases {
+    /// each place's name and the type its values are
+    all: Vec<(String, Type)>,
+    /// (database, world, name): place
+    named: HashMap<(u64, String, String), u16>,
+    /// name: the place any world made known last, which lookups outside any world find
+    last: HashMap<String, u16>,
+}
 
-/// Base type `name`, its values `repr`'s: made known (or its representation changed, made anew).
-pub(super) fn register_base(name: &str, repr: Type) -> Type {
-    let mut all = BASES.lock().unwrap();
-    let i = match all.iter().position(|(n, _)| n == name) {
-        Some(i) => {
-            all[i].1 = repr;
+static BASES: LazyLock<Mutex<Bases>> = LazyLock::new(Default::default);
+
+/// The database (`Core::uid`) and world whose own range and base types a name finds now: the world `reading` finds
+/// composite types in (one read as it was, as that world); None outside any world.
+pub(super) fn scope() -> Option<(u64, String)> {
+    reading().map(|(uid, mut w)| {
+        if w.ends_with('@') {
+            w.pop();
+        }
+        (uid, w)
+    })
+}
+
+/// `scope` of `v`'s world: a type read from its rows is what its name finds there (a view of the session's
+/// temporary tables' database has the session's world's: see `temporary`).
+pub(super) fn scope_of(v: &View) -> Option<(u64, String)> {
+    if temporary(v) {
+        return scope();
+    }
+    Some((v.core.uid, v.branch.clone()))
+}
+
+/// Base type `name`, its values `repr`'s: what its name finds in world `scope` from now on (one of another
+/// representation is a type anew).
+pub(super) fn register_base(name: &str, repr: Type, scope: Option<(u64, String)>) -> Result<Type> {
+    let mut b = unpoisoned(&BASES);
+    let i = match b.all.iter().position(|(n, t)| n == name && *t == repr) {
+        Some(i) => i as u16,
+        None => {
+            let Ok(i) = u16::try_from(b.all.len()) else {
+                return err("54000", format!("too many base types (at most {})", 1usize << 16));
+            };
+            b.all.push((name.to_string(), repr));
             i
         }
-        None => {
-            all.push((name.to_string(), repr));
-            all.len() - 1
-        }
     };
-    Type::Base(i as u16)
+    if let Some((uid, world)) = scope {
+        b.named.insert((uid, world, name.to_string()), i);
+    }
+    b.last.insert(name.to_string(), i);
+    Ok(Type::Base(i))
 }
 
 /// Base type `i`'s name.
 pub(super) fn base_name(i: u16) -> String {
-    BASES.lock().unwrap().get(usize::from(i)).map_or_else(|| "unknown".into(), |(n, _)| n.clone())
+    unpoisoned(&BASES).all.get(usize::from(i)).map_or_else(|| "unknown".into(), |(n, _)| n.clone())
 }
 
 /// The type base type `i`'s values are.
 pub(super) fn base_repr(i: u16) -> Type {
-    BASES.lock().unwrap().get(usize::from(i)).map_or(Type::Text, |(_, t)| *t)
+    unpoisoned(&BASES).all.get(usize::from(i)).map_or(Type::Text, |(_, t)| *t)
 }
 
-/// The base type called `name`, if there is one.
+/// The base type called `name` in this world, if there is one.
 pub(super) fn base_named(name: &str) -> Option<Type> {
-    BASES.lock().unwrap().iter().position(|(n, _)| n == name).map(|i| Type::Base(i as u16))
+    let scope = scope();
+    let b = unpoisoned(&BASES);
+    let i = match scope {
+        Some((uid, world)) => b.named.get(&(uid, world, name.to_string())),
+        None => b.last.get(name),
+    };
+    i.map(|i| Type::Base(*i))
 }
 
-/// Base type `name`, dropped: its name no longer finds it (its number keeps its place, as the others are known by
-/// theirs).
+/// Base type `name`, dropped in this world: its name no longer finds it here (its place keeps what it stands for, as
+/// another world's may be it).
 pub(super) fn forget_base(name: &str) {
-    BASES.lock().unwrap().iter_mut().filter(|(n, _)| n == name).for_each(|(n, _)| n.clear());
+    let scope = scope();
+    let mut b = unpoisoned(&BASES);
+    if let Some((uid, world)) = scope {
+        b.named.remove(&(uid, world, name.to_string()));
+    }
+    b.last.remove(name);
 }
 
 /// The casts made from or to `t` (each as its from and to types), in the order they were made.
 pub(super) fn casts_of(t: Type) -> Vec<(Type, Type)> {
-    DEFS.lock().unwrap().casts.iter().filter(|c| c.from == t || c.to == t).map(|c| (c.from, c.to)).collect()
+    unpoisoned(&DEFS).casts.iter().filter(|c| c.from == t || c.to == t).map(|c| (c.from, c.to)).collect()
 }
 
 /// A composite type's row as `Composites` keeps it: its name, its fields (name, type as written), and whether it is one
@@ -215,7 +262,7 @@ fn key_of(v: &View) -> (u64, String) {
 
 /// `f` of world `key`'s composite types, where they have been read in.
 fn kept<T>(key: &(u64, String), f: impl FnOnce(&Composites) -> T) -> Option<T> {
-    WORLDS.lock().unwrap().get(&key.0).and_then(|w| w.get(&key.1)).map(f)
+    unpoisoned(&WORLDS).get(&key.0).and_then(|w| w.get(&key.1)).map(f)
 }
 
 /// Whether `v` is of the running session's temporary tables' database, which has no types of its own: the types of
@@ -247,11 +294,13 @@ fn looked_up<T>(f: impl Fn(&Composites) -> T) -> T {
     if let Some(c) = held() {
         return f(&c);
     }
-    let Some(key) = reading() else { return f(&ANY.lock().unwrap().0) };
+    // (each taken out of its lock before `f` runs: `f` may look up types, or panic, itself)
+    let any = || unpoisoned(&ANY).0.clone();
+    let Some(key) = reading() else { return f(&any()) };
     if !key.1.ends_with('@')
-        && let Some(t) = kept(&key, &f)
+        && let Some(c) = kept(&key, Clone::clone)
     {
-        return t;
+        return f(&c);
     }
     // (the session's world, read in as its database has it, or a world it reads as it was, as that state has it:
     // `in_world`'s was read in as it began)
@@ -259,7 +308,7 @@ fn looked_up<T>(f: impl Fn(&Composites) -> T) -> T {
     match session.as_ref().and_then(|(core, w)| core.view_tx(w).ok()) {
         Some(v) if as_it_was(&v) => f(&as_of(&v)),
         Some(v) => f(&fill(&v)),
-        None => f(&ANY.lock().unwrap().0),
+        None => f(&any()),
     }
 }
 
@@ -343,7 +392,7 @@ fn settle(rows: &[Row]) -> Types {
 /// rather than worked out again.
 fn made_of(v: &View, texts: Texts) -> Composites {
     let found = |same: &dyn Fn(&Types) -> bool| {
-        let all = WORLDS.lock().unwrap();
+        let all = unpoisoned(&WORLDS);
         all.get(&v.core.uid).and_then(|w| w.values().find(|c| same(&c.types)).map(|c| c.types.clone()))
     };
     let at = Some(v.s.stamp());
@@ -362,7 +411,7 @@ fn made_of(v: &View, texts: Texts) -> Composites {
 
 /// Makes composite types `c` known to lookups outside any world (see `ANY`), unless they're the ones it took last.
 fn known_anywhere(c: &Composites) {
-    let mut any = ANY.lock().unwrap();
+    let mut any = unpoisoned(&ANY);
     if any.1.as_ref().is_some_and(|t| Arc::ptr_eq(t, &c.types)) {
         return;
     }
@@ -376,7 +425,7 @@ fn fill(v: &View) -> Composites {
     let key = key_of(v);
     let made = made_of(v, texts_of(v));
     known_anywhere(&made);
-    let mut all = WORLDS.lock().unwrap();
+    let mut all = unpoisoned(&WORLDS);
     all.entry(key.0).or_default().entry(key.1).or_insert(made).clone()
 }
 
@@ -390,7 +439,7 @@ fn as_of(v: &View) -> Composites {
         return c;
     }
     let made = made_of(v, texts_of(v));
-    WORLDS.lock().unwrap().entry(key.0).or_default().insert(key.1, made.clone());
+    unpoisoned(&WORLDS).entry(key.0).or_default().insert(key.1, made.clone());
     made
 }
 
@@ -411,7 +460,7 @@ fn read_in(v: &View, before: Option<u64>) -> bool {
         None => {
             let made = made_of(v, texts);
             known_anywhere(&made);
-            WORLDS.lock().unwrap().entry(key.0).or_default().entry(key.1).or_insert(made);
+            unpoisoned(&WORLDS).entry(key.0).or_default().entry(key.1).or_insert(made);
             return true;
         }
         Some(false) => {}
@@ -424,7 +473,7 @@ fn read_in(v: &View, before: Option<u64>) -> bool {
     let made = Composites::of(Types { texts: Some(texts), ..settle(&rows) }, Some(v.s.stamp()));
     known_anywhere(&made);
     {
-        let mut all = WORLDS.lock().unwrap();
+        let mut all = unpoisoned(&WORLDS);
         let world = all.entry(key.0).or_default();
         match world.get_mut(&key.1) {
             Some(c) if Some(c.changes) == before => *c = Composites { changes: c.changes + 1, ..made },
@@ -446,7 +495,7 @@ fn read_in(v: &View, before: Option<u64>) -> bool {
 /// Whether world `key`'s composite types are those of `v`'s rows `texts`, as `same` tells (None where none are kept):
 /// those that are are marked as read from `v`'s state.
 fn matched(key: &(u64, String), v: &View, texts: &Texts, same: impl Fn(&Types) -> bool) -> Option<bool> {
-    let mut all = WORLDS.lock().unwrap();
+    let mut all = unpoisoned(&WORLDS);
     let c = all.get_mut(&key.0).and_then(|w| w.get_mut(&key.1))?;
     if !same(&c.types) {
         return Some(false);
@@ -494,7 +543,7 @@ pub(super) fn reread(core: &crate::Core, world: &str) {
 /// changed none; a world's own may have, before the database was opened.
 pub(super) fn merged(core: &crate::Core, child: &str, parent: Option<&str>) {
     let (mine, same) = {
-        let mut all = WORLDS.lock().unwrap();
+        let mut all = unpoisoned(&WORLDS);
         let Some(w) = all.get_mut(&core.uid) else { return };
         w.remove(&format!("{child}@"));
         let mine = w.remove(child);
@@ -678,13 +727,13 @@ fn define(key: &(u64, String), name: &str, now: Option<Row>) -> Option<Type> {
         }
     };
     {
-        let mut all = WORLDS.lock().unwrap();
+        let mut all = unpoisoned(&WORLDS);
         let c = all.entry(key.0).or_default().entry(key.1.clone()).or_default();
         apply(c);
         c.changes += 1;
         c.at = None; // (no longer just what a state of the world has: read again from the next)
     }
-    apply(&mut ANY.lock().unwrap().0);
+    apply(&mut unpoisoned(&ANY).0);
     composites_changed();
     t
 }
@@ -692,7 +741,7 @@ fn define(key: &(u64, String), name: &str, now: Option<Row>) -> Option<Type> {
 /// Forgets the composite types of database `uid`'s worlds that were dropped or merged (and theirs as they were): a
 /// world made again by one of their names reads its own in.
 pub(super) fn forget_worlds(uid: u64, worlds: &[&str]) {
-    if let Some(w) = WORLDS.lock().unwrap().get_mut(&uid) {
+    if let Some(w) = unpoisoned(&WORLDS).get_mut(&uid) {
         for n in worlds {
             w.remove(*n);
             w.remove(&format!("{n}@"));
@@ -702,7 +751,7 @@ pub(super) fn forget_worlds(uid: u64, worlds: &[&str]) {
 
 /// Forgets the composite types of database `uid`'s worlds: it closed.
 pub(super) fn forget_database(uid: u64) {
-    WORLDS.lock().unwrap().remove(&uid);
+    unpoisoned(&WORLDS).remove(&uid);
 }
 
 /// Whether `name` is a shell type (`CREATE TYPE name`): a composite of no fields yet (not one of none, see `Row`).
@@ -721,14 +770,14 @@ static DEFS: Mutex<Defs> = Mutex::new(Defs { ops: vec![], casts: vec![], aggs: v
 
 /// A user aggregate called `name`: its place in the registry and its number of arguments.
 pub(super) fn aggregate(name: &str) -> Option<(u8, usize)> {
-    let d = DEFS.lock().unwrap();
+    let d = unpoisoned(&DEFS);
     d.aggs.iter().position(|a| a.name == name).map(|i| (i as u8, d.aggs[i].args.len()))
 }
 
 /// The user aggregate called `name` that a call with `n` arguments means, as `aggregate` gives it: the one taking
 /// that many, else a VARIADIC one taking at least the ones before its last (its number of arguments then `n`).
 pub(super) fn aggregate_for(name: &str, n: usize) -> Option<(u8, usize)> {
-    let d = DEFS.lock().unwrap();
+    let d = unpoisoned(&DEFS);
     let mut variadic = None;
     for (i, a) in d.aggs.iter().enumerate() {
         if a.name != name {
@@ -745,7 +794,7 @@ pub(super) fn aggregate_for(name: &str, n: usize) -> Option<(u8, usize)> {
 }
 
 pub(super) fn aggregate_at(i: u8) -> Option<AggDef> {
-    DEFS.lock().unwrap().aggs.get(i as usize).cloned()
+    unpoisoned(&DEFS).aggs.get(i as usize).cloned()
 }
 
 const PREFIX: &str = "_sonos_defs/";
@@ -757,7 +806,7 @@ pub(super) fn opclass_made(v: &View, name: &str, am: &str) -> Result<bool> {
 
 /// The registered operators' symbols, longest first, for the lexer.
 pub(super) fn symbols() -> Vec<String> {
-    let mut v: Vec<String> = DEFS.lock().unwrap().ops.iter().map(|o| o.sym.clone()).collect();
+    let mut v: Vec<String> = unpoisoned(&DEFS).ops.iter().map(|o| o.sym.clone()).collect();
     v.sort_by_key(|s| std::cmp::Reverse(s.len()));
     v.dedup();
     v
@@ -765,7 +814,7 @@ pub(super) fn symbols() -> Vec<String> {
 
 /// A registered operator with this symbol and arity.
 pub(super) fn operator(sym: &str, binary: bool) -> Option<OpDef> {
-    DEFS.lock().unwrap().ops.iter().find(|o| o.sym == sym && (o.left.is_some() == binary)).cloned()
+    unpoisoned(&DEFS).ops.iter().find(|o| o.sym == sym && (o.left.is_some() == binary)).cloned()
 }
 
 /// Placeholder call name for an operator symbol several definitions share: the binder picks one by argument types.
@@ -836,7 +885,7 @@ fn shadowed(o: &OpDef) -> bool {
 /// Whether every user operator of symbol `sym` and this arity is `shadowed`: a bare call of the symbol is then
 /// always the built-in, and is read as the built-in is (CHRONOS-366).
 fn all_shadowed(sym: &str, binary: bool) -> bool {
-    let d = DEFS.lock().unwrap();
+    let d = unpoisoned(&DEFS);
     let mut same = d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary).peekable();
     same.peek().is_some() && same.all(shadowed)
 }
@@ -891,7 +940,7 @@ pub(super) fn builtin_comparison(name: &str, tys: &[Option<Type>]) -> Option<Op>
     {
         return Some(op);
     }
-    let d = DEFS.lock().unwrap();
+    let d = unpoisoned(&DEFS);
     let takes = d
         .ops
         .iter()
@@ -914,7 +963,7 @@ fn op_call_name(sym: &str, binary: bool, named: bool, def: &OpDef) -> String {
         let pre = if named { OP_NAMED } else { OP_CALL };
         return format!("{pre}{sym}:1");
     }
-    let d = DEFS.lock().unwrap();
+    let d = unpoisoned(&DEFS);
     let mut same = d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary);
     if same.all(|o| o.func == def.func) {
         func_named(&def.func)
@@ -927,7 +976,7 @@ fn op_call_name(sym: &str, binary: bool, named: bool, def: &OpDef) -> String {
 /// that isn't one.
 pub(super) fn op_funcs(name: &str) -> Option<Vec<String>> {
     let (sym, binary, _) = op_placeholder(name)?;
-    let d = DEFS.lock().unwrap();
+    let d = unpoisoned(&DEFS);
     Some(d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary).map(|o| o.func.clone()).collect())
 }
 
@@ -935,7 +984,7 @@ pub(super) fn op_funcs(name: &str) -> Option<Vec<String>> {
 /// (a null or unknown argument matches any), else the first.
 pub(super) fn resolve_op_call(name: &str, tys: &[Option<Type>]) -> Option<String> {
     let (sym, binary, named) = op_placeholder(name)?;
-    let d = DEFS.lock().unwrap();
+    let d = unpoisoned(&DEFS);
     let mut cands: Vec<&OpDef> = d.ops.iter().filter(|o| o.sym == sym && o.left.is_some() == binary).collect();
     // (a bare call never reaches one pg_catalog's hides, while another is there: see `shadowed`)
     if !named && cands.iter().any(|o| !shadowed(o)) {
@@ -956,7 +1005,7 @@ pub(super) fn resolve_op_call(name: &str, tys: &[Option<Type>]) -> Option<String
 
 /// The function that casts `from` to `to`, if one was made.
 pub(super) fn cast(from: Type, to: Type) -> Option<CastDef> {
-    DEFS.lock().unwrap().casts.iter().find(|c| c.from == from && c.to == to).cloned()
+    unpoisoned(&DEFS).casts.iter().find(|c| c.from == from && c.to == to).cloned()
 }
 
 fn tname(t: &Option<Type>) -> String {
@@ -1051,7 +1100,7 @@ pub(super) fn hydrate() {
         return;
     };
     // (merged in, never replaced: another database's script may be reading the registry; a drop removes its own)
-    let mut all = DEFS.lock().unwrap();
+    let mut all = unpoisoned(&DEFS);
     for o in defs.ops {
         match all.ops.iter_mut().find(|x| x.sym == o.sym && x.left == o.left && x.right == o.right) {
             Some(x) => *x = o,
@@ -1149,7 +1198,7 @@ pub(super) fn forget(key: &str) {
     if let Some(n) = key.strip_prefix(&format!("{PREFIX}tsconfiguration/")) {
         super::tsearch::forget_config(n);
     }
-    let mut all = DEFS.lock().unwrap();
+    let mut all = unpoisoned(&DEFS);
     all.ops.retain(|o| op_key(&o.sym, &o.left, &o.right) != key);
     all.casts.retain(|c| cast_key(c.from, c.to) != key);
     // (an aggregate keeps its place: others are numbered by theirs; it is dropped by name, so it no longer parses)
@@ -4106,11 +4155,11 @@ pub(super) fn fold_rows<'a>(i: u8, rows: impl IntoIterator<Item = &'a Vec<Value>
 /// no such function.
 pub(super) fn internal_sql(symbol: &str) -> Option<String> {
     static MADE: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Default::default);
-    if let Some(s) = MADE.lock().unwrap().get(symbol) {
+    if let Some(s) = unpoisoned(&MADE).get(symbol) {
         return s.clone();
     }
     let made = catalog_schema::internal_function(symbol).map(|(name, args, _, _)| internal_expr(symbol, &name, &args));
-    MADE.lock().unwrap().insert(symbol.to_string(), made.clone());
+    unpoisoned(&MADE).insert(symbol.to_string(), made.clone());
     made
 }
 

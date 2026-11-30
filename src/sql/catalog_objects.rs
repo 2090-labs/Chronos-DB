@@ -1266,10 +1266,35 @@ pub(super) fn objects(name: &str, cat: &Catalog) -> Option<Whole> {
             let mut waits = conn_waits(core.as_deref());
             backends()
                 .into_iter()
+                // the connections of the querying session's database only
+                .filter(|(_, i)| core.as_ref().is_none_or(|c| c.uid == i.core))
                 .map(|(pid, i)| {
                     let wait = waits.remove(&pid);
                     let world = cat.worlds.iter().position(|w| *w == i.world).map_or(0, |k| 16384 + k as i64);
                     let ts = |us: Option<i64>| us.map_or(Value::Null, Value::TimestampTz);
+                    // another role's (or agent's) connection: what it runs and where from are hidden, as
+                    // Postgres hides them from a caller without its privileges or pg_read_all_stats
+                    if !super::stmtstats::sees_backend(i.role, i.agent.as_deref()) {
+                        return row(vec![
+                            ("datid", int(world)),
+                            ("datname", t(&i.world)),
+                            ("pid", int(pid.into())),
+                            ("usesysid", int(10)),
+                            ("usename", t(&i.user)),
+                            ("application_name", t(&i.app)),
+                            ("client_addr", Null),
+                            ("client_port", Null),
+                            ("backend_start", Null),
+                            ("xact_start", Null),
+                            ("query_start", Null),
+                            ("state_change", Null),
+                            ("wait_event_type", Null),
+                            ("wait_event", Null),
+                            ("state", Null),
+                            ("query", t("<insufficient privilege>")),
+                            ("backend_type", t("client backend")),
+                        ]);
+                    }
                     row(vec![
                         ("datid", int(world)),
                         ("datname", t(&i.world)),
