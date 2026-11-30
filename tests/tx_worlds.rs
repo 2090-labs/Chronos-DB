@@ -153,6 +153,39 @@ fn set_local_world_after_a_query_moves_the_transaction() {
     assert_eq!(s.branch, "w1", "SET LOCAL: back in its own world at COMMIT");
 }
 
+/// ROLLBACK TO a savepoint made after SET LOCAL chronos.world undoes a SWITCH WORLD since, and with it the SWITCH's
+/// clearing of where COMMIT goes back to: the session ends in its own world, not the SET LOCAL's (a pooled connection
+/// handed back in the wrong world, before). A savepoint made before the SET LOCAL undoes the SET LOCAL too.
+#[test]
+fn rollback_to_keeps_where_commit_goes_back_to() {
+    let db = Db::new();
+    setup(&db);
+    run(&db, &mut Session::new(MAIN), "create world w3");
+    let mut s = Session::new("w1");
+    run(&db, &mut s, "begin; set local chronos.world = 'w2'; savepoint a; switch world w3");
+    assert_eq!(s.branch, "w3");
+    run(&db, &mut s, "insert into t values (3, 'w3'); rollback to a");
+    assert_eq!(s.branch, "w2", "back in the world the savepoint was made in");
+    run(&db, &mut s, "insert into t values (2, 'w2'); commit");
+    assert_eq!(s.branch, "w1", "COMMIT goes back to the session's own world, as the SET LOCAL said");
+    assert_eq!((ids(&db, "w2"), ids(&db, "w3")), ("2".into(), String::new()));
+
+    // a savepoint before the SET LOCAL: ROLLBACK TO undoes it, and COMMIT leaves the session where it was
+    let mut s = Session::new("w1");
+    run(&db, &mut s, "begin; insert into t values (1, 'w1'); savepoint b; set local chronos.world = 'w2'");
+    assert_eq!(s.branch, "w2");
+    run(&db, &mut s, "switch world w3; rollback to b");
+    assert_eq!(s.branch, "w1");
+    run(&db, &mut s, "commit");
+    assert_eq!(s.branch, "w1");
+    assert_eq!(ids(&db, "w1"), "1");
+
+    // a SWITCH WORLD that stays (no ROLLBACK TO past it) still outlasts the SET LOCAL
+    let mut s = Session::new("w1");
+    run(&db, &mut s, "begin; set local chronos.world = 'w2'; savepoint c; switch world w3; release c; commit");
+    assert_eq!(s.branch, "w3");
+}
+
 #[test]
 fn an_agent_switches_only_to_worlds_it_may_change() {
     let db = Db::new();
@@ -179,6 +212,36 @@ fn an_agent_switches_only_to_worlds_it_may_change() {
     assert_eq!(r.run(&db, "begin", &[]).unwrap_err().code, "42501");
     run(&db, &mut r, "begin read only; set local chronos.world = 'w2'; select count(*) from t; commit");
     assert_eq!(r.branch, "w1");
+}
+
+/// UNDO AGENT of a transaction that committed in two worlds puts back its rows in each of them: the commit's merges
+/// replay together, once the last is read, and the undo measures each world across all of them, not around its own
+/// merge alone, which showed no change in every world but the last (Codex's finding on #490).
+#[test]
+fn undo_agent_puts_back_a_commit_of_several_worlds_in_each() {
+    let dir = tmp("undo-agent");
+    let db = Db::open(&dir).unwrap();
+    setup(&db);
+    let mut p = Session::new("w1");
+    run(&db, &mut p, "insert into t values (9, 'person')");
+    db.create_agent("bot", &AgentSpec { can: Some(vec![Can::Read, Can::Write]), ..Default::default() }).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut s = Session::new("w1");
+    s.agent = Some("bot".into());
+    run(&db, &mut s, "begin; insert into t values (1, 'bot'); update t set v = 'bot' where id = 9");
+    run(&db, &mut s, "switch world w2; insert into t values (2, 'bot'); commit");
+    assert_eq!((ids(&db, "w1"), ids(&db, "w2")), ("1,9".into(), "2".into()));
+    for w in ["w1", "w2"] {
+        let u = db.undo_agent("bot", w, since, false).unwrap();
+        assert_eq!((u.rows, u.skipped), (if w == "w1" { 2 } else { 1 }, 0), "{w}");
+    }
+    assert_eq!((ids(&db, "w1"), ids(&db, "w2")), ("9".into(), String::new()));
+    let mut p = Session::new("w1");
+    assert_eq!(run(&db, &mut p, "select v from t where id = 9").rows[0][0].to_text(), "person");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const CHILD: &str = "CHRONOS_TX_WORLDS_CHILD";

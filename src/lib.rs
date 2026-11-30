@@ -5346,6 +5346,20 @@ impl Core {
         // anyone else changed it after the agent first did
         let mut rows: std::collections::BTreeMap<String, (Option<Val>, Option<Val>, bool)> = Default::default();
         let (mut at, mut who, mut failed) = (*cut, String::new(), None);
+        // a commit of several worlds replays its merges together, once the last is read (see `Core::replay`): world
+        // `b` as it was before them, and whether they are the agent's, until then
+        let mut held: Option<(_, bool)> = None;
+        let note = |rows: &mut std::collections::BTreeMap<String, (Option<Val>, Option<Val>, bool)>,
+                    changes: Vec<Change>,
+                    mine: bool| {
+            for c in changes {
+                if mine {
+                    rows.entry(c.key).or_insert_with(|| (c.before, None, false)).1 = c.after;
+                } else if let Some(r) = rows.get_mut(&c.key) {
+                    r.2 = true;
+                }
+            }
+        };
         self.flush_log(log);
         disk::read_log(&log.dir, log.crypt.as_deref(), *first, |_, op| {
             let into = match &op {
@@ -5390,7 +5404,29 @@ impl Core {
             let before = (at >= since && into.as_deref() == Some(b))
                 .then(|| scratch.branch(b).map(|br| br.snapshot()).ok())
                 .flatten();
-            let step = || -> Result<()> {
+            let mine = who == agent && of_run;
+            let grouped = match &op {
+                Op::Merge(w, ..) | Op::MergeWith(w, ..) => scratch.group_of(w).is_some(),
+                _ => false,
+            };
+            let mut step = || -> Result<()> {
+                if grouped {
+                    if let Some(s) = before {
+                        held = Some((s, mine));
+                    }
+                    scratch.replay(op);
+                    // the group applied (its last merge read): measure `b` across all of it
+                    if lock(&scratch.replay_group).is_empty()
+                        && let Some((s, mine)) = held.take()
+                    {
+                        let changes = scratch.state_diff(&s, &scratch.branch(b)?.snapshot())?;
+                        note(&mut rows, changes, mine);
+                    }
+                    return Ok(());
+                }
+                if !matches!(op, Op::Clock(_) | Op::Actor(_) | Op::Synced(_) | Op::Meta(..)) {
+                    held = None; // the group never finished (the log ended part way through it): none of it applied
+                }
                 let Some(s) = before else {
                     scratch.replay(op);
                     return Ok(());
@@ -5413,13 +5449,7 @@ impl Core {
                         scratch.state_diff(&s, &scratch.branch(b)?.snapshot())?
                     }
                 };
-                for c in changes {
-                    if who == agent && of_run {
-                        rows.entry(c.key).or_insert_with(|| (c.before, None, false)).1 = c.after;
-                    } else if let Some(r) = rows.get_mut(&c.key) {
-                        r.2 = true;
-                    }
-                }
+                note(&mut rows, changes, mine);
                 Ok(())
             };
             match step() {

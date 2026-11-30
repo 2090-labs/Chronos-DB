@@ -1719,12 +1719,19 @@ fn a_declared_cursor_is_a_portal_describe_can_name() {
 }
 
 /// A client that takes a row lock, asks for a result bigger than the socket buffers and never reads it: the server's
-/// write waits, and gives up after a minute, so the connection ends, its transaction rolls back and the row is free.
-/// Before, the write waited forever and the lock was never let go. (Takes a little over a minute.)
+/// write waits, and gives up after CHRONOS_WRITE_TIMEOUT, so the connection ends, its transaction rolls back and the row
+/// is free. Before, the write waited forever and the lock was never let go. The server here waits 3 s, not the default
+/// minute, and the client 30 s: a fixed 135 s against two 60 s waits left too little slack on a loaded machine (the
+/// Linux gate of 0.8.0 and 0.9.0 failed it once each, the server still writing when the client began to read).
 #[test]
 fn a_client_that_stops_reading_lets_its_locks_go() {
     use std::io::{Read, Write};
-    let (_server, port) = start("stalled_reader", None);
+    let dir = std::env::temp_dir().join(format!("chronos-pg-{}-stalled_reader", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chronos"));
+    cmd.args(["serve", dir.to_str().unwrap()]).env("CHRONOS_WRITE_TIMEOUT", "3");
+    let s = common::serve(&mut cmd, true);
+    let (_server, port) = (Server(s.child, dir), s.pg);
     let mut admin = connect(port, "").unwrap();
     admin.batch_execute("create table t (id int primary key, v text); insert into t values (1, 'one')").unwrap();
     // a raw client: log in, then send one query and read nothing more
@@ -1750,8 +1757,8 @@ fn a_client_that_stops_reading_lets_its_locks_go() {
     // the server builds the whole result before it writes: wait for its first row, so the stall starts now
     while msg(&mut c) != b'D' {}
     // ~100 MB of rows the client never takes: past every buffer, so the server's write waits on it. A write that
-    // times out having sent part returns that part, and only the next fails: up to two minutes, not one
-    std::thread::sleep(Duration::from_secs(135));
+    // times out having sent part returns that part, and only the next fails: up to two waits (6 s here), not one
+    std::thread::sleep(Duration::from_secs(30));
     // the server gave up on it: what was buffered, then the end, never the whole result and ReadyForQuery
     c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let mut got = 0usize;

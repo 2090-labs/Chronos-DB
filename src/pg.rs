@@ -68,6 +68,11 @@ const SASL_MESSAGE: usize = 1024;
 static STARTUP_TIME: LazyLock<std::time::Duration> =
     LazyLock::new(|| std::time::Duration::from_secs(crate::http::env("CHRONOS_LOGIN_TIMEOUT", 60)));
 
+/// How long one write to a Postgres client may wait on a client that doesn't read: CHRONOS_WRITE_TIMEOUT seconds (60
+/// by default; 0 waits forever). Past it the connection ends and its transaction rolls back, letting its locks go.
+static WRITE_TIME: LazyLock<std::time::Duration> =
+    LazyLock::new(|| std::time::Duration::from_secs(crate::http::env("CHRONOS_WRITE_TIMEOUT", 60)));
+
 /// Drops a client still logging in CHRONOS_LOGIN_TIMEOUT after it connected, however it spends that
 /// time (a byte a minute, SSLRequest after SSLRequest, a stalled TLS handshake): one thread shuts
 /// down the sockets of those not done. Dropping `login` (once logged in, or gone) takes it off.
@@ -287,9 +292,9 @@ pub fn serve(db: &Db, listen: &str, auth: &crate::Auth, tls: Option<crate::tls::
         }
         let _ = c.set_nodelay(true);
         // a client that stops reading (a big result it never takes) would block its session's writes, and keep its
-        // locks, forever: a write that waits a minute ends the connection, and with it the transaction (two at most: a
-        // write that times out having sent part returns that part, and the next one fails)
-        let _ = c.set_write_timeout(Some(std::time::Duration::from_secs(60)));
+        // locks, forever: a write that waits a minute (CHRONOS_WRITE_TIMEOUT) ends the connection, and with it the
+        // transaction (two at most: a write that times out having sent part returns that part, and the next one fails)
+        let _ = c.set_write_timeout(Some(*WRITE_TIME).filter(|t| !t.is_zero()));
         keepalive(&c); // and a peer gone without a word is found by the kernel, not never
         // until it has logged in, a client gets a minute, or CHRONOS_LOGIN_TIMEOUT s (see also STARTUP_MESSAGE)
         let _ = c.set_read_timeout(Some(*STARTUP_TIME).filter(|t| !t.is_zero()));

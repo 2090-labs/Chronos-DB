@@ -125,6 +125,7 @@ Guides: [beside Postgres](../guides/attach-postgres.md), [beside MySQL](../guide
 | `CHRONOS_MAX_CONNECTIONS` | `1000` | client connections served at once, HTTP and Postgres together; lowered to what the process's open-file limit holds. `SHOW max_connections` says it |
 | `CHRONOS_REQUEST_TIMEOUT` | `120` | seconds an HTTP request's headers and body may take to arrive |
 | `CHRONOS_LOGIN_TIMEOUT` | `60` | seconds a Postgres client may take to log in |
+| `CHRONOS_WRITE_TIMEOUT` | `60` | seconds one write to a Postgres client may wait for the client to read; past it (two at most) the connection ends and its transaction rolls back, letting its locks go. `0` waits forever |
 | `CHRONOS_LOGIN_FREE_TRIES` | `10` | wrong passwords or tokens an address gets before it must wait (see [security](../security.md)) |
 | `CHRONOS_COPY_IDLE` | `60` | seconds a `COPY ... FROM STDIN` waits for its client's next data before the connection is dropped |
 | `CHRONOS_MAX_DISK_BYTES` | none | the most the folder may hold, in bytes; past it writes fail with 53100 (HTTP 507). See [operations](../operations.md#limits-the-operator-sets) |

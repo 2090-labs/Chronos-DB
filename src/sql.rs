@@ -39972,8 +39972,9 @@ struct Tx {
     /// the other worlds it reached and left (SWITCH WORLD or SET chronos.world inside it), each with its own fork and
     /// savepoints: COMMIT merges them all with this one's, all or none (see `Core::merge_all`); ROLLBACK drops them
     away: Vec<Away>,
-    /// the world it was in when each open savepoint was made: ROLLBACK TO goes back there, as it undoes a SET
-    world_at: Vec<String>,
+    /// the world it was in when each open savepoint was made, and the world COMMIT was then to take the session back
+    /// to (`Session::tx_world`, from a SET LOCAL chronos.world): ROLLBACK TO goes back to both, as it undoes a SET
+    world_at: Vec<(String, Option<String>)>,
 }
 
 /// A world a transaction went into and then left for another (see `Session::switch_in_tx`): its fork, a fork of it
@@ -43622,7 +43623,7 @@ impl Session {
                     return err("25P01", "SAVEPOINT can only be used in transaction blocks");
                 };
                 t.snaps.push(snap);
-                t.world_at.push(self.branch.clone());
+                t.world_at.push((self.branch.clone(), self.tx_world.clone()));
                 let b = format!("{}_sp{}", t.top(), t.saves.len() + 1);
                 db.fork_info(t.top(), &b, crate::Info::new())?;
                 // (and one in each other world it reached: a savepoint spans them all)
@@ -43814,8 +43815,12 @@ impl Session {
                     self.set_restore(snap); // its SETs are undone, its own stay
                 }
                 // and a SWITCH WORLD since: back in the world it was in then (whose fork is as it was then)
-                if let Some(w) = world_then.filter(|w| *w != self.branch) {
-                    self.switch_in_tx(db, &w)?;
+                if let Some((w, back)) = world_then {
+                    if w != self.branch {
+                        self.switch_in_tx(db, &w)?;
+                    }
+                    // and the world COMMIT takes the session back to, as it was then: a SWITCH WORLD since cleared it
+                    self.tx_world = back;
                 }
                 tag("ROLLBACK")
             }
