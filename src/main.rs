@@ -178,6 +178,8 @@ fn main() {
     unsafe {
         libc::umask(0o077);
     }
+    #[cfg(unix)]
+    hide_token_args();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut flag = |names: &[&str]| -> Option<String> {
         let i = args.iter().position(|a| names.contains(&a.as_str()))?;
@@ -224,6 +226,7 @@ fn main() {
     let tls_client_cert = flag(&["--tls-client-cert"])
         .or_else(|| std::env::var("CHRONOS_TLS_CLIENT_CERT").ok())
         .filter(|t| !t.is_empty());
+    // (moved into the environment by `hide_token_args`; read here only where that couldn't start the process again)
     let (token_flag, admin_flag) = (flag(&["--token"]), flag(&["--admin-token"]));
     for (given, name, var) in
         [(&token_flag, "--token", "CHRONOS_TOKEN"), (&admin_flag, "--admin-token", "CHRONOS_ADMIN_TOKEN")]
@@ -233,6 +236,15 @@ fn main() {
                 "chronos: warning: {name} on the command line can be read by other users in the process list; set {var} instead"
             );
         }
+    }
+    if let Some(moved) = std::env::var_os("CHRONOS_TOKEN_ARGS_MOVED") {
+        eprintln!(
+            "chronos: note: {} on the command line moved out of the process list as this started; set CHRONOS_TOKEN or \
+             CHRONOS_ADMIN_TOKEN instead, as they were shown there for a moment",
+            moved.to_string_lossy()
+        );
+        // SAFETY: no other thread runs yet, so none reads the environment while it changes
+        unsafe { std::env::remove_var("CHRONOS_TOKEN_ARGS_MOVED") };
     }
     let token = token_flag.or_else(|| std::env::var("CHRONOS_TOKEN").ok()).filter(|t| !t.is_empty());
     let admin = admin_flag.or_else(|| std::env::var("CHRONOS_ADMIN_TOKEN").ok()).filter(|t| !t.is_empty());
@@ -296,13 +308,16 @@ fn main() {
         );
         return;
     }
-    let key = match db_key() {
+    let mut key = match db_key() {
         Ok(k) => k,
         Err(e) => {
             eprintln!("chronos: {e}");
             std::process::exit(1);
         }
     };
+    if key.is_some() || token.is_some() || admin.is_some() {
+        harden();
+    }
     // chronos audit export <folder> [--since t]: the security audit as JSON lines, oldest first (see
     // chronos::secaudit); the files are only read, so a server may have the folder open
     if since.is_some() && args[0] != "audit" {
@@ -769,7 +784,7 @@ fn main() {
         Some(serde_json::json!({"mode": "shell", "branch": branch.clone()}))
     };
     let studio_opts = studio::Options { port, open: !no_open, login: signin };
-    let opts = chronos::Open {
+    let mut opts = chronos::Open {
         remote: remote.clone(),
         takeover,
         key,
@@ -778,6 +793,10 @@ fn main() {
         ..Default::default()
     };
     let opened = local::open_or_connect(&dir, || Db::open_with(&dir, &opts).map_err(|e| e.to_string()), hello);
+    // the opened database holds what it derived from the key: the key itself is wiped here, where a server would
+    // otherwise keep it for its whole life
+    chronos::crypt::wipe(opts.key.as_mut());
+    chronos::crypt::wipe(key.as_mut());
     let db = match opened {
         Ok(local::Opened::Here(db)) => db,
         Ok(local::Opened::Remote(from, to)) if studio => {
@@ -1388,6 +1407,66 @@ fn wait_for(set: libc::sigset_t) {
     unsafe { libc::sigwait(&set, &mut sig) };
 }
 
+/// `--token T` and `--admin-token A` given on the command line, which other users can read in the process list:
+/// this process starts itself again at once (the same pid, `exec`) without them, given as `CHRONOS_TOKEN` and
+/// `CHRONOS_ADMIN_TOKEN` instead, which only its own user can read (only root, once `harden` has run on Linux). The
+/// list shows them only until then. Returns only if there are none, or it couldn't start again (then `main` reads
+/// the flags and warns).
+#[cfg(unix)]
+fn hide_token_args() {
+    use std::os::unix::process::CommandExt;
+    let all: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let (mut kept, mut moved, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < all.len() {
+        let var = match all[i].to_str() {
+            Some("--token") => "CHRONOS_TOKEN",
+            Some("--admin-token") => "CHRONOS_ADMIN_TOKEN",
+            _ => "",
+        };
+        // the first of each, as `main`'s own flags take it
+        if !var.is_empty() && i + 1 < all.len() && !moved.iter().any(|(v, _)| *v == var) {
+            names.push(all[i].to_string_lossy().into_owned());
+            moved.push((var, all[i + 1].clone()));
+            i += 2;
+        } else {
+            kept.push(all[i].clone());
+            i += 1;
+        }
+    }
+    if moved.is_empty() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&kept).env("CHRONOS_TOKEN_ARGS_MOVED", names.join(" and "));
+    if let Some(arg0) = std::env::args_os().next() {
+        cmd.arg0(arg0);
+    }
+    for (var, value) in moved {
+        cmd.env(var, value);
+    }
+    let e = cmd.exec();
+    eprintln!("chronos: couldn't start again without the token on the command line ({e})");
+}
+
+/// With a key or a token in this process: no core dumps (which would write them to disk), and on Linux not
+/// dumpable, so another process of the same user can't attach a debugger or read its memory (or its environment).
+/// `CHRONOS_CORE_DUMPS=1` keeps core dumps, for debugging a crash.
+fn harden() {
+    if std::env::var("CHRONOS_CORE_DUMPS").is_ok_and(|v| v == "1") {
+        return;
+    }
+    #[cfg(unix)]
+    // SAFETY: setrlimit and prctl take plain values; a failure only leaves the process as it was
+    unsafe {
+        let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
 /// The database key, from CHRONOS_KEY (64 hex digits) or the file CHRONOS_KEY_FILE names: never a
 /// command-line flag, which other users could read in the process list.
 /// Read once, at start: CHRONOS_KEY then leaves the environment (no child process inherits it), and the hex read
@@ -1417,8 +1496,7 @@ fn db_key() -> std::io::Result<Option<[u8; 32]>> {
     };
     let key = chronos::crypt::parse_key(&hex).map(Some);
     // SAFETY: zero bytes are valid UTF-8
-    unsafe { hex.as_mut_vec().fill(0) };
-    std::hint::black_box(&hex);
+    chronos::crypt::wipe(Some(unsafe { hex.as_mut_vec() }.as_mut_slice()));
     key
 }
 

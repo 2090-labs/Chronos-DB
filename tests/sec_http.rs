@@ -283,3 +283,19 @@ fn a_confined_sql_request_changes_its_own_world_only() {
     let (status, _, v) = sql("merge world w", false, "main");
     assert_eq!(status, 200, "without the flag, as before: {v}");
 }
+
+/// Low (secrets): tokens given as `--token` / `--admin-token` don't stay in the process list. The server starts
+/// itself again without them (the same pid), and they still work.
+#[cfg(unix)]
+#[test]
+fn tokens_on_the_command_line_leave_the_process_list() {
+    let (s, port) = serve("ps", &["--token", SERVER, "--admin-token", ADMIN]);
+    let pid = s.0.id().to_string();
+    let ps = Command::new("ps").args(["-ww", "-o", "command=", "-p", &pid]).output().unwrap();
+    let shown = String::from_utf8_lossy(&ps.stdout);
+    assert!(shown.contains("serve"), "the same process, still serving: {shown}");
+    assert!(!shown.contains(SERVER) && !shown.contains(ADMIN), "{shown}");
+    let mut c = connect(port);
+    let (status, _, v) = ask(&mut c, "GET", "/v1/health", &format!("Authorization: Bearer {SERVER}\r\n"), "");
+    assert_eq!((status, v["ok"].as_bool()), (200, Some(true)), "{v}");
+}

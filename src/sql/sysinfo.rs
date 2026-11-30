@@ -77,7 +77,7 @@ pub(super) fn call(ctx: &Ctx, f: CtxFn, a: &[Value]) -> Result<Value> {
     Ok(match f {
         // (a SECURITY DEFINER function's current_user is its owner)
         CtxFn::CurrentUser | CtxFn::CurrentRole => {
-            Text(roles::current().map_or_else(|| ctx.user.clone(), |w| w.name.clone()))
+            Text(roles::named().map_or_else(|| ctx.user.clone(), |w| w.name.clone()))
         }
         CtxFn::SessionUser => Text(ctx.session_user.clone()),
         CtxFn::Version => Text(version()),

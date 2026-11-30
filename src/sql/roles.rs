@@ -458,6 +458,15 @@ impl Who {
 thread_local! {
     /// Who the running statement runs as (see `Session::execute`); None: no session, a superuser.
     static WHO: RefCell<Option<Arc<Who>>> = const { RefCell::new(None) };
+    /// While a rule's actions run with its table owner's privileges (see `acting_as_owner`): the role that wrote the
+    /// table, which `current_user` and `current_role` still name, as in Postgres. None otherwise.
+    static INVOKER: RefCell<Option<Option<Arc<Who>>>> = const { RefCell::new(None) };
+}
+
+/// Who `current_user` and `current_role` name: who the statement runs as, but the writer while a rule's actions run
+/// with its table owner's privileges (see `acting_as_owner`).
+pub(crate) fn named() -> Option<Arc<Who>> {
+    INVOKER.with_borrow(Clone::clone).unwrap_or_else(current)
 }
 
 /// Who the running statement runs as, if it isn't a superuser: what the privilege checks check.
@@ -478,19 +487,30 @@ pub(crate) fn may_use_server_files(role: i64) -> bool {
     !super::acl::agents() && current().is_some_and(|w| w.has_privs_of(role))
 }
 
-/// Runs `f` as `who` (a SECURITY DEFINER function's owner), then goes back.
+/// Runs `f` as `who` (a SECURITY DEFINER function's owner), then goes back: `current_user` names `who` there.
 pub(crate) fn acting<T>(who: Option<Arc<Who>>, f: impl FnOnce() -> T) -> T {
-    let before = WHO.replace(who);
-    struct Back(Option<Option<Arc<Who>>>);
+    let before = (WHO.replace(who), INVOKER.replace(None));
+    struct Back(Option<(Option<Arc<Who>>, Option<Option<Arc<Who>>>)>);
     impl Drop for Back {
         fn drop(&mut self) {
-            if let Some(w) = self.0.take() {
+            if let Some((w, i)) = self.0.take() {
                 WHO.set(w);
+                INVOKER.set(i);
             }
         }
     }
     let _back = Back(Some(before));
     f()
+}
+
+/// Runs `f` with table owner `owner`'s privileges (a rule's actions), while `current_user` and `current_role` still
+/// name the role that wrote the table, as Postgres has them.
+pub(crate) fn acting_as_owner<T>(owner: Option<Arc<Who>>, f: impl FnOnce() -> T) -> T {
+    let writer = named();
+    acting(owner, || {
+        INVOKER.set(Some(writer));
+        f()
+    })
 }
 
 /// Sets who the thread's statement runs as, returning who it was (for `restore`).

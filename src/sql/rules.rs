@@ -263,7 +263,8 @@ fn run_rule_sql(db: &Db, branch: &str, table: &str, sql: &str) -> Result<Output>
         Some(_) => rls::owner(&db.view_tx(branch)?, table)?,
         None => None,
     };
-    roles::acting(owner, || {
+    // (with the owner's privileges; `current_user` in it is still the writer, as in Postgres)
+    roles::acting_as_owner(owner, || {
         let mut last = Output::tag("");
         for st in stmts {
             last = st.execute(db, branch, &[], &[])?;

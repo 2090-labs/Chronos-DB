@@ -6527,7 +6527,7 @@ impl Core {
                 row["source_id"].as_str().unwrap_or_default().to_string()
             }
         };
-        ledger::repeated(Some(&*stored), id, &ledger::request(b, &wid, o))
+        ledger::repeated(Some(&*stored), id, &ledger::request(b, &wid, o), &ledger::request_before_ids(b, o))
     }
 
     fn merge_kept_try(&self, b: &str, o: &MergeOptions) -> Result<(usize, Option<u64>)> {
@@ -8269,7 +8269,12 @@ impl Core {
         if let Some(a) = audit.as_ref()
             && let Some((id, request)) = a.operation.as_ref()
             && let Some(done) =
-                ledger::repeated(self.val(&theirs_state, &ledger::op_key(&a.actor, id))?.as_deref(), id, request)?
+                ledger::repeated(
+                    self.val(&theirs_state, &ledger::op_key(&a.actor, id))?.as_deref(),
+                    id,
+                    request,
+                    &ledger::request_before_ids(b, o),
+                )?
         {
             if !locked.is_empty() {
                 *lock(&child.locked) = locked; // unchanged

@@ -30,6 +30,24 @@ pub struct Crypt {
     check: [u8; 32],
 }
 
+/// Zeroes `bytes` so the compiler can't leave the writes out (a key's copy that is no longer needed).
+pub fn wipe<B: AsMut<[u8]> + ?Sized>(bytes: Option<&mut B>) {
+    if let Some(b) = bytes {
+        for x in b.as_mut() {
+            // SAFETY: `x` is a valid, aligned, exclusive reference
+            unsafe { std::ptr::write_volatile(x, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Crypt {
+    fn drop(&mut self) {
+        wipe(Some(&mut self.names));
+        wipe(Some(&mut self.check));
+    }
+}
+
 fn bad(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -40,7 +58,9 @@ fn bad(what: &str) -> io::Error {
 impl Crypt {
     pub fn new(key: &[u8; 32]) -> Crypt {
         let sub = |context: &str| blake3::derive_key(context, key);
-        let aead = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &sub("sonos 2026-09 encryption")).unwrap());
+        let mut sealing = sub("sonos 2026-09 encryption");
+        let aead = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &sealing).unwrap());
+        wipe(Some(&mut sealing));
         Crypt { aead, names: sub("sonos 2026-09 page names"), check: sub("sonos 2026-09 key check") }
     }
 

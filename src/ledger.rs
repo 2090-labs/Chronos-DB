@@ -76,6 +76,16 @@ pub(crate) struct Context {
 /// The digest of a merge request: what an operation id is bound to. With the world's id as well as its name, so a
 /// new world given an old one's name is another request, not the old one's merge again.
 pub(crate) fn request(world: &str, world_id: &str, o: &crate::MergeOptions) -> String {
+    digest(world, Some(world_id), o)
+}
+
+/// `request` as rows written before it bound the world's id (#493) have it: the same request then had this digest,
+/// so a retry of a merge made before the upgrade still finds its result (see `repeated`).
+pub(crate) fn request_before_ids(world: &str, o: &crate::MergeOptions) -> String {
+    digest(world, None, o)
+}
+
+fn digest(world: &str, world_id: Option<&str>, o: &crate::MergeOptions) -> String {
     // each pick with how it settles its row: the same keys settled another way are another request
     let mut picks: Vec<(&String, Json)> = o
         .picks
@@ -90,27 +100,45 @@ pub(crate) fn request(world: &str, world_id: &str, o: &crate::MergeOptions) -> S
         })
         .collect();
     picks.sort_by(|a, b| a.0.cmp(b.0));
-    let r = json!({
-        "world": world,
-        "world_id": world_id,
-        "how": format!("{:?}", o.how),
-        "expected": o.expected,
-        "columns": o.columns,
-        "only_tables": o.only_tables,
-        "only_keys": o.only_keys,
-        "into": o.into,
-        "picks": picks,
-        "confirm_deletes": o.confirm_deletes,
-    });
+    // (each form exactly as it was written: a key moved would change every stored digest)
+    let r = match world_id {
+        Some(world_id) => json!({
+            "world": world,
+            "world_id": world_id,
+            "how": format!("{:?}", o.how),
+            "expected": o.expected,
+            "columns": o.columns,
+            "only_tables": o.only_tables,
+            "only_keys": o.only_keys,
+            "into": o.into,
+            "picks": picks,
+            "confirm_deletes": o.confirm_deletes,
+        }),
+        None => json!({
+            "world": world,
+            "how": format!("{:?}", o.how),
+            "expected": o.expected,
+            "columns": o.columns,
+            "only_tables": o.only_tables,
+            "only_keys": o.only_keys,
+            "into": o.into,
+            "picks": picks,
+            "confirm_deletes": o.confirm_deletes,
+        }),
+    };
     blake3::hash(r.to_string().as_bytes()).to_hex().to_string()
 }
 
 /// For a merge with an operation id: the result stored for it, when the same request was done before (Some), or
 /// None when the id is new. Refused when the id was used for another request.
-pub(crate) fn repeated(stored: Option<&str>, id: &str, request: &str) -> Result<Option<usize>> {
+/// `before_ids` is the request's digest as rows written before #493 have it (`request_before_ids`): a row of that
+/// form matches it too. A row written since never does (its digest holds the world's id), so a new world by an old
+/// name is still another request.
+pub(crate) fn repeated(stored: Option<&str>, id: &str, request: &str, before_ids: &str) -> Result<Option<usize>> {
     let Some(stored) = stored else { return Ok(None) };
     let row: Json = serde_json::from_str(stored).unwrap_or_default();
-    if row["request"].as_str() != Some(request) {
+    let had = row["request"].as_str();
+    if had != Some(request) && had != Some(before_ids) {
         return Err(Error::Constraint {
             code: "23505",
             message: format!(
@@ -224,4 +252,42 @@ pub(crate) fn verify(
         want = seq + 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row written before #493 holds the request's digest without the world's id: a retry finds it (Codex P2 on
+    /// #493). A row written since doesn't match the old form, so a new world by the name is still another request.
+    #[test]
+    fn a_retry_finds_an_operation_written_before_world_ids() {
+        let o = crate::MergeOptions { operation: Some("op-1".into()), ..Default::default() };
+        // the digest exactly as 0.8.0 and before wrote it
+        let old = json!({
+            "world": "w",
+            "how": format!("{:?}", o.how),
+            "expected": o.expected,
+            "columns": o.columns,
+            "only_tables": o.only_tables,
+            "only_keys": o.only_keys,
+            "into": o.into,
+            "picks": Vec::<(String, Json)>::new(),
+            "confirm_deletes": o.confirm_deletes,
+        });
+        let old = blake3::hash(old.to_string().as_bytes()).to_hex().to_string();
+        assert_eq!(request_before_ids("w", &o), old);
+        let row = |request: &str| json!({ "request": request, "merge_id": "m1", "rows": 3 }).to_string();
+        let (now, before) = (request("w", "id-1", &o), request_before_ids("w", &o));
+        assert_eq!(repeated(Some(&row(&old)), "op-1", &now, &before).unwrap(), Some(3), "a row from before");
+        assert_eq!(repeated(Some(&row(&now)), "op-1", &now, &before).unwrap(), Some(3), "a row from since");
+        // a world made again by the name: another request, for a row written since
+        let again = request("w", "id-2", &o);
+        assert!(repeated(Some(&row(&now)), "op-1", &again, &before).is_err());
+        // another request entirely: refused against either form
+        let other = crate::MergeOptions { only_tables: vec!["t".into()], ..o.clone() };
+        let (n2, b2) = (request("w", "id-1", &other), request_before_ids("w", &other));
+        assert!(repeated(Some(&row(&old)), "op-1", &n2, &b2).is_err());
+        assert_eq!(repeated(None, "op-1", &now, &before).unwrap(), None);
+    }
 }

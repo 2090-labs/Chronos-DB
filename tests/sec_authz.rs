@@ -257,3 +257,31 @@ fn what_a_merge_check_finds_reaches_an_agent_values_free() {
     let e = person.run(&db, "merge world w", &[]).unwrap_err();
     assert!(e.message.contains("123-45-6789"), "{}", e.message);
 }
+
+/// A rule's action runs with the table owner's privileges, but `current_user` in it (and in its condition) is still
+/// the role that wrote the table, as in Postgres (Codex P2 on #493).
+#[test]
+fn a_rule_action_names_the_writer_as_current_user() {
+    let (db, mut admin) = (Db::new(), Session::new(MAIN));
+    ok(
+        &db,
+        &mut admin,
+        "create table t (id int primary key); create table who_wrote (id int, writer text, chosen text);
+         create role alice; create role low login; create role other login;
+         alter table t owner to alice; alter table who_wrote owner to alice;
+         grant insert on t to low, other;
+         create rule log as on insert to t do also insert into who_wrote values (new.id, current_user, null);
+         create rule mine as on insert to t where current_user = 'low' do also
+           insert into who_wrote values (new.id, current_role, 'low only')",
+    );
+    let mut low = role(&db, "low");
+    ok(&db, &mut low, "insert into t values (1)");
+    let mut other = role(&db, "other");
+    ok(&db, &mut other, "insert into t values (2)");
+    assert_eq!(
+        rows(&db, &mut admin, "select id, writer, coalesce(chosen, '-') from who_wrote order by id, chosen nulls first"),
+        [["1", "low", "-"], ["1", "low", "low only"], ["2", "other", "-"]]
+    );
+    // the privileges are still the owner's: low may not write who_wrote itself
+    assert_eq!(refused(&db, &mut low, "insert into who_wrote values (9, 'x', null)"), "42501");
+}

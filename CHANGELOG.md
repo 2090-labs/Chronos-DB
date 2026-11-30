@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.9.1 (beta), 2026-11-30
+
+**The last items of the 2026-11-30 review.** Tokens given on the command line leave the process list, the
+database key is wiped from memory once the database is open, and a process holding a key or a token writes no core
+dumps (and on Linux can't be read by a debugger of the same user). `current_user` in a rule names the writer,
+as in Postgres, and an operation id used for a merge before 0.9.0 is answered with its result on a retry. Nothing
+changes in how rows are stored: 0.9.1 opens and writes data format 8 as 0.9.0 does. Built and signed on the
+maintainer's Mac as 0.9.0 was.
+
+- **Tokens on the command line leave the process list.** `chronos serve --token T --admin-token A` starts itself
+  again at once (the same pid) with them as `CHRONOS_TOKEN` / `CHRONOS_ADMIN_TOKEN` instead, so `ps` shows them only
+  for that moment; it says so as it starts. The environment variables remain the way to pass them.
+- **Keys stay in memory only where needed.** With a key or a token, the engine turns off core dumps and, on Linux,
+  is not dumpable (no debugger or `/proc/<pid>/mem` from the same user; `CHRONOS_CORE_DUMPS=1` keeps core dumps).
+  The database key is wiped once the database is open, and the keys derived from it when it closes.
+- **`current_user` in a rule names the writer.** A rule's actions and condition still run with the table owner's
+  privileges, but `current_user` and `current_role` in them now give the role that wrote the table, as in Postgres
+  (they gave the owner). A security-definer function called from a rule still sees its definer.
+- **A retried merge from before world ids still finds its result.** An operation id used for a merge before the
+  request digest named the world's id is answered with its recorded result again, instead of 23505 ("already used
+  for another merge"). Rows written since keep the world's id, so a remade world is still refused.
+
 ## 0.9.0 (beta), 2026-11-30
 
 **Security fixes from the 2026-11-30 review, and confined SQL for gateways.** A static review of 0.8.0 found six
