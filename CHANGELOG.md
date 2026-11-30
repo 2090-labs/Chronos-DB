@@ -11,6 +11,16 @@ as in Postgres, and an operation id used for a merge before 0.9.0 is answered wi
 changes in how rows are stored: 0.9.1 opens and writes data format 8 as 0.9.0 does. Built and signed on the
 maintainer's Mac as 0.9.0 was.
 
+Release checks: the supply-chain step (no advisory, every licence on the list; SBOM attached as
+`chronos-0.9.1.cdx.json`); the release gate (crash points, kill -9 under concurrent merges, simulated interleavings,
+fuzz tests at 100,000 rounds; the cargo-fuzz targets were not run, as for 0.9.0, for want of a nightly toolchain); a
+10-minute soak; the whole suite on the Mac (2,881 tests, 2,873 passed, 8 known failures, none outside
+`tests/known_failures.txt`); the **Linux gate passed** on Ubuntu 24.04, x86_64, against Postgres 16.16 (commit
+6f43f7c: 2,902 tests, 2,890 passed, 12 known failures, 17 skipped; S3 against moto, doctests, the installer test and
+the latency budgets passed; summary attached as `linux-gate-summary.md`). Drivers and ORMs: psycopg, SQLAlchemy,
+Django, Alembic, LangGraph, a pytest fixture, node-postgres, Knex, Prisma, TypeORM, Sequelize, JDBC, Flyway and
+Hibernate passed; pgx and GORM were not run (no Go toolchain on the Mac).
+
 - **Tokens on the command line leave the process list.** `chronos serve --token T --admin-token A` starts itself
   again at once (the same pid) with them as `CHRONOS_TOKEN` / `CHRONOS_ADMIN_TOKEN` instead, so `ps` shows them only
   for that moment; it says so as it starts. The environment variables remain the way to pass them.
