@@ -462,10 +462,30 @@ impl Tenants {
     /// foreign key that is null or leads to no row, or another tenant's. None when its table is shared by every
     /// tenant, or isn't a table: every tenant reads it.
     pub(crate) fn mine(&mut self, v: &View, key: &str, raw: Option<&str>) -> Result<Option<bool>> {
-        self.mine_within(v, key, raw, MOST_HOPS + 1)
+        let get = |k: &str| -> Result<Option<String>> { Ok(v.get(k)?.map(|x| x.to_string())) };
+        self.mine_within(v, key, raw, MOST_HOPS + 1, &get)
     }
 
-    fn mine_within(&mut self, v: &View, key: &str, raw: Option<&str>, hops: usize) -> Result<Option<bool>> {
+    /// `mine`, with every row its foreign keys lead to read by `get`: as a statement's own writes leave them (see
+    /// `tenant_sees`), so a row an ON UPDATE CASCADE moved is followed where it now is.
+    pub(crate) fn mine_by(
+        &mut self,
+        v: &View,
+        key: &str,
+        raw: Option<&str>,
+        get: &dyn Fn(&str) -> Result<Option<String>>,
+    ) -> Result<Option<bool>> {
+        self.mine_within(v, key, raw, MOST_HOPS + 1, get)
+    }
+
+    fn mine_within(
+        &mut self,
+        v: &View,
+        key: &str,
+        raw: Option<&str>,
+        hops: usize,
+        get: &dyn Fn(&str) -> Result<Option<String>>,
+    ) -> Result<Option<bool>> {
         let Some((table, id)) = key.split_once('/') else { return Ok(None) };
         let Some((t, way)) = self.table(v, table)? else { return Ok(None) };
         if way == Reach::Shared {
@@ -475,8 +495,19 @@ impl Tenants {
         let vals = decode_raw(&t, id, raw, None)?;
         let Reach::Through { cols, parent, refs, .. } = way else {
             let Some(i) = t.cols.iter().position(|c| c.name == self.col) else { return Ok(Some(false)) };
-            let got = vals[i].to_json_as(t.cols[i].ty);
-            return Ok(Some(!got.is_null() && crate::scope::same(&got, &self.value)));
+            let ty = t.cols[i].ty;
+            let got = vals[i].to_json_as(ty);
+            // the tenant's value read as the column's type, as its condition's literal is (`Binder::lits_as`): an
+            // uppercase uuid, a padded char(n), a number written as text
+            let want =
+                coerce(Value::from_json(&self.value), ty).map_or_else(|_| self.value.clone(), |w| w.to_json_as(ty));
+            // a char(n)'s trailing blanks don't count, as bpchar's comparisons ignore them (the condition's literal is
+            // read so too: `Binder::lits_as`)
+            let (got, want) = match t.cols[i].chars {
+                Some((_, true)) => (blankless(got), blankless(want)),
+                _ => (got, want),
+            };
+            return Ok(Some(!got.is_null() && crate::scope::same(&got, &want)));
         };
         if hops == 0 {
             return Ok(Some(false));
@@ -487,22 +518,65 @@ impl Tenants {
             return Ok(Some(false));
         };
         let Some(x) = fk_vals(&t, fk, &vals) else { return Ok(Some(false)) };
-        let get = |k: &str| -> Result<Option<String>> { Ok(v.get(k)?.map(|x| x.to_string())) };
-        let Some(pid) = fk_parent_any(v, Some(&p), fk, &x, &get)? else { return Ok(Some(false)) };
+        let Some(pid) = fk_parent_any(v, Some(&p), fk, &x, get)? else { return Ok(Some(false)) };
         // (a partitioned parent's row is in one of its partitions)
         for leaf in hier::row_tables(v, &p)? {
             let pk = row_key(&leaf.name, &pid);
             if let Some(&known) = self.parents.get(&pk) {
                 return Ok(Some(known));
             }
-            if let Some(r) = v.get(&pk)? {
-                let mine = self.mine_within(v, &pk, Some(r.as_ref()), hops - 1)?.unwrap_or(false);
+            if let Some(r) = get(&pk)? {
+                let mine = self.mine_within(v, &pk, Some(r.as_ref()), hops - 1, get)?.unwrap_or(false);
                 self.parents.insert(pk, mine);
                 return Ok(Some(mine));
             }
         }
         Ok(Some(false))
     }
+}
+
+/// The running statement's agent's tenant (see `tenant`) as `{"column": c, "value": v}` (see `scope::tenant`), read
+/// back from its condition (`"org_id" = 42`, as `Agent::tenant_sql` writes it). None: no tenant, or a condition not
+/// written that way.
+fn tenant_json(cond: &str) -> Option<Json> {
+    // the column, in double quotes (a quote in it doubled), then ` = ` and the value as SQL writes it
+    let rest = cond.strip_prefix('"')?;
+    let mut at = 0;
+    let end = loop {
+        let q = at + rest[at..].find('"')?;
+        if rest[q + 1..].starts_with('"') {
+            at = q + 2;
+        } else {
+            break q;
+        }
+    };
+    let col = rest[..end].replace("\"\"", "\"");
+    let lit = rest[end + 1..].strip_prefix(" = ")?;
+    let value = crate::scope::tenant(&Json::String(format!("x = {lit}"))).ok()?["value"].clone();
+    (!col.is_empty()).then(|| serde_json::json!({ "column": col, "value": value }))
+}
+
+/// For an agent held to a tenant (see `tenant`): whether row `id` of `parent` (or of one of its partitions or
+/// children), as `get` reads keys, is one its reads find: the tenant's, or a row of a table every tenant shares. The
+/// parent a foreign key's values lead to counts only when it is (see `fk_parent_seen`): a row of another tenant's is,
+/// to this agent, not there, so a foreign key can neither tie its rows to another tenant's nor tell it whether another
+/// tenant's key exists. True for no tenant. False for a condition it can't read back (held, and refused, rather than
+/// let through).
+pub(crate) fn tenant_sees(
+    v: &View,
+    parent: &Table,
+    id: &str,
+    get: &dyn Fn(&str) -> Result<Option<String>>,
+) -> Result<bool> {
+    let Some(cond) = tenant() else { return Ok(true) };
+    let Some(mut tenants) = tenant_json(&cond).as_ref().and_then(Tenants::new) else { return Ok(false) };
+    for leaf in hier::row_tables(v, parent)? {
+        let key = row_key(&leaf.name, id);
+        if let Some(raw) = get(&key)? {
+            return Ok(tenants.mine_by(v, &key, Some(&raw), get)?.unwrap_or(true));
+        }
+    }
+    Ok(false)
 }
 
 /// For an agent held to a tenant, reads that hold every tenant's values and can't be filtered to its rows (r3 batch
@@ -2408,5 +2482,13 @@ fn roles_sql(reg: &roles::Registry, oid: i64) -> String {
     match oid {
         PUBLIC => "public".into(),
         o => ident(&reg.name_of(o)),
+    }
+}
+
+/// A char(n) value as bpchar compares it: without its trailing blanks.
+fn blankless(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(s.trim_end_matches(' ').to_string()),
+        v => v,
     }
 }

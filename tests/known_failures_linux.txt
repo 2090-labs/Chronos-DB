@@ -17,12 +17,15 @@
 #   settings, builtin_functions_in_pg_proc.
 # - Its libxml writes a namespace node from xpath() as the bare URI, the Mac's as ` xmlns:foo="uri"`, which #454
 #   follows: xml_functions_as_postgres_writes_them.
+# - The packaged server has 10 operators above oid 16384 (pg_operator), where Chronos has none; not traced:
+#   reg_types_and_settings_tables (checked 2026-12-01 on the 0.9.2 gate, run 46497148098).
 chronos::all	pgdiff::builtin_functions_in_pg_proc
 chronos::all	pgdiff::collations_through_subqueries_matviews_and_ordered_sets
 chronos::all	pgdiff::icu_locales_postgres_refuses_or_rewrites
 chronos::all	pgdiff::pgcrypto_digests_and_hmacs
 chronos::all	pgdiff::pgcrypto_pgp_symmetric
 chronos::all	pgdiff::reg_type_columns
+chronos::all	pgdiff::reg_types_and_settings_tables
 chronos::all	pgdiff::reg_types_cast_and_compare_as_oids
 chronos::all	pgdiff::reg_types_read_names_and_oids
 chronos::all	pgdiff::settings

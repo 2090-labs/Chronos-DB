@@ -996,6 +996,18 @@ fn place(seg: u64, off: u64) -> [u8; 16] {
 /// starts. None: no whole frame there (a torn tail, the zeros written ahead of the records, or
 /// corruption). Err: whole, but it doesn't decrypt (tampered with, or another key's).
 fn frame_at<'a>(buf: &'a [u8], seg: u64, off: usize, c: Option<&Crypt>) -> Option<io::Result<(Cow<'a, [u8]>, usize)>> {
+    frame_in(buf, 0, seg, off, c)
+}
+
+/// `frame_at` in part of a segment: `buf` its bytes from `base` on, `off` and where the next record starts counted in
+/// `buf` (a record is sealed with its place in the whole segment).
+fn frame_in<'a>(
+    buf: &'a [u8],
+    base: usize,
+    seg: u64,
+    off: usize,
+    c: Option<&Crypt>,
+) -> Option<io::Result<(Cow<'a, [u8]>, usize)>> {
     let h = buf.get(off..off + 8)?;
     let len = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     if len == 0 {
@@ -1005,7 +1017,7 @@ fn frame_at<'a>(buf: &'a [u8], seg: u64, off: usize, c: Option<&Crypt>) -> Optio
     let p = buf.get(off + 8..off + 8 + len).filter(|p| crc32fast::hash(p) == crc)?;
     let next = off + 8 + len;
     Some(match c {
-        Some(c) => c.open(&place(seg, off as u64), p, "a log record").map(|p| (Cow::Owned(p), next)),
+        Some(c) => c.open(&place(seg, (base + off) as u64), p, "a log record").map(|p| (Cow::Owned(p), next)),
         None => Ok((Cow::Borrowed(p), next)),
     })
 }
@@ -1569,21 +1581,27 @@ pub(crate) fn check_log(dir: &Path, c: Option<&Crypt>) -> io::Result<u64> {
     Ok(records)
 }
 
+/// How much of a log segment the scrub reads at a time: it paces itself (and sees a database closing) between reads,
+/// and holds about this much of a segment in memory (a bigger record whole).
+const SCRUB_READ: usize = 1 << 20;
+
 /// The scrub's read of the log (see `scrub`): every record checked as `check_log` checks it, but beside a running
 /// database, so a segment a checkpoint removed meanwhile is skipped and the last one (maybe being written) is read only
-/// up to its first frame that doesn't read whole. `pace` is told each segment's bytes once read; false stops. Returns
-/// the records read and each segment's fault (the first, in a segment that has one).
+/// up to its first frame that doesn't read whole. Each segment is read `SCRUB_READ` bytes at a time, and `pace` is
+/// told each read's bytes; false stops. Returns the records read and each segment's fault (the first, in a segment
+/// that has one).
 pub(crate) fn scrub_log(
     dir: &Path,
     c: Option<&Crypt>,
     pace: &mut dyn FnMut(u64) -> bool,
 ) -> io::Result<(u64, Vec<String>)> {
+    use std::io::Read;
     let segs = segments(dir)?;
     let (mut records, mut bad) = (0, vec![]);
     for (i, &s) in segs.iter().enumerate() {
         let path = seg_path(dir, s);
-        let buf = match fs::read(&path) {
-            Ok(b) => b,
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // (checkpointed and removed meanwhile)
             Err(e) => {
                 bad.push(format!("{}: {e}", path.display()));
@@ -1591,9 +1609,35 @@ pub(crate) fn scrub_log(
             }
         };
         let last = i + 1 == segs.len();
-        let mut off = 0;
-        while off < buf.len() {
-            match frame_at(&buf, s, off, c) {
+        // the segment's bytes from `base` on that are read and not yet checked, in `buf`, its next record at `off`
+        let (mut buf, mut base, mut off, mut end) = (Vec::new(), 0, 0, false);
+        loop {
+            // (what the record at `off` needs in `buf`: its header, then the length that says)
+            let need = match buf.get(off..off + 8) {
+                Some(h) => 8 + u32::from_le_bytes(h[..4].try_into().unwrap()) as usize,
+                None => 8,
+            };
+            if buf.len() - off < need && !end {
+                buf.drain(..off);
+                base += off;
+                off = 0;
+                let n = match (&mut file).take(SCRUB_READ as u64).read_to_end(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        bad.push(format!("{}: {e}", path.display()));
+                        break;
+                    }
+                };
+                end = n < SCRUB_READ;
+                if !pace(n as u64) {
+                    return Ok((records, bad));
+                }
+                continue;
+            }
+            if off >= buf.len() {
+                break;
+            }
+            match frame_in(&buf, base, s, off, c) {
                 Some(Ok((p, next))) if decode_all(&p).is_some() => off = next,
                 _ if last => break,
                 Some(Err(e)) => {
@@ -1601,14 +1645,11 @@ pub(crate) fn scrub_log(
                     break;
                 }
                 _ => {
-                    bad.push(corrupt(&path, off).to_string());
+                    bad.push(corrupt(&path, base + off).to_string());
                     break;
                 }
             }
             records += 1;
-        }
-        if !pace(buf.len() as u64) {
-            break;
         }
     }
     Ok((records, bad))

@@ -177,3 +177,84 @@ fn world_sets_not_null_main_null_refused() {
     sql(&db, "merge world w");
     assert_eq!(fails(&db, "insert into n values (3, null)").0, "23502");
 }
+
+/// A world adds a function and a CHECK that calls it while main inserts a row breaking it: the merge checks main's
+/// rows calling the function as the world merged has it (main hasn't got it yet), so the merge is refused for the
+/// row, not for a function it can't find. Without the row it merges.
+#[test]
+fn world_adds_check_calling_its_own_function() {
+    let db = Db::new();
+    sql(&db, "create table f (id int primary key, v int)");
+    sql(&db, "insert into f values (1, 5)");
+    db.fork(MAIN, "w").unwrap();
+    on(
+        &db,
+        "w",
+        "create function positive(n int) returns bool language sql immutable as $$ select n > 0 $$;
+         alter table f add constraint f_positive check (positive(v))",
+    );
+    sql(&db, "insert into f values (2, -1)");
+    let (code, msg) = fails(&db, "merge world w");
+    assert_eq!(code, "23514", "{msg}");
+    sql(&db, "update f set v = 1 where id = 2");
+    sql(&db, "merge world w");
+    assert_eq!(fails(&db, "insert into f values (3, -2)").0, "23514");
+}
+
+/// Main replaces a function a CHECK calls after a world forks (`positive` now asks for more than 10), and the world,
+/// which didn't touch the function, inserts a row its old body takes: the merge checks the row with the function as
+/// the merged state has it (main's), and refuses it. And a function and CHECK only main made are found by the merge
+/// of a world that hasn't got them. (Codex P1 on #513)
+#[test]
+fn merge_checks_call_the_merged_states_functions() {
+    let db = Db::new();
+    sql(
+        &db,
+        "create function positive(n int) returns bool language sql immutable as $$ select n > 0 $$;
+         create table g (id int primary key, v int, constraint g_positive check (positive(v)))",
+    );
+    db.fork(MAIN, "w").unwrap();
+    sql(&db, "create or replace function positive(n int) returns bool language sql immutable as $$ select n > 10 $$");
+    on(&db, "w", "insert into g values (1, 5)");
+    let (code, msg) = fails(&db, "merge world w");
+    assert_eq!(code, "23514", "{msg}");
+    on(&db, "w", "update g set v = 50 where id = 1");
+    sql(&db, "merge world w");
+    // a function and a CHECK main made after the fork
+    db.fork(MAIN, "x").unwrap();
+    sql(
+        &db,
+        "create function small(n int) returns bool language sql immutable as $$ select n < 100 $$;
+         alter table g add constraint g_small check (small(v))",
+    );
+    on(&db, "x", "insert into g values (2, 500)");
+    let (code, msg) = fails(&db, "merge world x");
+    assert_eq!(code, "23514", "{msg}");
+    on(&db, "x", "update g set v = 20 where id = 2");
+    sql(&db, "merge world x");
+    assert_eq!(count(&db, "select sum(v) from g"), 70);
+}
+
+/// Both sides change functions: main replaces the one a CHECK calls (`positive` now asks for more than 10) and the
+/// world another (`other`). The merged state has main's `positive` and the world's `other`, neither side's set whole,
+/// and the CHECK calls the merged state's: the world's row its old body takes is refused (TODOS: "A merge's CHECKs
+/// when both sides changed functions").
+#[test]
+fn merge_checks_call_the_merged_states_functions_when_both_sides_changed_them() {
+    let db = Db::new();
+    sql(
+        &db,
+        "create function positive(n int) returns bool language sql immutable as $$ select n > 0 $$;
+         create function other(n int) returns int language sql immutable as $$ select n $$;
+         create table g (id int primary key, v int, constraint g_positive check (positive(v)))",
+    );
+    db.fork(MAIN, "w").unwrap();
+    sql(&db, "create or replace function positive(n int) returns bool language sql immutable as $$ select n > 10 $$");
+    on(&db, "w", "create or replace function other(n int) returns int language sql immutable as $$ select n + 1 $$");
+    on(&db, "w", "insert into g values (1, 5)");
+    let (code, msg) = fails(&db, "merge world w");
+    assert_eq!(code, "23514", "{msg}");
+    on(&db, "w", "update g set v = 50 where id = 1");
+    sql(&db, "merge world w");
+    assert_eq!(count(&db, "select other(1)"), 2);
+}

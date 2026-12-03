@@ -1,6 +1,6 @@
 //! Second storage review: a checkpoint that fails after the log moved on is retried, the log
 //! corrupt inside its last segment refuses to open instead of losing what follows, a corrupt
-//! settings file is an error rather than no settings, and (with `--features s3`) a lease taken by
+//! settings file is an error rather than no settings, and a lease taken by
 //! an open that fails goes back. Pages, remote listing and old-format unique entries are unit
 //! tests in `src/pages.rs`, `src/remote.rs` and `src/sql.rs`.
 
@@ -108,7 +108,6 @@ fn a_corrupt_settings_file_is_an_error() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-#[cfg(feature = "s3")]
 mod remote {
     use super::*;
 

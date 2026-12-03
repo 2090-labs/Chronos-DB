@@ -340,3 +340,30 @@ fn a_graph_per_distance_finds_the_true_neighbours() {
         assert!(hit as f32 / total as f32 >= 0.95, "{m:?}: held-out recall {hit}/{total}");
     }
 }
+
+/// Right after a burst of writes every query of a table misses the cached search index at once: one of them
+/// builds the new index and the others wait for it, instead of each reading and indexing the whole table.
+#[test]
+fn queries_that_miss_together_build_one_index() {
+    use chronos::{Db, Query};
+    use serde_json::json;
+    let db = Db::new();
+    let put = |v: u64| {
+        let rows: Vec<(String, String)> =
+            (0..5000).map(|i| (format!("docs/{i:05}"), json!({ "team": i % 10, "v": v }).to_string())).collect();
+        db.batch("main", &rows.iter().map(|(k, v)| (k.as_str(), Some(v.as_str()))).collect::<Vec<_>>()).unwrap();
+    };
+    put(0);
+    let q = Query { table: "docs".into(), filters: vec![("team".into(), json!(3))], k: 10, ..Default::default() };
+    let total = db.find("main", &q).unwrap().0;
+    assert_eq!(total, 500);
+    // every row changed: the cached index is too far behind to catch up from
+    put(1);
+    let before = db.search_index_builds();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| assert_eq!(db.find("main", &q).unwrap().0, total));
+        }
+    });
+    assert_eq!(db.search_index_builds() - before, 1, "eight queries that missed together built one index");
+}

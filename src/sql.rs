@@ -3579,6 +3579,20 @@ fn find_named(name: &str, kind: Kind) -> String {
     on_path(name, kind).unwrap_or_else(|| name.into())
 }
 
+/// Whether a type `name` made in a schema the running session's search_path puts before pg_catalog shadows the
+/// built-in type of that catalog name (`set search_path = app, pg_catalog` with `app.int4`), as Postgres finds it
+/// first. False with pg_catalog first (named first, or not named: searched first).
+fn type_before_catalog(name: &str) -> bool {
+    let Some((schemas, catalog)) = PATH.with_borrow(|p| p.as_ref().map(|p| (p.schemas.clone(), p.catalog))) else {
+        return false;
+    };
+    catalog > 0
+        && with_path_view(|v| {
+            schemas.iter().take(catalog).any(|s| has_object(v, &qualify(s, name), Kind::Type).unwrap_or(false))
+        })
+        .unwrap_or(false)
+}
+
 /// Before a call's plain name, kept as written so that the functions it may mean are looked up along the search_path
 /// when the call is bound or run (see `functions::named`), not when it was parsed: a function body parsed once sees
 /// overloads made after. No identifier holds it.
@@ -7680,6 +7694,8 @@ enum ConstraintDef {
     Unique {
         name: Option<String>,
         cols: Vec<String>,
+        /// INCLUDE (columns)
+        include: Vec<String>,
         /// NULLS NOT DISTINCT: two nulls count as equal
         nnd: bool,
         /// USING INDEX TABLESPACE name: where its index is kept (see `tablespace`)
@@ -19526,14 +19542,15 @@ impl Parser {
             let nnd = self.nulls_not_distinct()?;
             self.expect_sym("(")?;
             let cols = self.names()?;
-            // INCLUDE (columns): what its index could answer from, which is not kept here
+            // INCLUDE (columns): its index holds them too
+            let mut include = vec![];
             if self.kw("include") {
                 self.expect_sym("(")?;
-                self.names()?;
+                include = self.names()?;
             }
             let space = self.constraint_space()?;
             let defer = self.key_deferral()?;
-            return Ok(Some(ConstraintDef::Unique { name, cols, nnd, space, defer }));
+            return Ok(Some(ConstraintDef::Unique { name, cols, include, nnd, space, defer }));
         }
         if self.kw("foreign") {
             self.expect_kw("key")?;
@@ -19885,6 +19902,7 @@ impl Parser {
                 c.constraints.push(ConstraintDef::Unique {
                     name: named.take(),
                     cols: vec![c.name.clone()],
+                    include: vec![],
                     nnd,
                     space,
                     defer,
@@ -20194,8 +20212,12 @@ impl Parser {
             Some(Tok::Word(w)) if schema.is_none() => w.clone(),
             Some(Tok::Ident(w)) if w == "char" && schema.is_none() => w.clone(), // "char", the catalog's one-letter type
             // a built-in type by its catalog name, quoted: `"regtype"`, `"int4"` (a type made with that name is shadowed by
-            // it, as pg_catalog comes first on Postgres's search path)
-            Some(Tok::Ident(w)) if schema.is_none() && !public && catalog::is_builtin_typname(w) => w.clone(),
+            // it, as pg_catalog comes first on Postgres's search path, unless the path names a schema with one before it)
+            Some(Tok::Ident(w))
+                if schema.is_none() && !public && catalog::is_builtin_typname(w) && !type_before_catalog(w) =>
+            {
+                w.clone()
+            }
             Some(Tok::Word(_) | Tok::Ident(_)) => {
                 // an enum made with CREATE TYPE, known here by name only (see `resolve_type`)
                 let at = self.i;
@@ -25211,6 +25233,9 @@ pub(crate) enum Using {
 struct Unique {
     name: String,
     cols: Vec<u32>,
+    /// INCLUDE (columns) of a UNIQUE constraint, by id: its index holds them too, so dropping one drops the
+    /// constraint. (One CREATE UNIQUE INDEX made keeps its INCLUDE in its index, `btree::Index::include`.)
+    include: Vec<u32>,
     /// NULLS NOT DISTINCT: two nulls clash (a key holds them as it holds any value)
     nnd: bool,
     /// the table's primary key, kept as a unique constraint (over NOT NULL columns): one on text in a nondeterministic
@@ -25351,9 +25376,15 @@ fn with_calls_inlined(e: Expr, schema: &str) -> Result<Expr> {
     if !calls {
         return Ok(e);
     }
-    match catalog::world_owner() {
-        Ok(_) => catalog::with_world_view(|v| functions::inline_row_calls(v, &e, schema)),
-        Err(_) => Ok(e),
+    let Ok((core, _)) = catalog::world_owner() else { return Ok(e) };
+    // (a merge's constraints checked: the functions inlined are the merged state's, see `in_merged`)
+    let merged = MERGED.with_borrow(|m| m.as_ref().filter(|m| m.0 == core.uid).map(|(_, born, s)| (*born, s.clone())));
+    match merged {
+        Some((born, s)) => {
+            let v = View { core: &core, born, s, branch: String::new(), reads: None };
+            functions::inline_row_calls(&v, &e, schema)
+        }
+        None => catalog::with_world_view(|v| functions::inline_row_calls(v, &e, schema)),
     }
 }
 
@@ -26696,6 +26727,7 @@ fn parse_schema(name: &str, s: &str) -> Result<Table> {
             .map(|u| Unique {
                 name: u["name"].as_str().unwrap_or_default().into(),
                 cols: ids(&u["cols"]).unwrap_or_default(),
+                include: ids(&u["include"]).unwrap_or_default(),
                 nnd: u["nnd"].as_bool().unwrap_or(false),
                 primary: u["primary"].as_bool().unwrap_or(false),
                 deferrable: u["deferrable"].as_bool().unwrap_or(false),
@@ -26920,6 +26952,21 @@ fn defer_trigger(table: &str, trigger: &str, ev: functions::Event, old: Option<&
             new.map(<[Value]>::to_vec),
         ));
     }
+}
+
+/// `f` with the running statement's session context (see `Ctx`) `ctx` in place of its own, where there is one.
+fn in_ctx<T>(ctx: Option<Arc<Ctx>>, f: impl FnOnce() -> T) -> T {
+    let Some(ctx) = ctx else { return f() };
+    let was = STOP.with_borrow_mut(|s| s.as_mut().map(|s| std::mem::replace(&mut s.ctx, Some(ctx))));
+    let out = f();
+    if let Some(was) = was {
+        STOP.with_borrow_mut(|s| {
+            if let Some(s) = s.as_mut() {
+                s.ctx = was;
+            }
+        });
+    }
+    out
 }
 
 /// Fires the AFTER triggers a transaction put off (see `defer_trigger`), in the order they were put off, on its
@@ -27225,7 +27272,7 @@ fn verify_deferred(v: &View, notes: &[(String, String, String)]) -> Result<()> {
         }
         let Some(x) = fk_vals(&t, f, &vals) else { continue }; // set null since
         let get = |k: &str| -> Result<Option<String>> { Ok(v.get(k)?.map(|x| x.to_string())) };
-        if fk_parent_any(v, load(v, &f.table)?.as_ref(), f, &x, &get)?.is_none() {
+        if fk_parent_seen(v, load(v, &f.table)?.as_ref(), f, &x, &get)?.is_none() {
             return Err(err_fk_missing(&t, f, id, &x));
         }
     }
@@ -27780,6 +27827,23 @@ fn fk_parent_any(
     Ok(None)
 }
 
+/// `fk_parent_any`, as the running statement's agent sees the parent's rows: for one held to a tenant, a row that
+/// isn't the tenant's is not there (see `rls::tenant_sees`), and the check fails as for no row (23503). What a
+/// statement's writes and a deferred check are held to; a merge's checks see every row.
+fn fk_parent_seen(
+    v: &View,
+    parent: Option<&Table>,
+    f: &Fk,
+    x: &[Value],
+    get: &dyn Fn(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let Some(id) = fk_parent_any(v, parent, f, x, get)? else { return Ok(None) };
+    match parent {
+        Some(p) if !rls::tenant_sees(v, p, &id, get)? => Ok(None),
+        _ => Ok(Some(id)),
+    }
+}
+
 /// 23503: row `id` of `t` has values `x` in foreign key `f`, and no row of its table has them.
 /// Whether a MATCH FULL foreign key's columns are some null and some not (all null passes).
 fn mixes_nulls(t: &Table, f: &Fk, vals: &[Value]) -> bool {
@@ -27913,10 +27977,15 @@ pub(crate) fn reindex(
 ) -> Result<Vec<(String, Option<crate::Val>)>> {
     // (with the composite types as the merged state's rows have them: not those of the world a session runs in, nor
     // of another database)
-    let run = || userdefs::in_world(v, || reindex_in(v, before, keys));
+    merge_world(v, world, || userdefs::in_world(v, || reindex_in(v, before, keys)))
+}
+
+/// `f` with user functions found in `world` (see `reindex`), as a merge's index expressions and constraints call them:
+/// a merge at COMMIT runs outside any statement's world. Empty: the running statement's.
+fn merge_world<T>(v: &View, world: &str, f: impl FnOnce() -> T) -> T {
     match v.core.me.get().and_then(std::sync::Weak::upgrade) {
-        Some(core) if !world.is_empty() => catalog::in_world(&core, world, run),
-        _ => run(),
+        Some(core) if !world.is_empty() => catalog::in_world(&core, world, f),
+        _ => f(),
     }
 }
 
@@ -28441,6 +28510,37 @@ fn noting_cascades<T>(f: impl FnOnce() -> Result<T>) -> Result<(T, Vec<Cascaded>
     Ok((out?, rows))
 }
 
+thread_local! {
+    /// Writes replayed from a source that already holds them (see `replica`): foreign keys neither checked nor acted on.
+    static REPLICA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Rows written as their source keeps them (see `kept`): NOT VALID foreign keys not checked on them.
+    static KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with NOT VALID foreign keys unchecked on the rows it writes, the valid ones checked and every foreign key's
+/// ON DELETE and ON UPDATE actions carried out as ever: for rows written as their source keeps them (a tenant's load,
+/// `attach::load_tenant`), where a NOT VALID key doesn't bind an old row it finds without its parent, and the source
+/// would leave it.
+pub(crate) fn kept<T>(f: impl FnOnce() -> T) -> T {
+    let was = KEPT.replace(true);
+    let out = f();
+    KEPT.set(was);
+    out
+}
+
+/// Runs `f` with every foreign key's triggers off, as `DISABLE TRIGGER ALL` turns a table's off (`Table::ri_off`), or
+/// as Postgres's `session_replication_role = replica` does: no row's parent is checked, and deleting or changing a
+/// referenced row touches nothing that references it (no CASCADE, SET NULL or RESTRICT). For a refresh, which writes
+/// main's rows as its source has them: the source checked them and carried out the actions already, and a child it
+/// moved or kept is among the rows written (`attach::store`), so carrying them out again here would delete or change
+/// rows the source has. UNIQUE constraints and CHECKs hold as ever.
+pub(crate) fn replica<T>(f: impl FnOnce() -> T) -> T {
+    let was = REPLICA.replace(true);
+    let out = f();
+    REPLICA.set(was);
+    out
+}
+
 /// Keeps UNIQUE and FOREIGN KEY constraints for the rows under `changed` keys: `v` is the branch
 /// before the statement, `writes` its changes. It carries out ON DELETE and ON UPDATE actions
 /// (adding to `writes`), refuses what breaks a constraint, and writes the index rows.
@@ -28597,7 +28697,9 @@ fn enforce_in(
         for child in &tables {
             for fk in child.fks.iter().filter(|f| f.table == t.name || above.contains(&f.table.as_str())) {
                 // (the actions are the referenced table's triggers: off, nothing that references it is touched)
-                if t.ri_off.iter().any(|k| k.split_once('/') == Some((child.name.as_str(), fk.name.as_str()))) {
+                if REPLICA.get()
+                    || t.ri_off.iter().any(|k| k.split_once('/') == Some((child.name.as_str(), fk.name.as_str())))
+                {
                     continue;
                 }
                 // the values the rows referencing this one name, and what they become: nothing
@@ -28646,6 +28748,20 @@ fn enforce_in(
                     if cis.iter().zip(&key).any(|(&ci, k)| compare(&vals[ci], k).ok() != Some(Ordering::Equal)) {
                         continue; // no longer points here
                     }
+                    // for an agent held to a tenant, a row of another tenant's (one its reads don't find): its
+                    // action is refused, as RESTRICT, rather than carried out on a row the agent may not write, and
+                    // the refusal names no row of it (Postgres's foreign keys ignore row security as well: the
+                    // refusal itself is the one thing the agent learns)
+                    // (judged on the rows as they were before the statement, as the child, and the parent it reaches
+                    // its tenant through, may be moving in it; a row the statement itself wrote is the agent's)
+                    let others = rls::tenant().is_some() && {
+                        let was = |k: &str| -> Result<Option<String>> { Ok(v.get(k)?.map(|x| x.to_string())) };
+                        was(&ck)?.is_some() && !rls::tenant_sees(v, child, &cid, &was)?
+                    };
+                    let action = match action {
+                        FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault if others => FkAction::Restrict,
+                        a => a,
+                    };
                     // the row an action changes fires the table's triggers (see `CASCADED`), but for BEFORE ROW
                     // ones, which may change or skip it: those, and any outside an UPDATE or DELETE, are refused
                     let event = match (action, &new_key) {
@@ -28707,7 +28823,7 @@ fn enforce_in(
                                 con,
                                 rel_part(&owner)
                             );
-                            let hint = rls::may_show_key(&t.name).then(|| {
+                            let hint = (!others && rls::may_show_key(&t.name)).then(|| {
                                 format!(
                                     "{}/{} is still referenced from {}/{}: delete or change those rows first.",
                                     t.name,
@@ -28875,7 +28991,9 @@ fn enforce_in(
         for f in &t.fks {
             // (a NOT VALID foreign key holds for the rows written from now on: one this statement doesn't
             // write is left as it is; one whose triggers are off checks nothing)
-            let unchecked = t.ri_off.contains(&f.name) || (!f.valid && !pending.contains_key(k));
+            let unchecked = REPLICA.get()
+                || t.ri_off.contains(&f.name)
+                || (!f.valid && (KEPT.get() || !pending.contains_key(k)));
             if mixes_nulls(t, f, &vals) && !unchecked {
                 if put_off(f, &t.name, id) {
                     continue;
@@ -28888,14 +29006,16 @@ fn enforce_in(
             }
             if unchecked {
                 // (not checked: its entry is kept below all the same)
-            } else if f.refs.is_empty() {
+            } else if f.refs.is_empty() && rls::tenant().is_none() {
                 let target = tables.iter().find(|p| p.name == f.table);
                 let there = |k: &str| -> Result<Option<String>> { now(&pending, k) };
-                if fk_parent_any(v, target, f, &x, &there)?.is_none() && !put_off(f, &t.name, id) {
+                if fk_parent_seen(v, target, f, &x, &there)?.is_none() && !put_off(f, &t.name, id) {
                     return Err(err_fk_missing(t, f, id, &x));
                 }
             } else {
-                // a UNIQUE column's holder is known once every row's entries are: see below
+                // a UNIQUE column's holder is known once every row's entries are: see below (and for an agent held
+                // to a tenant, whether the parent is the tenant's may follow its own keys through a UNIQUE column's
+                // entry this statement writes: see `rls::tenant_sees`)
                 late.push((t, f, id.to_string(), x));
             }
             if let Some(key) = ref_key(t, f, &vals, id) {
@@ -28911,7 +29031,7 @@ fn enforce_in(
             }
         };
         let parent = tables.iter().find(|p| p.name == f.table);
-        if fk_parent_any(v, parent, f, &x, &get)?.is_none() && !put_off(f, &t.name, &id) {
+        if fk_parent_seen(v, parent, f, &x, &get)?.is_none() && !put_off(f, &t.name, &id) {
             return Err(err_fk_missing(t, f, &id, &x));
         }
     }
@@ -29177,10 +29297,49 @@ fn row_from_json(
 /// Checks a merge in the merged state `v` (index rows merged along with the rows; `before` is
 /// the parent as it was): each changed row holds its unique values and has its parents, no row
 /// references a removed one, and a unique value that changed hands wasn't taken from a row that
-/// still has it (as when one side wins a conflict by choice).
-pub(crate) fn check_merge(v: &View, before: &View, keys: &[String]) -> Result<()> {
-    // (its rows read with the composite types as the merged state has them: see `reindex`)
-    userdefs::in_world(v, || check_merge_in(v, before, keys, &HashSet::new()))
+/// still has it (as when one side wins a conflict by choice). `world`: the world merged, `into` the one it goes into
+/// (empty: the same); a CHECK's functions are the merged state's (see `in_merged`), run in the world `check_world`
+/// says.
+pub(crate) fn check_merge(v: &View, before: &View, keys: &[String], world: &str, into: &str) -> Result<()> {
+    // (its rows read with the composite types as the merged state has them)
+    let world = check_world(v, before, world, into)?;
+    merge_world(v, world, || {
+        userdefs::in_world(v, || in_merged(v, || check_merge_in(v, before, keys, &HashSet::new())))
+    })
+}
+
+thread_local! {
+    /// A merge's result while its constraints are checked (see `in_merged`): its database's uid, and when its world
+    /// was born and the state.
+    static MERGED: std::cell::RefCell<Option<(u64, u64, crate::State)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `f`, with the user functions a CHECK calls where no query runs it (see `call_alone`) found in, and reading, the
+/// merged state `v` itself: neither world's rows of them are the merge's when both sides changed functions (main
+/// replaced one since the fork, the world another), as the world merged still has main's old ones.
+fn in_merged<T>(v: &View, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<(u64, u64, crate::State)>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            MERGED.set(self.0.take());
+        }
+    }
+    let _back = Back(MERGED.replace(Some((v.core.uid, v.born, v.s.clone()))));
+    f()
+}
+
+/// The world whose functions a merge's CHECKs run in (the catalog's, regclass's), close to the merged state's (`v`):
+/// the world merged into (`into`, as `before` has it) when the merge leaves the functions as they are there, the world
+/// merged (`world`) when it changes them. The functions themselves are found in `v` (see `in_merged`).
+fn check_world<'a>(v: &View, before: &View, world: &'a str, into: &'a str) -> Result<&'a str> {
+    if into.is_empty() || into == world {
+        return Ok(world);
+    }
+    let prefix = format!("{}/", functions::FUNCTIONS);
+    let rows = |v: &View| -> Result<Vec<(String, String)>> {
+        Ok(v.prefix(&prefix)?.map(|r| r.map(|(k, x)| (k, x.to_string()))).collect::<std::result::Result<_, _>>()?)
+    };
+    Ok(if rows(v)? == rows(before)? { into } else { world })
 }
 
 /// `reindex` and `check_merge` for a part of the rows (`keys`) of a merge whose result is the merging side's own state
@@ -29193,6 +29352,7 @@ pub(crate) fn check_published(
     before: &View,
     keys: &[String],
     world: &str,
+    into: &str,
 ) -> Result<Vec<(String, Option<crate::Val>)>> {
     let fresh: HashSet<String> = keys
         .iter()
@@ -29202,10 +29362,12 @@ pub(crate) fn check_published(
         .collect();
     let mut shown: Vec<String> = keys.to_vec();
     shown.retain(|k| k.strip_prefix(&format!("{SCHEMAS}/")).is_none_or(|t| !fresh.contains(t)));
-    // (both with the composite types as the merged state has them, found once: see `reindex`)
+    // (both with the composite types as the merged state has them, found once; index expressions call the functions
+    // of `world` (see `reindex`), CHECKs the merged state's, in the world `check_world` says)
+    let checks = check_world(v, before, world, into)?;
     userdefs::in_world(v, || {
         let entries = reindex(v, before, &shown, world)?;
-        check_merge_in(v, before, keys, &fresh)?;
+        merge_world(v, checks, || in_merged(v, || check_merge_in(v, before, keys, &fresh)))?;
         Ok(entries)
     })
 }
@@ -29637,6 +29799,88 @@ fn left_referencing(
     Ok(None)
 }
 
+/// The rows of tables `tables` of `v` whose foreign key finds no row it references, as lines naming the row, the key and
+/// the values (`most` at most): `violations`'s foreign-key check, for those tables alone. What a refresh that replays
+/// its rows with foreign keys off (`replica`) checks before it commits, when its batch may lack a parent
+/// (`attach::store_whole_checked`). A NOT VALID foreign key leaves a row that broke it in `before` already, under the
+/// same key values (an old row Postgres keeps without its parent, as it leaves one); a row new since `before`, or whose
+/// key values changed, or whose parent `before` had, it binds, as Postgres checks the child on an insert or an update of
+/// its key, and the parent on a delete or a change of the key it references.
+pub(crate) fn orphans(v: &View, before: &View, tables: &[String], most: usize) -> Result<Vec<String>> {
+    userdefs::in_world(v, || {
+        let mut out = vec![];
+        for name in tables {
+            let Some(t) = load(v, name)?.filter(|t| t.schema) else { continue };
+            let fks: Vec<&Fk> = t.fks.iter().filter(|f| !t.ri_off.contains(&f.name)).collect();
+            if fks.is_empty() {
+                continue;
+            }
+            let parents: Vec<Option<Table>> = fks.iter().map(|f| load(v, &f.table)).collect::<Result<_>>()?;
+            let get = |k: &str| -> Result<Option<String>> { Ok(v.get(k)?.map(|x| x.to_string())) };
+            let get_before = |k: &str| -> Result<Option<String>> { Ok(before.get(k)?.map(|x| x.to_string())) };
+            let prefix = format!("{}/", t.name);
+            for r in v.prefix(&prefix)? {
+                let (k, raw) = r?;
+                let id = &k[prefix.len()..];
+                let vals = decode_raw(&t, id, &raw, None)?;
+                // the row as it was, for a NOT VALID key: None, new; Some(None), there but unreadable as the table
+                // is now (taken as changed)
+                let was = match fks.iter().any(|f| !f.valid) {
+                    true => match before.get(&k)? {
+                        Some(p) if *p == *raw => Some(Some(vals.clone())),
+                        Some(p) => Some(decode_raw(&t, id, &p, None).ok()),
+                        None => None,
+                    },
+                    false => None,
+                };
+                for (f, parent) in fks.iter().zip(&parents) {
+                    // a NOT VALID key the row had, under the same values, in `before`: what it broke then, it may
+                    // still (see below)
+                    let kept = !f.valid && {
+                        let keys = |r: &[Value]| -> Vec<Value> {
+                            f.cols.iter().map(|c| position(&t, *c).map_or(Value::Null, |i| r[i].clone())).collect()
+                        };
+                        matches!(&was, Some(Some(old)) if keys(old) == keys(&vals))
+                    };
+                    if mixes_nulls(&t, f, &vals) {
+                        if kept {
+                            continue; // (the same values mixed nulls before)
+                        }
+                        out.push(format!(
+                            "{}/{}: foreign key {} mixes null and non-null values",
+                            t.name,
+                            show_id(id),
+                            f.name
+                        ));
+                        continue;
+                    }
+                    let Some(x) = fk_vals(&t, f, &vals) else { continue };
+                    if fk_parent_any(v, parent.as_ref(), f, &x, &get)?.is_none() {
+                        // an orphan already: left; one whose parent this batch took away: not
+                        if kept && fk_parent_any(before, load(before, &f.table)?.as_ref(), f, &x, &get_before)?.is_none()
+                        {
+                            continue;
+                        }
+                        let shown: Vec<String> = x.iter().map(Value::to_text).collect();
+                        out.push(format!(
+                            "{}/{}: foreign key {} references {} ({}), which has no such row",
+                            t.name,
+                            show_id(id),
+                            f.name,
+                            f.table,
+                            shown.join(", ")
+                        ));
+                    }
+                    if out.len() >= most {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
 /// Every row of `v` that breaks a constraint of its table (NOT NULL, UNIQUE, FOREIGN KEY, CHECK), as a line naming the
 /// row, the constraint and how. A merge made before merges checked them all could have left one (see `recheck_merge`):
 /// VERIFY DATABASE lists them.
@@ -29768,7 +30012,7 @@ fn add_constraint(v: &View, t: &mut Table, c: &ConstraintDef) -> Result<()> {
         return err("42710", format!("constraint \"{n}\" for relation \"{}\" already exists", rel_part(&t.name)));
     }
     match c {
-        ConstraintDef::Unique { name, cols, nnd, space, defer } => {
+        ConstraintDef::Unique { name, cols, include, nnd, space, defer } => {
             let mut ids = vec![];
             for n in cols {
                 // (as Postgres's index build says it)
@@ -29785,9 +30029,20 @@ fn add_constraint(v: &View, t: &mut Table, c: &ConstraintDef) -> Result<()> {
                 }
                 ids.push(t.cols[i].id);
             }
+            let mut included = vec![];
+            for n in include {
+                let Some(c) = t.cols.iter().find(|c| c.name == *n) else {
+                    return err(NO_COLUMN, format!("column \"{n}\" named in key does not exist"));
+                };
+                included.push(c.id);
+            }
+            // (named for its INCLUDE columns too, as Postgres names its index)
             let name = match name {
                 Some(n) => n.clone(),
-                None => free_object_name(t, rel_part(&t.name), &cols.join("_"), "key"),
+                None => {
+                    let words: Vec<&str> = cols.iter().chain(include).map(String::as_str).collect();
+                    free_object_name(t, rel_part(&t.name), &words.join("_"), "key")
+                }
             };
             key_name(&name)?;
             // (where its index is kept: USING INDEX TABLESPACE's, else default_tablespace's)
@@ -29796,6 +30051,7 @@ fn add_constraint(v: &View, t: &mut Table, c: &ConstraintDef) -> Result<()> {
             t.uniques.push(Unique {
                 name,
                 cols: ids,
+                include: included,
                 nnd: *nnd,
                 primary: false,
                 deferrable: defer.0,
@@ -29970,7 +30226,7 @@ fn add_constraint(v: &View, t: &mut Table, c: &ConstraintDef) -> Result<()> {
         }
         // (NOT VALID counts only in ALTER TABLE ... ADD CONSTRAINT: see `alter_writes`)
         ConstraintDef::Check { name, text, no_inherit, .. } => {
-            let text = &collation::bind(v, text);
+            let text = &own_columns_unqualified(&t.cols, &t.name, &collation::bind(v, text))?;
             let e = Binder::plain(&t.cols, None).bind(&check_expr(text)?)?;
             ty_of(&e, &t.cols, &[])?; // a condition that can't be worked out fails now, not per row
             // named for its column; a table constraint that reads exactly one column has that one's name too
@@ -30237,6 +30493,9 @@ fn schema_json(t: &Table) -> String {
         .iter()
         .map(|u| {
             let mut j = serde_json::json!({ "name": u.name, "cols": u.cols });
+            if !u.include.is_empty() {
+                j["include"] = serde_json::json!(u.include);
+            }
             if u.nnd {
                 j["nnd"] = Json::Bool(true);
             }
@@ -31687,6 +31946,7 @@ fn par_run_on<T: Send>(
     let ts_config = tsearch::default_config();
     let (using, replay) = (crate::stale::USING.with_borrow(Clone::clone), crate::stale::REPLAY.get());
     let dry = DRY.with_borrow(Clone::clone);
+    let merged = MERGED.with_borrow(Clone::clone);
     let work = || {
         STOP.set(stop.clone()); // helper threads stop with the statement too
         crate::stale::USING.set(using.clone()); // and keep what they read as its columns (see `stale`)
@@ -31697,6 +31957,7 @@ fn par_run_on<T: Send>(
         time::restore_zone(zone.clone()); // and read times in its session's zone
         // and its world's catalog along its search_path (a regproc's name)
         catalog::restore_world(world.clone());
+        MERGED.set(merged.clone()); // (and a merge's functions, see `in_merged`)
         PATH.set(path.clone());
         SESSION.set(home.clone());
         let mut done = vec![];
@@ -31752,6 +32013,7 @@ fn par_run_on<T: Send>(
                 // database (`Stop::ctx`), and a helper still holding it once the caller went on could
                 // be what closes it, after the caller dropped its Db: the folder stayed locked a moment)
                 catalog::restore_world(None);
+                MERGED.set(None);
                 roles::restore(None);
                 PATH.set(None);
                 SESSION.set(None);
@@ -36085,6 +36347,13 @@ fn compare(a: &Value, b: &Value) -> Result<Ordering> {
         (Int(_) | Float(_), Int(_) | Float(_)) => fcanon(as_f64(a)).total_cmp(&fcanon(as_f64(b))),
         // (regprocs by their oids, as is an integer beside one, or a string, which Postgres's `=` of oids reads as one)
         (Reg(x, _) | Int(x), Reg(y, _) | Int(y)) => x.cmp(y),
+        // (a text search configuration's or dictionary's by its name too, as Postgres reads the literal as one)
+        (Reg(_, r @ (crate::sql::Reg::Config | crate::sql::Reg::Dictionary)), Text(_)) => {
+            return compare(a, &coerce(b.clone(), Type::Reg(*r))?);
+        }
+        (Text(_), Reg(_, r @ (crate::sql::Reg::Config | crate::sql::Reg::Dictionary))) => {
+            return compare(&coerce(a.clone(), Type::Reg(*r))?, b);
+        }
         (Reg(..), Text(_)) => return compare(a, &coerce(b.clone(), Type::Oid)?),
         (Text(_), Reg(..)) => return compare(&coerce(a.clone(), Type::Oid)?, b),
         (Text(x), Text(y)) => x.cmp(y),
@@ -39592,7 +39861,7 @@ fn now_us() -> i64 {
 /// What pg_prepared_statements and pg_cursors show of a session to its running statement, which may reach them
 /// through a view or a function as well as by name: the session's prepared statements as they were when it began
 /// (shared, so a statement that never reads them costs nothing), and its cursors.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Listing {
     pub prepared: Arc<HashMap<String, Prepared>>,
     /// name, the query string it was declared in, WITH HOLD, SCROLL, when
@@ -40291,17 +40560,28 @@ impl Session {
         self.state.lock().unwrap().channels > 0
     }
 
-    /// Sends the NOTIFYs this session has queued to the sessions listening in its world, each
-    /// (channel, payload) once, in order.
+    /// Sends the NOTIFYs this session has queued to the sessions listening in the world each was sent in, each
+    /// (channel, payload) once there, in order.
     fn flush_notes(&self, db: &Db) {
         let notes = std::mem::take(&mut self.state.lock().unwrap().notes);
         if notes.is_empty() {
             return;
         }
+        // each to the world it was sent in, in the order sent; duplicates folded within a world, never across two
         let mut seen = HashSet::new();
-        let notes: Vec<(String, String)> =
-            notes.into_iter().map(|(_, c, p)| (c, p)).filter(|n| seen.insert(n.clone())).collect();
-        deliver(&db.core, &self.branch, self.pid, &notes);
+        let mut worlds: Vec<(String, Vec<(String, String)>)> = vec![];
+        for (_, c, p, w) in notes {
+            if !seen.insert((w.clone(), c.clone(), p.clone())) {
+                continue;
+            }
+            match worlds.iter_mut().find(|(x, _)| *x == w) {
+                Some((_, list)) => list.push((c, p)),
+                None => worlds.push((w, vec![(c, p)])),
+            }
+        }
+        for (w, notes) in worlds {
+            deliver(&db.core, &w, self.pid, &notes);
+        }
     }
 
     /// READ COMMITTED: each statement starts from what was committed before it (see `Core::rebase_tx`). A
@@ -41656,7 +41936,21 @@ impl Session {
     /// it, and what the fork merges with comes back (a sequence it altered over another session's commit takes its
     /// definition), as for the world the transaction ends in.
     fn settle_away(&self, db: &Db, a: &mut Away) -> Result<crate::MergeOptions> {
-        fire_deferred(db, &a.branch, std::mem::take(&mut a.deferred_trigs), &self.state)?;
+        // its triggers' nextval and the other calls a session backs reach that world, as they did when they were put
+        // off there: not the world COMMIT runs in (whose sequence definitions it counts by are kept aside meanwhile)
+        let away = STOP.with_borrow(|s| s.as_ref().and_then(|s| s.ctx.clone())).map(|c| {
+            Arc::new(Ctx {
+                tx: Some(a.branch.clone()),
+                world: a.branch.clone(),
+                home: a.world.clone(),
+                depth: 0,
+                ..(*c).clone()
+            })
+        });
+        let mine = std::mem::replace(&mut self.state.lock().unwrap().held, a.held.take());
+        let fired = in_ctx(away, || fire_deferred(db, &a.branch, std::mem::take(&mut a.deferred_trigs), &self.state));
+        a.held = std::mem::replace(&mut self.state.lock().unwrap().held, mine);
+        fired?;
         let mut notes = std::mem::take(&mut a.deferred);
         notes.extend(std::mem::take(&mut self.state.lock().unwrap().deferred)); // (what its triggers put off)
         verify_deferred(&db.view_tx(&a.branch)?, &notes)?;
@@ -42342,8 +42636,10 @@ impl Session {
             state: self.state.clone(),
             depth: self.tx.as_ref().map_or(0, |t| t.saves.len()),
             // (a SELECT calling functions, itself or in a view it reads, writes what they write
-            // when it's done: see `Exec::write`)
-            direct: matches!(s.0, Stmt::Lock(_))
+            // when it's done: see `Exec::write`; and COMMIT, whose deferred triggers' nextval can't ask for values
+            // to be reserved and the statement run again: the first run has ended the transaction, so the second
+            // would find none and land nothing)
+            direct: matches!(s.0, Stmt::Lock(_) | Stmt::Commit)
                 || (matches!(s.0, Stmt::Select(_))
                     && !s.2
                     && !s.expanded(db, self.target()).is_some_and(|st| safe::calls(&st))),
@@ -43604,7 +43900,7 @@ impl Session {
             }
             Stmt::Notify(channel, payload) => {
                 let depth = self.tx.as_ref().map_or(0, |t| t.saves.len());
-                notify(&self.state, depth, channel.clone(), payload.clone())?;
+                notify(&self.state, depth, channel.clone(), payload.clone(), &self.branch)?;
                 tag("NOTIFY")
             }
             // an entry in the world (a transaction's, when in one) that a merge brings to main;
@@ -43612,7 +43908,7 @@ impl Session {
             Stmt::NotifyOnMerge(channel, payload) => {
                 db.core.queue_effect(self.target(), &self.branch, channel, payload)?;
                 if self.target() == crate::MAIN {
-                    notify(&self.state, 0, channel.clone(), payload.clone())?;
+                    notify(&self.state, 0, channel.clone(), payload.clone(), &self.branch)?;
                 }
                 tag("NOTIFY")
             }
@@ -44085,6 +44381,13 @@ impl Session {
                     return self.temp_step(db, s, params, types);
                 }
                 s.execute(db, self.target(), params, types)
+            }
+            // VACUUM FULL of temporary tables alone: their statistics are recorded in their database, but the page
+            // files it rewrites are the persistent database's, whatever tables it names
+            Stmt::Maintain(m) if m.verb == maintain::Verb::Vacuum && m.full && self.temp_target(s)? => {
+                let out = self.temp_step(db, s, params, types)?;
+                maintain::vacuum_full(db)?;
+                Ok(out)
             }
             _ if self.temp_target(s)? => self.temp_step(db, s, params, types),
             _ => s.execute(db, self.target(), params, types),
@@ -48437,6 +48740,7 @@ pub(crate) type Listeners = Mutex<Vec<(String, String, std::sync::Weak<Inbox>)>>
 
 /// What a statement's `CtxFn`s reach past its rows (set by `Session::execute`, read through
 /// `STOP`).
+#[derive(Clone)]
 struct Ctx {
     /// who the session is, for query text a function runs (`run_as_caller`): as this session, never as nobody
     caller: Arc<Caller>,
@@ -48513,7 +48817,7 @@ struct SessState {
     /// the sequence nextval() last took a value of (lastval's: setval of it moves `last` too, and once it is
     /// dropped lastval has nothing to say, as Postgres's last_used_seq)
     last_seq: Option<String>,
-    notes: Vec<(usize, String, String)>, // NOTIFYs not yet sent: savepoint depth, channel, payload
+    notes: Vec<(usize, String, String, String)>, // NOTIFYs not yet sent: savepoint depth, channel, payload, world
     /// counters the transaction restarts at its COMMIT: savepoint depth, counter, origin, its
     /// sequence, and the counter as it was then (see `restart_counter`)
     restarts: Vec<Restart>,
@@ -49186,7 +49490,7 @@ fn ctx_call(f: CtxFn, a: &[Value]) -> Result<Value> {
     }
     if f == CtxFn::Notify {
         let text = |x: &Value| if *x == Null { String::new() } else { x.to_text() };
-        notify(&ctx.state, ctx.depth, text(&a[0]), text(&a[1]))?;
+        notify(&ctx.state, ctx.depth, text(&a[0]), text(&a[1]), &ctx.home)?;
         return Ok(Text(String::new())); // void
     }
     // set_ttdummy(on): the state ttdummy was in (1: on), as it is turned on or off (as regress.c's, it lasts as
@@ -49355,8 +49659,9 @@ fn ctx_call(f: CtxFn, a: &[Value]) -> Result<Value> {
     }
 }
 
-/// Queues a NOTIFY until its statement or transaction commits.
-fn notify(state: &Mutex<SessState>, depth: usize, channel: String, payload: String) -> Result<()> {
+/// Queues a NOTIFY until its statement or transaction commits, for the listeners of `world`, the session's world as
+/// it was sent (a SWITCH WORLD before the COMMIT doesn't take it to the next one's).
+fn notify(state: &Mutex<SessState>, depth: usize, channel: String, payload: String, world: &str) -> Result<()> {
     if channel.is_empty() {
         return err("22023", "channel name cannot be empty");
     }
@@ -49366,7 +49671,7 @@ fn notify(state: &Mutex<SessState>, depth: usize, channel: String, payload: Stri
     if payload.len() >= 8000 {
         return err("22023", "payload string too long");
     }
-    state.lock().unwrap().notes.push((depth, channel, payload));
+    state.lock().unwrap().notes.push((depth, channel, payload, world.to_string()));
     Ok(())
 }
 
@@ -49796,6 +50101,7 @@ fn like_columns(
                 constraints.push(ConstraintDef::Unique {
                     name: None,
                     cols: names(&u.cols),
+                    include: names(&u.include),
                     nnd: u.nnd,
                     space: None,
                     defer: (u.deferrable, u.deferred),
@@ -50511,6 +50817,9 @@ fn call_alone(c: &Call, args: Vec<Value>, cols: &[Col]) -> Result<Value> {
     let Ok((core, world)) = catalog::world_owner() else { return not_here() };
     let Some(db) = core.db() else { return not_here() };
     let nest = Nest::default();
+    // (a merge's constraints checked: the function and what it reads are the merged state's, see `in_merged`)
+    let merged = MERGED.with_borrow(|m| m.as_ref().filter(|m| m.0 == core.uid).map(|(_, born, s)| (*born, s.clone())));
+    *nest.state.borrow_mut() = merged;
     let x = Exec {
         db: &db,
         branch: &world,
@@ -54883,6 +55192,7 @@ fn catalog_query(branch: &str, name: &str, cat: &catalog::Catalog) -> Select {
         let (f, builtin): (&str, fn() -> usize) = match plain {
             "pg_proc" => (BUILTIN_PROCS, || catalog_schema::builtin_proc_rows().len()),
             "pg_operator" => (BUILTIN_ROWS[0], || catalog_schema::builtin_rows("pg_operator").len()),
+            "pg_opclass" => (BUILTIN_ROWS[3], || catalog_schema::builtin_rows("pg_opclass").len()),
             _ => return whole_rows(name, cols, rows, 0),
         };
         let empty = rows.is_empty();
@@ -62332,6 +62642,13 @@ impl Exec<'_> {
         // INHERITS and PARTITION OF: the columns are the parents' and this table's own
         let parents = self.hier_parents(&view, &mut t, hier, overrides, &mut key)?;
         check_column_count(t.cols.len())?;
+        // (its own columns named with its name, `auth.t.a` or `t.a`, are its columns: see `own_columns_unqualified`)
+        for i in 0..t.cols.len() {
+            if let Some(g) = &t.cols[i].generated {
+                let g = own_columns_unqualified(&t.cols, table, g)?;
+                t.cols[i].generated = Some(g);
+            }
+        }
         check_generated(&t)?;
         let mut at = key_columns(&t, &key)?;
         // (a key names its row by its value's bytes, where a nondeterministic collation (citext's) holds strings of
@@ -62486,7 +62803,15 @@ impl Exec<'_> {
                     None => new_pkey_name(v, &t)?.unwrap_or_else(|| format!("{}_pkey", rel_part(&t.name))),
                 };
                 let cols = at.iter().map(|&i| t.cols[i].id).collect();
-                t.uniques.push(Unique { name, cols, nnd: false, primary: true, deferrable: false, deferred: false });
+                t.uniques.push(Unique {
+                    name,
+                    cols,
+                    include: vec![],
+                    nnd: false,
+                    primary: true,
+                    deferrable: false,
+                    deferred: false,
+                });
             }
             // where the key's index is kept: USING INDEX TABLESPACE's, else default_tablespace's; a partition's copy
             // of its parent's key is where that one is, as Postgres's generateClonedIndexStmt names it
@@ -64540,7 +64865,9 @@ impl Exec<'_> {
                         id: t.next_id,
                         seq,
                         identity: d.identity,
-                        generated: d.generated.as_deref().map(|g| collation::bind(v, g)),
+                        generated: (d.generated.as_deref())
+                            .map(|g| own_columns_unqualified(&t.cols, table, &collation::bind(v, g)))
+                            .transpose()?,
                         domain: d.domain.clone(),
                         inh: if inheriting { paths } else { 0 },
                         local: !inheriting,
@@ -64772,9 +65099,13 @@ impl Exec<'_> {
                     // dependencies take them in Postgres
                     extra.extend(statistics::dropped_column(v, &t.name, c)?);
                     // (an index INCLUDE named it in goes too, and the unique constraint it is: the foreign keys that
-                    // reference that depend on its index, which depends on the column)
-                    let included: Vec<String> =
-                        t.indexes.iter().filter(|x| x.include.contains(&id)).map(|x| x.name.clone()).collect();
+                    // reference that depend on its index, which depends on the column; so does a UNIQUE
+                    // constraint's INCLUDE, its index's)
+                    let included: Vec<String> = (t.indexes.iter())
+                        .filter(|x| x.include.contains(&id))
+                        .map(|x| x.name.clone())
+                        .chain(t.uniques.iter().filter(|u| u.include.contains(&id)).map(|u| u.name.clone()))
+                        .collect();
                     let included_uniques: Vec<Unique> =
                         t.uniques.iter().filter(|u| included.contains(&u.name)).cloned().collect();
                     if *cascade {
@@ -65045,36 +65376,8 @@ impl Exec<'_> {
                     }
                     // a generated column's or CHECK's own columns named with the table's name (`t.a`, `s.t.a`) lose
                     // it, which the new name would not read as the table's own (Postgres keeps them as columns)
-                    let own: Vec<String> = t.cols.iter().map(|c| c.name.clone()).collect();
-                    let (schema, rel) = (schema_part(table).to_string(), rel_part(table).to_string());
-                    let is = |x: &Tok, n: &str| matches!(x, Tok::Word(w) | Tok::Ident(w) if w == n);
-                    let unqualified = |text: &str| -> Result<String> {
-                        let toks = lex(text)?;
-                        let col_at = |j: usize| {
-                            toks.get(j) == Some(&Tok::Sym("."))
-                                && toks.get(j + 1).is_some_and(|x| own.iter().any(|c| is(x, c)))
-                        };
-                        let (mut out, mut i) = (vec![], 0);
-                        while i < toks.len() {
-                            let free = i == 0 || toks[i - 1] != Tok::Sym(".");
-                            if free
-                                && is(&toks[i], &schema)
-                                && toks.get(i + 1) == Some(&Tok::Sym("."))
-                                && toks.get(i + 2).is_some_and(|x| is(x, &rel))
-                                && col_at(i + 3)
-                            {
-                                i += 4;
-                                continue;
-                            }
-                            if free && is(&toks[i], &rel) && col_at(i + 1) {
-                                i += 2;
-                                continue;
-                            }
-                            out.push(toks[i].clone());
-                            i += 1;
-                        }
-                        Ok(if out.len() == toks.len() { text.to_string() } else { tokens_sql(&out) })
-                    };
+                    let own = t.cols.clone();
+                    let unqualified = |text: &str| own_columns_unqualified(&own, table, text);
                     for c in &mut t.cols {
                         if let Some(g) = &c.generated {
                             c.generated = Some(unqualified(g)?);
@@ -65289,6 +65592,7 @@ impl Exec<'_> {
                         t.uniques.push(Unique {
                             name,
                             cols: ids,
+                            include: vec![],
                             nnd: false,
                             primary: true,
                             deferrable: false,
@@ -67725,7 +68029,15 @@ impl Exec<'_> {
             let was = tablespace::Gens::load(v, table)?;
             let mut gens = was.clone();
             gens.forget(&name);
-            let u = unique.then_some(Unique { name, cols: ids, nnd, primary: false, deferrable: false, deferred: false });
+            let u = unique.then_some(Unique {
+                name,
+                cols: ids,
+                include: vec![],
+                nnd,
+                primary: false,
+                deferrable: false,
+                deferred: false,
+            });
             t.uniques.extend(u.clone());
             // the entries first, a part at a time, then the schema that makes them the index's
             let mut writes = build_index(v, &t, Some(&ix), u.as_ref(), flush)?;
@@ -77269,6 +77581,46 @@ fn fit_chars(x: &str, n: u32, fixed: bool) -> Result<String> {
     // a char(n) is held without its trailing blanks: they count for nothing in a bpchar (bpchareq, bpcharcmp, hashbpchar
     // and length ignore them), and a shown value is padded to n again (see `projection`)
     Ok(if fixed { fit.trim_end_matches(' ').to_string() } else { fit.to_string() })
+}
+
+/// SQL `text` (a generated column's expression, a CHECK's condition) of table `table` with its columns (`cols`) named
+/// with the table's name (`t.a`, `s.t.a`) written as the columns alone, as Postgres keeps them (as columns, not by
+/// the name): a table's columns are bound under its stored name (`s.t` outside public), which `t.a` doesn't name, and
+/// a rename would leave the old name behind. The text as it is where it names none so.
+fn own_columns_unqualified(cols: &[Col], table: &str, text: &str) -> Result<String> {
+    let (schema, rel) = (schema_part(table), rel_part(table));
+    let is = |x: &Tok, n: &str| matches!(x, Tok::Word(w) | Tok::Ident(w) if w == n);
+    let toks = lex(text)?;
+    // (`t.f(a)` is a call of schema t's function f, not column f of table t)
+    let col_at = |j: usize| {
+        toks.get(j) == Some(&Tok::Sym("."))
+            && toks.get(j + 1).is_some_and(|x| cols.iter().any(|c| is(x, &c.name)))
+            && toks.get(j + 2) != Some(&Tok::Sym("("))
+    };
+    let (mut out, mut i) = (vec![], 0);
+    while i < toks.len() {
+        // (a name after `.` is part of another name, after `::`, `AS` (a CAST) or `COLLATE` a type's or a collation's)
+        let free = i == 0
+            || !(toks[i - 1] == Tok::Sym(".")
+                || toks[i - 1] == Tok::Sym("::")
+                || matches!(&toks[i - 1], Tok::Word(w) if w.eq_ignore_ascii_case("as") || w.eq_ignore_ascii_case("collate")));
+        if free
+            && is(&toks[i], schema)
+            && toks.get(i + 1) == Some(&Tok::Sym("."))
+            && toks.get(i + 2).is_some_and(|x| is(x, rel))
+            && col_at(i + 3)
+        {
+            i += 4;
+            continue;
+        }
+        if free && is(&toks[i], rel) && col_at(i + 1) {
+            i += 2;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    Ok(if out.len() == toks.len() { text.to_string() } else { tokens_sql(&out) })
 }
 
 /// Refuses a null where a column says NOT NULL, and rounds values of numeric(p, s) columns to

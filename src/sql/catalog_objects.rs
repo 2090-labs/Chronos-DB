@@ -706,6 +706,14 @@ const EVT_KIND: i64 = 13;
 /// The kind of `foreign::name_oids` the operators CREATE OPERATOR makes are numbered as, by their keys (20 is the
 /// catalog's primary keys').
 const OP_KIND: i64 = 21;
+/// The kind the operator classes CREATE OPERATOR CLASS makes are numbered as, by their keys (`name/method`).
+const OPCLASS_KIND: i64 = 22;
+
+/// The oids of the operator classes CREATE OPERATOR CLASS made, in the order of `Catalog::opclasses`: each keeps its
+/// own whatever else is made or dropped.
+pub(super) fn opclass_oids(cat: &Catalog) -> Vec<i64> {
+    super::foreign::name_oids(OPCLASS_KIND, &cat.opclasses.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>())
+}
 
 pub(super) fn objects(name: &str, cat: &Catalog) -> Option<Whole> {
     use Value::{Bool as b, Int as int, Null};
@@ -819,6 +827,25 @@ pub(super) fn objects(name: &str, cat: &Catalog) -> Option<Whole> {
                 })
                 .collect()
         }
+        // the operator classes CREATE OPERATOR CLASS made, of the access method it names (pg_opclass's built-in rows
+        // are added by `catalog_query`). Each is kept by its name and method only: in public, of the bootstrap
+        // superuser, with no operator family of its own (Postgres makes one of its name, which Chronos keeps none of)
+        "pg_opclass" => (cat.opclasses.iter().zip(opclass_oids(cat)))
+            .map(|((k, j), oid)| {
+                let (name, am) = k.rsplit_once('/').unwrap_or((k, ""));
+                row(vec![
+                    ("oid", int(oid)),
+                    ("opcmethod", int(cat.am_oid(am))),
+                    ("opcname", t(name)),
+                    ("opcnamespace", int(cat.schema_oid("public"))),
+                    ("opcowner", int(super::roles::BOOTSTRAP)),
+                    ("opcfamily", int(0)),
+                    ("opcintype", int(j["type"].as_i64().unwrap_or(0))),
+                    ("opcdefault", b(j["default"] == true)),
+                    ("opckeytype", int(0)),
+                ])
+            })
+            .collect(),
         // foreign-data wrappers, servers, user mappings and foreign tables (see `foreign`)
         "pg_foreign_data_wrapper"
         | "pg_foreign_server"

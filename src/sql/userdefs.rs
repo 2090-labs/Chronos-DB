@@ -2737,6 +2737,18 @@ pub(super) fn operator_rows(v: &View) -> Result<Vec<(String, Json)>> {
     Ok(out)
 }
 
+/// The operator classes CREATE OPERATOR CLASS made: each one's key after `<defs>opclass/` (`name/method`) and its row
+/// (its DEFAULT FOR TYPE's type and its support functions, see `user_def`).
+pub(super) fn opclass_rows(v: &View) -> Result<Vec<(String, Json)>> {
+    let at = format!("{PREFIX}opclass/");
+    let mut out = vec![];
+    for r in v.prefix(&at)? {
+        let (k, raw) = r?;
+        out.push((k[at.len()..].to_string(), serde_json::from_str(&raw).unwrap_or_default()));
+    }
+    Ok(out)
+}
+
 const EVENTS: [&str; 4] = ["ddl_command_start", "ddl_command_end", "sql_drop", "table_rewrite"];
 
 impl Parser {

@@ -3661,18 +3661,71 @@ pub(crate) fn after_failed(core: &Core) {
     }
 }
 
-/// Puts `rows` (as Postgres has them) into main, in one transaction: upserts parents first, deletes children first.
+/// Puts `rows` (as Postgres has them) into main, in one transaction: upserts parents first, then deletes children
+/// first, with main's foreign keys checked and their actions carried out (a delete cascades to the children main has):
+/// for a batch of some rows only (a merge's, a conflict's, a table's), whose dependents aren't in it.
 fn store(core: &Core, att: &Attached, rows: &[Stored]) -> std::result::Result<(), String> {
+    store_as(core, att, rows, false, Recheck::No)
+}
+
+/// `store`, for a batch that is the whole difference between main and the source (a refresh of every table, none
+/// skipped): deletes first, so a row deleted there and inserted again under a new key with the same UNIQUE value (a
+/// reload) frees the value before the new row takes it (FINDINGS #2 of the Radioso load test), with foreign keys'
+/// triggers off (`sql::replica`), as Postgres replays a change. The source checked every row and carried out its ON
+/// DELETE and ON UPDATE actions already, and every row they touched is in the batch: carrying them out again here
+/// would cascade away a child it only moved (and that child's unchanged children, which aren't in the batch), or null
+/// a NOT NULL reference.
+fn store_whole(core: &Core, att: &Attached, rows: &[Stored]) -> std::result::Result<(), String> {
+    store_as(core, att, rows, true, Recheck::No)
+}
+
+/// `store_whole`, for a batch that may hold a row whose parent main hasn't (a lazy tenant attach's: it reads the
+/// loaded tenants' rows only, and Postgres's foreign key has no tenant, so a loaded tenant's row may reference an
+/// unloaded tenant's, or survive a parent this batch deletes): once replayed, in the same transaction, every attached
+/// table's foreign keys are checked against the rows as the batch left them (`sql::orphans`), its unchanged rows too.
+/// A row without its parent is refused, and nothing is taken, rather than kept as an orphan.
+fn store_whole_checked(core: &Core, att: &Attached, rows: &[Stored]) -> std::result::Result<(), String> {
+    store_as(core, att, rows, true, Recheck::Refresh)
+}
+
+/// `store`, for a tenant's rows main is loading (`load_tenant`): Postgres's rows as it keeps them, so a NOT VALID
+/// foreign key, which Postgres doesn't hold its old rows to, binds none of them (`sql::kept`: a plain insert would
+/// refuse a row it keeps without its parent). The valid ones are checked, and a row main has already changes with its
+/// keys' ON UPDATE actions, as `store`'s.
+fn store_loaded(core: &Core, att: &Attached, rows: &[Stored]) -> std::result::Result<(), String> {
+    store_as(core, att, rows, false, Recheck::Load)
+}
+
+/// How `store_as` holds its batch to main's foreign keys once written.
+#[derive(Clone, Copy, PartialEq)]
+enum Recheck {
+    /// no check after (`store`: written with foreign keys on; `store_whole`: the source checked every row)
+    No,
+    /// a refresh's: replayed with foreign keys off, then checked (`sql::orphans`); a NOT VALID key binds the rows
+    /// new, or whose key values changed, since main before it
+    Refresh,
+    /// a tenant's load: written with foreign keys on, a NOT VALID key binding no row (`sql::kept`)
+    Load,
+}
+
+fn store_as(
+    core: &Core,
+    att: &Attached,
+    rows: &[Stored],
+    whole: bool,
+    recheck: Recheck,
+) -> std::result::Result<(), String> {
     if rows.is_empty() {
         return Ok(());
     }
     let db = core.db().ok_or("no database")?;
     let tables = att.tables();
-    let mut sql = vec!["begin".to_string()];
     let mut by_table: BTreeMap<usize, Vec<&Stored>> = BTreeMap::new();
     for r in rows {
         by_table.entry(r.table).or_default().push(r);
     }
+    // the rows the source has (inserted or changed there), a table's parents' before it
+    let mut upserts = vec![];
     for (&ti, rs) in &by_table {
         let t = &tables[ti];
         // (main works its generated columns out itself)
@@ -3691,7 +3744,7 @@ fn store(core: &Core, att: &Attached, rows: &[Stored]) -> std::result::Result<()
         for r in rs.iter().filter(|r| r.row.is_some()) {
             let row = r.row.as_ref().unwrap();
             let vals: Vec<String> = plain(t).iter().map(|&i| row[i].as_deref().map_or("null".into(), lit)).collect();
-            sql.push(format!(
+            upserts.push(format!(
                 "insert into {} ({}){overriding} values ({}) on conflict ({}) {on}",
                 t.sql,
                 cols.join(", "),
@@ -3700,6 +3753,8 @@ fn store(core: &Core, att: &Attached, rows: &[Stored]) -> std::result::Result<()
             ));
         }
     }
+    // the rows it hasn't (deleted there), a table's children's before it
+    let mut deletes = vec![];
     for (&ti, rs) in by_table.iter().rev() {
         let t = &tables[ti];
         for r in rs.iter().filter(|r| r.row.is_none()) {
@@ -3709,15 +3764,48 @@ fn store(core: &Core, att: &Attached, rows: &[Stored]) -> std::result::Result<()
                 .zip(&r.key)
                 .map(|(&i, v)| format!("{} = {}", q(&t.cols[i].name), v.as_deref().map_or("null".into(), lit)))
                 .collect();
-            sql.push(format!("delete from {} where {}", t.sql, conds.join(" and ")));
+            deletes.push(format!("delete from {} where {}", t.sql, conds.join(" and ")));
         }
     }
-    sql.push("commit".into());
+    let (first, then) = if whole { (&deletes, &upserts) } else { (&upserts, &deletes) };
+    let body: Vec<&str> = first.iter().chain(then).map(String::as_str).collect();
     let _r = crate::Recovering::enter();
     let skip = SKIP.replace(true);
-    let out = crate::sql::run(&db, MAIN, &sql.join(";\n"), &[]);
+    let out = if whole && recheck == Recheck::Refresh {
+        // one session, so the replay and the check are one transaction (closing it rolls back an open one)
+        let mut s = crate::sql::Session::new(MAIN);
+        let out = (|| {
+            // main before the replay: a NOT VALID foreign key binds only the rows whose keys it writes
+            let before = db.view(MAIN).map_err(|e| e.to_string())?;
+            s.run(&db, "begin", &[]).map_err(|e| e.message)?;
+            crate::sql::replica(|| s.run(&db, &body.join(";\n"), &[])).map_err(|e| e.message)?;
+            let v = db.view_tx(s.target()).map_err(|e| e.to_string())?;
+            let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
+            let found = crate::sql::orphans(&v, &before, &names, 5).map_err(|e| e.message)?;
+            drop(v);
+            if !found.is_empty() {
+                return Err(format!(
+                    "Postgres's rows would leave a row without the row its foreign key references (a parent of a \
+                     tenant not loaded here, or one deleted in Postgres): {}",
+                    found.join("; ")
+                ));
+            }
+            s.run(&db, "commit", &[]).map(|_| ()).map_err(|e| e.message)
+        })();
+        s.close(&db);
+        out
+    } else {
+        let sql: Vec<&str> = std::iter::once("begin").chain(body).chain(["commit"]).collect();
+        let write = || crate::sql::run(&db, MAIN, &sql.join(";\n"), &[]);
+        let out = match (whole, recheck) {
+            (true, _) => crate::sql::replica(write),
+            (false, Recheck::Load) => crate::sql::kept(write),
+            (false, _) => write(),
+        };
+        out.map(|_| ()).map_err(|e| e.message)
+    };
     SKIP.set(skip);
-    out.map(|_| ()).map_err(|e| e.message)
+    out
 }
 
 /// Whether the write-back that inserted `merge_id` committed: inserting it again from a new connection waits for
@@ -4033,7 +4121,16 @@ fn pg_refresh_skipping(
     drop(pg);
     let mut done = out.map_err(|e| e.to_string())?;
     let rows: Vec<Stored> = std::mem::take(&mut done.1);
-    store(core, att, &rows)?;
+    // (every table read, none skipped or left unread on the timer: the batch holds every row the source's changes
+    // touched; a table whose statistics haven't caught up with a cascade there yet would be missing from it. A lazy
+    // tenant attach's reads the loaded tenants' rows only, so a row whose parent is an unloaded tenant's comes
+    // without it: its upserts are checked against main's foreign keys once replayed, and such a row refused)
+    let whole = only.is_none() && done.0.skipped.is_empty() && done.0.unread.is_empty();
+    match (whole, att.lazy().is_some()) {
+        (true, false) => store_whole(core, att, &rows)?,
+        (true, true) => store_whole_checked(core, att, &rows)?,
+        (false, _) => store(core, att, &rows)?,
+    }
     let unsettled = settle(core, att);
     done.0.skipped.extend(unsettled);
     if only.is_none() {
@@ -4252,7 +4349,7 @@ pub fn load_tenant(core: &Core, value: &str) -> std::result::Result<u64, String>
     rollback(&mut pg);
     drop(pg);
     let rows = out.map_err(|e| e.to_string())?;
-    store(core, att, &rows)?;
+    store_loaded(core, att, &rows)?;
     lazy.loaded.lock().unwrap_or_else(|p| p.into_inner()).insert(value.to_string());
     att.save().map_err(|e| format!("tenant {value}'s rows are in main, but the folder's record wasn't saved: {e}"))?;
     Ok(rows.len() as u64)

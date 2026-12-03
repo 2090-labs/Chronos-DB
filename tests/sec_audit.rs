@@ -207,7 +207,6 @@ fn m11_eval_commands_get_no_secrets() {
 }
 
 /// M16: an encrypted database publishes its folder settings sealed, and a new folder takes none that isn't.
-#[cfg(feature = "s3")]
 #[test]
 fn m16_folder_settings_in_the_bucket_are_sealed() {
     let (a, b, bucket) = (tmp("m16-a"), tmp("m16-b"), tmp("m16-bucket"));

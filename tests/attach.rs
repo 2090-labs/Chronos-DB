@@ -1404,6 +1404,311 @@ fn refresh_brings_main_up_to_postgres() {
     drop_db(&name);
 }
 
+/// FINDINGS #2 of the Radioso load test: rows deleted in Postgres and inserted again under new keys with the same
+/// UNIQUE values (a reload) are taken by a refresh: main frees each value before the new row takes it. And a child
+/// moved off a parent deleted there (a foreign key without ON DELETE) is still taken: its new parent and the child
+/// first, then the delete.
+#[test]
+fn refresh_takes_rows_reloaded_with_the_same_unique_values() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("reload") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    pg.batch_execute(
+        "create table orders (id int primary key, number text not null unique, status text);
+         create table refunds (id int primary key, order_id int references orders (id));
+         insert into orders select g, 'N-' || g, 'open' from generate_series(1, 50) g;
+         insert into refunds values (1, 1);
+         create table p (id int primary key);
+         create table kids (id int primary key, p_id int not null references p (id) on delete set null);
+         create table cascaded (id int primary key, p_id int references p (id) on delete cascade);
+         create table grandkids (id int primary key, kid int references cascaded (id) on delete cascade);
+         insert into p values (1), (2);
+         insert into kids values (1, 1);
+         insert into cascaded values (1, 1);
+         insert into grandkids values (1, 1), (2, 1);",
+    )
+    .unwrap();
+    let dir = folder("reload");
+    let (ok, out) = attach(&dir, &["--tables", "orders,refunds,p,kids,cascaded,grandkids"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+
+    // a reload of the orders with no refund: deleted, then inserted again with new ids and the same numbers
+    pg.batch_execute(
+        "delete from orders where id between 2 and 50;
+         insert into orders select g + 1000, 'N-' || g, 'reloaded' from generate_series(2, 50) g;",
+    )
+    .unwrap();
+    let r = chronos::attach::refresh(&db).unwrap();
+    assert!(r.skipped.is_empty(), "{r:?}");
+    assert_eq!(cell(&db, MAIN, "select count(*) from orders where id > 1000 and status = 'reloaded'"), "49");
+    assert_eq!(cell(&db, MAIN, "select count(*) from orders where id between 2 and 50"), "0");
+    assert_eq!(cell(&db, MAIN, "select id from orders where number = 'N-7'"), "1007");
+
+    // a refund moved to a new order, and its old order deleted
+    pg.batch_execute(
+        "insert into orders values (2000, 'N-2000', 'open');
+         update refunds set order_id = 2000 where id = 1;
+         delete from orders where id = 1;",
+    )
+    .unwrap();
+    chronos::attach::refresh(&db).unwrap();
+    assert_eq!(cell(&db, MAIN, "select order_id from refunds where id = 1"), "2000");
+    assert_eq!(cell(&db, MAIN, "select count(*) from orders where id = 1"), "0");
+
+    // the foreign keys' actions aren't carried out again (Codex on #504): Postgres did. A kid moved to another parent
+    // before its old parent goes keeps its unchanged grandkids (ON DELETE CASCADE), and a NOT NULL reference with ON
+    // DELETE SET NULL isn't nulled
+    pg.batch_execute(
+        "update kids set p_id = 2 where id = 1;
+         update cascaded set p_id = 2 where id = 1;
+         delete from p where id = 1;",
+    )
+    .unwrap();
+    let r = chronos::attach::refresh(&db).unwrap();
+    assert!(r.skipped.is_empty(), "{r:?}");
+    assert_eq!(cell(&db, MAIN, "select p_id from kids where id = 1"), "2");
+    assert_eq!(cell(&db, MAIN, "select p_id from cascaded where id = 1"), "2");
+    assert_eq!(cell(&db, MAIN, "select count(*) from grandkids"), "2");
+    assert_eq!(cell(&db, MAIN, "select count(*) from p"), "1");
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
+/// A merge's conflict takes Postgres's rows for the rows it touched only (`after_failed`): main's foreign keys act
+/// there as ever, so a parent Postgres deleted takes its children in main with it (Codex P1 on #504: only a refresh
+/// of every table, whose batch holds the children's deletes, replays with foreign keys off).
+#[test]
+fn a_conflicts_partial_batch_still_cascades_in_main() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("partial") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    pg.batch_execute(
+        "create table parents (id int primary key, name text);
+         create table children (id int primary key, parent_id int references parents (id) on delete cascade);
+         insert into parents values (1, 'a'), (2, 'b');
+         insert into children values (1, 1), (2, 1), (3, 2);",
+    )
+    .unwrap();
+    let dir = folder("partial");
+    let (ok, out) = attach(&dir, &["--tables", "parents,children"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+    run(&db, MAIN, "create world w; use world w; update parents set name = 'mine' where id = 1", &[]).unwrap();
+    pg.batch_execute("delete from parents where id = 1").unwrap();
+    let e = run(&db, MAIN, "merge world w", &[]).unwrap_err();
+    assert_eq!(e.code, "40001", "{}", e.message);
+    assert_eq!(cell(&db, MAIN, "select count(*) from parents where id = 1"), "0");
+    assert_eq!(cell(&db, MAIN, "select count(*) from children where parent_id = 1"), "0");
+    assert_eq!(cell(&db, MAIN, "select count(*) from children"), "1");
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
+/// A lazy tenant attach reads the loaded tenants' rows only: a child Postgres put under another tenant's parent, not
+/// loaded, comes without its parent, and main's foreign key refuses it rather than keeping an orphan (Codex P2 on
+/// #504). Its refresh replays deletes first with foreign keys off, as a whole attach's does, so a reload is taken,
+/// then checks the rows it wrote against them (`store_whole_checked`).
+#[test]
+fn a_lazy_refresh_takes_a_reload_and_refuses_a_child_of_an_unloaded_tenants_parent() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("lazyorphan") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    pg.batch_execute(
+        "create table accounts (id int primary key, org_id int not null, code text unique);
+         create table contacts (id int primary key, org_id int not null, account_id int references accounts (id));
+         create table members (contact_id int references contacts (id), account_id int references accounts (id),
+                               primary key (contact_id, account_id));
+         insert into accounts values (1, 1, 'a1'), (2, 2, 'a2'), (3, 1, 'a3');
+         insert into contacts values (1, 1, 1), (2, 2, 2);",
+    )
+    .unwrap();
+    let dir = folder("lazyorphan");
+    let (ok, out) = attach(&dir, &["--tables", "accounts,contacts,members", "--lazy-tenant", "org_id"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+    run(&db, MAIN, "create world w with (tenant = 'org_id = 1')", &[]).unwrap();
+    assert_eq!(cell(&db, MAIN, "select count(*) from contacts"), "1");
+    // tenant 1's new contact, under tenant 2's account (Postgres takes it: its foreign key has no tenant)
+    pg.batch_execute("insert into contacts values (3, 1, 2)").unwrap();
+    let e = chronos::attach::refresh(&db).unwrap_err();
+    assert!(e.contains("foreign key"), "{e}");
+    assert_eq!(cell(&db, MAIN, "select count(*) from contacts where id = 3"), "0");
+    assert_eq!(
+        cell(&db, MAIN, "select count(*) from contacts c where not exists (select 1 from accounts a where a.id = c.account_id)"),
+        "0"
+    );
+    pg.batch_execute("delete from contacts where id = 3").unwrap();
+
+    // a reload of tenant 1's account 3 (a new id, the same unique code) is taken, as on a whole attach (#504)
+    pg.batch_execute("delete from accounts where id = 3; insert into accounts values (30, 1, 'a3')").unwrap();
+    let r = chronos::attach::refresh(&db).unwrap();
+    assert!(r.skipped.is_empty(), "{r:?}");
+    assert_eq!(cell(&db, MAIN, "select id from accounts where code = 'a3'"), "30");
+
+    // a row of key columns alone (no column to update) is checked too. A lazy attach reads a table without the
+    // tenant's column through one of its parents (`tenant_filter`), so one of these two is read, and its other parent
+    // is tenant 2's, not loaded
+    pg.batch_execute("insert into members values (1, 2), (2, 1)").unwrap();
+    let e = chronos::attach::refresh(&db).unwrap_err();
+    assert!(e.contains("foreign key"), "{e}");
+    assert_eq!(cell(&db, MAIN, "select count(*) from members"), "0");
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
+/// A lazy tenant attach's refresh checks every attached table's foreign keys once replayed, not only the rows it
+/// wrote (TODOs from Codex on #507): a row of an identity key alone, read through one of its parents while the other
+/// is an unloaded tenant's; and an unchanged child whose parent Postgres deleted and put back, under the same UNIQUE
+/// value, as an unloaded tenant's (a deferred foreign key). Each is refused, nothing taken.
+#[test]
+fn a_lazy_refresh_checks_rows_it_didnt_write() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("lazycheck") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    pg.batch_execute(
+        "create table accounts (id int primary key, org_id int not null, code text unique);
+         create table contacts (id int primary key, org_id int not null, account_id int references accounts (id));
+         create table badges (id int generated always as identity primary key,
+                              foreign key (id) references accounts (id), foreign key (id) references contacts (id));
+         create table refs (id int primary key, org_id int not null,
+                            account_code text references accounts (code) deferrable initially deferred);
+         insert into accounts values (1, 1, 'a1'), (2, 2, 'a2'), (7, 1, 'a7');
+         insert into contacts values (1, 1, 1), (2, 2, 2);
+         insert into refs values (1, 1, 'a7');",
+    )
+    .unwrap();
+    let dir = folder("lazycheck");
+    let (ok, out) = attach(&dir, &["--tables", "accounts,contacts,badges,refs", "--lazy-tenant", "org_id"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+    run(&db, MAIN, "create world w with (tenant = 'org_id = 1')", &[]).unwrap();
+    assert_eq!(cell(&db, MAIN, "select count(*) from refs"), "1");
+
+    // a badge of an identity key alone: 5 is tenant 1's account and tenant 2's contact, 6 the other way round, so
+    // whichever parent the lazy attach reads badges through, one is read and its other parent isn't here
+    pg.batch_execute(
+        "insert into accounts values (5, 1, 'a5'), (6, 2, 'a6');
+         insert into contacts values (5, 2, 1), (6, 1, 1);
+         insert into badges overriding system value values (5), (6);",
+    )
+    .unwrap();
+    let e = chronos::attach::refresh(&db).unwrap_err();
+    assert!(e.contains("foreign key"), "{e}");
+    assert_eq!(cell(&db, MAIN, "select count(*) from badges"), "0");
+    assert_eq!(cell(&db, MAIN, "select count(*) from accounts where id = 5"), "0", "nothing taken");
+    pg.batch_execute("delete from badges").unwrap();
+    chronos::attach::refresh(&db).unwrap();
+
+    // account 7 deleted and put back under its code as tenant 2's: refs/1, unchanged, would lose its parent
+    pg.batch_execute("begin; delete from accounts where id = 7; insert into accounts values (8, 2, 'a7'); commit")
+        .unwrap();
+    let e = chronos::attach::refresh(&db).unwrap_err();
+    assert!(e.contains("foreign key"), "{e}");
+    assert_eq!(cell(&db, MAIN, "select count(*) from accounts where id = 7"), "1", "nothing taken");
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
+/// A lazy tenant attach holds a NOT VALID foreign key as Postgres does (Codex P2 on #509, and its TODO): a tenant's
+/// load takes an old row Postgres keeps without its parent; a refresh leaves it while its key stays (another column
+/// changed), and refuses, taking nothing, a new note or a changed key whose account is an unloaded tenant's. A load
+/// that changes a row main has carries out its keys' ON UPDATE actions; a refresh that takes away a row's parent, its
+/// key unchanged, is refused.
+#[test]
+fn a_lazy_attach_holds_a_not_valid_foreign_key_as_postgres_does() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("lazynotvalid") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    pg.batch_execute(
+        "create table accounts (id int primary key, org_id int not null, code text unique);
+         create table notes (id int primary key, org_id int not null, account_id int, body text);
+         create table tags (id int primary key, org_id int not null, code text);
+         create table pins (id int primary key, org_id int not null, code text, body text);
+         insert into accounts values (1, 1, 'c1'), (2, 2, 'c2'), (3, 1, 'c3');
+         insert into notes values (1, 1, 99, 'old'), (3, 1, 1, 'fine');
+         insert into tags values (1, 1, 'c1');
+         insert into pins values (1, 1, 'c3', 'pin');
+         alter table pins add constraint pins_account foreign key (code) references accounts (code)
+             deferrable initially deferred not valid;
+         alter table notes add constraint notes_account foreign key (account_id) references accounts (id) not valid;
+         alter table tags add constraint tags_account foreign key (code) references accounts (code)
+             on update cascade not valid;",
+    )
+    .unwrap();
+    let dir = folder("lazynotvalid");
+    let (ok, out) = attach(&dir, &["--tables", "accounts,notes,tags,pins", "--lazy-tenant", "org_id"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+    // the load takes note 1, which Postgres keeps without account 99
+    run(&db, MAIN, "create world w with (tenant = 'org_id = 1')", &[]).unwrap();
+    assert_eq!(cell(&db, MAIN, "select count(*) from notes"), "2");
+    assert_eq!(cell(&db, MAIN, "select count(*) from pins"), "1");
+
+    // another column of note 1 changed: its key didn't, so it isn't held to it
+    pg.batch_execute("update notes set body = 'edited' where id = 1").unwrap();
+    chronos::attach::refresh(&db).unwrap();
+    assert_eq!(cell(&db, MAIN, "select body from notes where id = 1"), "edited");
+
+    // a new note of tenant 1's whose account is tenant 2's, not loaded here
+    pg.batch_execute("insert into notes values (2, 1, 2, 'new')").unwrap();
+    let e = chronos::attach::refresh(&db).unwrap_err();
+    assert!(e.contains("foreign key"), "{e}");
+    assert_eq!(cell(&db, MAIN, "select count(*) from notes where id = 2"), "0", "nothing taken");
+    pg.batch_execute("delete from notes where id = 2").unwrap();
+    chronos::attach::refresh(&db).unwrap();
+
+    // note 3's key moved to that account: refused too
+    pg.batch_execute("update notes set account_id = 2 where id = 3").unwrap();
+    let e = chronos::attach::refresh(&db).unwrap_err();
+    assert!(e.contains("foreign key"), "{e}");
+    assert_eq!(cell(&db, MAIN, "select account_id from notes where id = 3"), "1", "nothing taken");
+    pg.batch_execute("update notes set account_id = 1 where id = 3").unwrap();
+    chronos::attach::refresh(&db).unwrap();
+
+    // a load that changes a row main has carries out its keys' actions (Codex P2 on #510): account 1 moves to tenant
+    // 2 under a new code, and its tag, kept in tenant 1, follows it by ON UPDATE CASCADE (NOT VALID too)
+    assert_eq!(cell(&db, MAIN, "select code from tags where id = 1"), "c1");
+    pg.batch_execute("update accounts set code = 'c9', org_id = 2 where id = 1").unwrap();
+    run(&db, MAIN, "create world w2 with (tenant = 'org_id = 2')", &[]).unwrap();
+    assert_eq!(cell(&db, MAIN, "select code from accounts where id = 1"), "c9");
+    assert_eq!(cell(&db, MAIN, "select code from tags where id = 1"), "c9", "the cascade carried out");
+
+    // a pin whose parent the refresh takes away, its key unchanged (Codex P2 on #510): account 3 deleted and put back
+    // under its code as tenant 3's, not loaded, while another column of the pin changed. Not an orphan before, so
+    // refused, nothing taken
+    pg.batch_execute(
+        "begin; delete from accounts where id = 3; insert into accounts values (4, 3, 'c3');
+         update pins set body = 'moved' where id = 1; commit",
+    )
+    .unwrap();
+    let e = chronos::attach::refresh(&db).unwrap_err();
+    assert!(e.contains("foreign key"), "{e}");
+    assert_eq!(cell(&db, MAIN, "select count(*) from accounts where id = 3"), "1", "nothing taken");
+
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
 /// CHRONOS-291: a refresh on the timer doesn't read the rows of a table Postgres's statistics show unwritten since
 /// the last refresh; one with a write (a truncate too) it reads; an asked-for refresh reads every table.
 #[test]

@@ -181,3 +181,45 @@ fn a_transferred_worlds_merge_counts_toward_the_mergers_shared_limit() {
     c.run(&db, "merge world w5 into main", &[]).expect_err("past the shared hourly limit");
     assert_eq!(count(&db), "11");
 }
+
+/// A transferred world's merge is noted in what the merging agent's own policy usually changes too, so an agent that
+/// only merges worlds handed to it builds the history `max_unusual` judges by, and a far bigger one waits for review.
+#[test]
+fn a_transferred_worlds_merge_counts_toward_the_mergers_usual_size() {
+    let db = Db::new();
+    setup(&db);
+    run(
+        &db,
+        MAIN,
+        "create merge policy big with (max_rows = 1000); create merge policy drift with (max_unusual = 3);
+         create agent lax with (can = 'read,fork,write_own,merge_own,write_main', policy = 'big');
+         create agent merger with (can = 'read,fork,write_own,merge_own,write_main', policy = 'drift')",
+        &[],
+    )
+    .unwrap();
+    let mut l = agent("lax", MAIN);
+    let mut m = agent("merger", MAIN);
+    let mut hand = |w: &str, from: i64, rows: i64| {
+        l.run(
+            &db,
+            &format!(
+                "create world {w}; use world {w}; insert into t select g, 'x' from generate_series({from}, {}) g",
+                from + rows - 1
+            ),
+            &[],
+        )
+        .unwrap();
+        l.run(&db, &format!("use world main; transfer world {w} to merger"), &[]).unwrap();
+    };
+    // ten one-row merges: drift's usual is one row
+    for i in 0..10 {
+        hand(&format!("w{i}"), 100 + i, 1);
+        m.run(&db, &format!("merge world w{i} into main"), &[]).unwrap();
+    }
+    // ten rows is more than three times that
+    hand("huge", 200, 10);
+    let e = m.run(&db, "merge world huge into main", &[]).expect_err("far bigger than drift's merges usually are");
+    assert!(e.message.contains("usually change"), "{}", e.message);
+    let n = run(&db, MAIN, "select count(*) from t", &[]).unwrap().pop().unwrap().rows[0][0].to_text();
+    assert_eq!(n, "11");
+}

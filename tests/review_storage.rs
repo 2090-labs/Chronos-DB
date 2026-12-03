@@ -1,6 +1,6 @@
 //! Storage durability regressions: a checkpoint whose next log segment can't be started, a
 //! checkpoint failing on a writer's thread or under a big statement, a manifest older than its
-//! log and, with `--features s3`, a remote attached to a folder that already has sealed packs and
+//! log, a remote attached to a folder that already has sealed packs and
 //! a folder that fell behind its remote. (Page-pack failures are unit tests in `src/pages.rs`.)
 
 use chronos::sql::run;
@@ -133,7 +133,6 @@ fn a_manifest_older_than_its_log_is_refused() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-#[cfg(feature = "s3")]
 mod remote {
     use super::*;
 

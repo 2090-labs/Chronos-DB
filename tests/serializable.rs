@@ -277,3 +277,19 @@ fn serializable_transactions_on_rows_apart_both_commit() {
     q(&db, &mut b, "commit");
     assert_eq!(q(&db, &mut a, "select k, n from v order by k"), ["x|1", "z|1"]);
 }
+
+/// A transaction's rows are checked at its COMMIT (another commit landed meanwhile, so the merge checks them) by a
+/// CHECK that calls the app's function, found in the world merged as the index rebuild finds it.
+#[test]
+fn a_transactions_rows_keep_a_check_on_a_users_function_at_commit() {
+    let db = db("create function positive(n int) returns bool language sql immutable as $$ select n > 0 $$;
+         create table t (id int primary key, n int check (positive(n)));
+         create table other (id int primary key)");
+    let (mut a, mut b) = (Session::new(MAIN), Session::new(MAIN));
+    q(&db, &mut a, "begin");
+    q(&db, &mut a, "insert into t values (1, 5)");
+    q(&db, &mut b, "insert into other values (1)");
+    q(&db, &mut a, "commit");
+    assert_eq!(q(&db, &mut a, "select n from t"), ["5"]);
+    assert_eq!(fails(&db, &mut a, "insert into t values (2, -1)").0, "23514");
+}

@@ -1,7 +1,6 @@
-//! Object storage (`--features s3`). Runs against a local folder standing in for a bucket, and
-//! against a real S3-compatible server when CHRONOS_TEST_S3=s3://bucket/prefix and the AWS_*
-//! variables are set (e.g. a local MinIO).
-#![cfg(feature = "s3")]
+//! Object storage. Runs against a local folder standing in for a bucket (in every build: `file://` needs no
+//! `--features s3`), and with `--features s3` against a real S3-compatible server when
+//! CHRONOS_TEST_S3=s3://bucket/prefix and the AWS_* variables are set (e.g. a local MinIO).
 
 use chronos::{Db, Resolve};
 use std::fs;
@@ -108,6 +107,7 @@ fn gc_deletes_dead_packs_from_the_remote() {
     }
 }
 
+#[cfg(feature = "s3")]
 #[test]
 fn real_s3_when_configured() {
     let Ok(url) = std::env::var("CHRONOS_TEST_S3") else {
@@ -367,6 +367,45 @@ fn checkpoints_collect_shipped_log() {
     assert_eq!(db.get("main", "k04999").unwrap().as_deref(), Some("v5-4999"));
     drop(db);
     for d in [bucket, dir, fresh] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+/// VACUUM FULL fails when it can't delete the shipped log the remote no longer needs (Codex P2 on #485): those chunks
+/// may hold the deleted rows, and a checkpoint only logs the failure. Here the chunks are made undeletable with
+/// macOS's user-immutable flag (Linux's needs root).
+#[cfg(target_os = "macos")]
+#[test]
+fn vacuum_full_fails_when_the_shipped_log_stays() {
+    use chronos::sql::Session;
+    let (bucket, dir) = (tmp("ship-vacuum-bucket"), tmp("ship-vacuum"));
+    let url = format!("file://{}", bucket.display());
+    let flag = |flag: &str, names: &[String]| {
+        if names.is_empty() {
+            return;
+        }
+        let ok =
+            Command::new("chflags").arg(flag).args(names.iter().map(|n| bucket.join(n))).status().unwrap().success();
+        assert!(ok, "chflags {flag}");
+    };
+    let db = Db::open_remote(&dir, &url).unwrap();
+    db.set_retention(0).unwrap();
+    db.set_wal_shipping(Shipping::Sync, 100).unwrap();
+    let mut s = Session::new("main");
+    write_rows(&db, "v1");
+    db.checkpoint().unwrap();
+    write_rows(&db, "v2"); // shipped, in no manifest yet: what VACUUM FULL's second checkpoint deletes
+    let stuck = wal_objects(&bucket);
+    assert!(!stuck.is_empty(), "the log is shipped");
+    flag("uchg", &stuck);
+    let err = s.run(&db, "vacuum full", &[]).expect_err("the old chunks couldn't be deleted");
+    assert!(err.to_string().contains("shipped log"), "{err}");
+    flag("nouchg", &stuck);
+    s.run(&db, "vacuum full", &[]).unwrap();
+    let left = wal_objects(&bucket);
+    assert!(stuck.iter().all(|n| !left.contains(n)), "deleted once they can be: {left:?}");
+    drop(db);
+    for d in [bucket, dir] {
         let _ = fs::remove_dir_all(d);
     }
 }

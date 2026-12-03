@@ -303,6 +303,11 @@ pub(super) fn describe(v: &View, t: &Table) -> (Vec<Con>, Vec<Idx>) {
             true => format!("PRIMARY KEY ({})", parts.join(", ")),
             false => format!("UNIQUE {}({})", if u.nnd { "NULLS NOT DISTINCT " } else { "" }, parts.join(", ")),
         };
+        // (its INCLUDE columns: in its index after the key's, not among the constraint's columns, conkey)
+        let include: Vec<String> = u.include.iter().map(|&c| named(c)).collect();
+        if !include.is_empty() {
+            def.push_str(&format!(" INCLUDE ({})", include.join(", ")));
+        }
         // (as pg_get_constraintdef writes it)
         if u.deferrable {
             def.push_str(if u.deferred { " DEFERRABLE INITIALLY DEFERRED" } else { " DEFERRABLE" });
@@ -324,6 +329,9 @@ pub(super) fn describe(v: &View, t: &Table) -> (Vec<Con>, Vec<Idx>) {
             bin: None,
             given_here: false,
         });
+        let (mut cols, mut parts) = (cols, parts);
+        cols.extend(u.include.iter().map(|&c| num(c)));
+        parts.extend(include);
         let mut x = Idx {
             name: u.name.clone(),
             unique: true,
@@ -339,7 +347,7 @@ pub(super) fn describe(v: &View, t: &Table) -> (Vec<Con>, Vec<Idx>) {
             given: from,
             clustered: clustered(&u.name),
             replident: replident(&u.name),
-            colls: u.cols.iter().map(|&c| coll_of(c)).collect(),
+            colls: u.cols.iter().map(|&c| coll_of(c)).chain(u.include.iter().map(|_| None)).collect(),
             collate: vec![],
             tablespace: t.hier.index_space(&u.name),
             filenode: 0,
@@ -982,6 +990,9 @@ pub(crate) struct Catalog {
     /// the operators CREATE OPERATOR made, by their keys (`sym/left,right`), with their rows (see
     /// `userdefs::operator_rows`)
     pub(super) ops: Vec<(String, Json)>,
+    /// the operator classes CREATE OPERATOR CLASS made, by their keys (`name/method`), with their rows (see
+    /// `userdefs::opclass_rows`)
+    pub(super) opclasses: Vec<(String, Json)>,
     /// the tablespaces, Postgres's two first (see `tablespace`)
     pub(super) spaces: Vec<super::tablespace::Space>,
     /// the access methods CREATE ACCESS METHOD made, by name (see `accessmethod`)
@@ -1203,6 +1214,7 @@ impl Catalog {
         let extensions = super::pgcrypto::extensions(&v)?;
         let evts = super::userdefs::event_triggers(&v)?;
         let ops = super::userdefs::operator_rows(&v)?;
+        let opclasses = super::userdefs::opclass_rows(&v)?;
         let spaces = super::tablespace::load(&v)?;
         let ams = super::accessmethod::all(&v)?;
         let mut cat = Catalog {
@@ -1233,6 +1245,7 @@ impl Catalog {
             extensions,
             evts,
             ops,
+            opclasses,
             spaces,
             ams,
             named: Named::default(),
@@ -1271,6 +1284,7 @@ impl Catalog {
             extensions: vec![],
             evts: vec![],
             ops: vec![],
+            opclasses: vec![],
             spaces: vec![],
             ams: vec![],
             named: Named::default(),

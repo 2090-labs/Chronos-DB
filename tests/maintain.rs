@@ -606,6 +606,16 @@ fn vacuum_full_takes_deleted_rows_off_disk() {
         assert_eq!(tag(&db, &mut s, "vacuum full analyze"), "VACUUM");
         assert!(!packs_hold(late) && !packs_hold(gone), "no pack file holds a deleted row");
         assert_eq!(text(&db, &mut s, "select count(*) from t"), "1990");
+        // naming only temporary tables, it still rewrites the database's page files, not their in-memory database's
+        let temp = "fhdotmpx";
+        tag(&db, &mut s, &format!("insert into t values (2002, '{temp}')"));
+        db.checkpoint().unwrap();
+        assert!(packs_hold(temp), "the row is in the page files");
+        tag(&db, &mut s, "delete from t where id = 2002");
+        tag(&db, &mut s, "create temp table scratch (id int)");
+        assert_eq!(tag(&db, &mut s, "vacuum full scratch"), "VACUUM");
+        assert!(!packs_hold(temp), "VACUUM FULL of a temporary table rewrites the database's page files");
+        tag(&db, &mut s, "drop table scratch");
         tag(&db, &mut s, &format!("insert into t values (5000, '{kept}-5000')"));
     }
     // the folder opens again from what VACUUM FULL left, the log after it replayed

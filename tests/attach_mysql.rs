@@ -838,9 +838,11 @@ fn a_timer_refresh_skips_tables_mysql_shows_unwritten() {
         Command::new(env!("CARGO_BIN_EXE_chronos")).arg("attach").arg(&dir).args(["--tables", "a,b"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let db = Db::open(&dir).unwrap();
+    // (the variable is MySQL 8's: 5.7 and MariaDB have no statistics cache, and answer the set with an error)
+    let _ = my.query("set session information_schema_stats_expiry = 0");
     let kept = my_cell(
         &mut my,
-        "set session information_schema_stats_expiry = 0; select update_time is not null from information_schema.tables \
+        "select update_time is not null from information_schema.tables \
          where table_schema = database() and table_name = 'a'",
     ) == "1";
     // (a table's times are trusted from the second after its last commit: see mysql::unwritten)

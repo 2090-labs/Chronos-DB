@@ -18,17 +18,12 @@
 #     (-ffp-contract=on), and the reference's digits are the fused ones. A Postgres built for x86-64 doesn't fuse and
 #     gives Chronos's (checked 2026-11-28 by doing the sums both ways).
 # (#450, #451, #453 and #454, Chronos's own, were fixed 2026-11-28.)
-# - Failed once in a full run beside the other suites, pass alone (they make roles and settings the whole
-#   server shares): alter_options_that_only_tune_postgres, reg_types_and_settings_tables,
-#   roles_are_created_altered_and_dropped. They read objects of the whole server (roles, tablespaces, settings), which
-#   no database of their own keeps apart: reg_types_and_settings_tables once found a regress_tblspace that no test
-#   here makes (pg_regress's name), from something else using the server on 5416.
-chronos::all	pgdiff::alter_options_that_only_tune_postgres
+# (alter_options_that_only_tune_postgres, reg_types_and_settings_tables and roles_are_created_altered_and_dropped,
+# once flaky beside the other suites, passed in every release full run from 0.7.0 to 0.9.2 and were taken out
+# 2026-12-01; reg_types_and_settings_tables still fails on Linux, see tests/known_failures_linux.txt.)
 chronos::all	pgdiff::citext_compares_by_lower_case
-chronos::all	pgdiff::reg_types_and_settings_tables
 chronos::all	pgdiff::regression_suite_stoppers_5
 chronos::all	pgdiff::regular_expression_syntax
-chronos::all	pgdiff::roles_are_created_altered_and_dropped
 chronos::all	pgdiff::statistical_aggregates
 chronos::all	pgdiff::text_extension_functions
 chronos::all	pgdiff::text_functions_translate_unistr_sha224_and_case

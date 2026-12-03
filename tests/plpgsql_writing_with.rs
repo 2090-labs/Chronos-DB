@@ -89,3 +89,41 @@ fn a_members_write_target_names_its_columns() {
     assert_eq!(e.code, "42702");
     assert_eq!(run(&db, &mut s, "SELECT id FROM t ORDER BY id"), [["1"], ["2"]]);
 }
+
+#[test]
+fn the_main_query_sees_only_what_a_member_returns() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(&db, &mut s, "CREATE TABLE t (id int4)");
+    // `ins` gives only `x`: `id` there is the variable, not the column of the table it writes
+    take_notices();
+    run(
+        &db,
+        &mut s,
+        "DO $$ DECLARE id int := 7; n int; BEGIN
+           WITH ins AS (INSERT INTO t VALUES (5) RETURNING 1 AS x) SELECT id + x FROM ins INTO n;
+           RAISE NOTICE '%', n;
+         END $$",
+    );
+    let said: Vec<String> = take_notices().into_iter().map(|n| n.message).collect();
+    assert_eq!(said, ["8"]);
+    assert_eq!(run(&db, &mut s, "SELECT id FROM t"), [["5"]]);
+}
+
+#[test]
+fn a_record_star_spreads_in_a_members_values() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(
+        &db,
+        &mut s,
+        "CREATE TABLE t (id int4, v text); CREATE TABLE log (id int4, v text);
+         CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE n int;
+         BEGIN
+           WITH ins AS (INSERT INTO log VALUES (NEW.*) RETURNING id) SELECT count(*) FROM ins INTO n;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER k AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep()",
+    );
+    run(&db, &mut s, "INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+    assert_eq!(run(&db, &mut s, "SELECT id, v FROM log ORDER BY id"), [["1", "a"], ["2", "b"]]);
+}

@@ -432,6 +432,8 @@ struct State {
     failing: Option<(Instant, String)>,
     /// The first segment of the manifest before the last one published: chunks before it go next.
     prev_first: u64,
+    /// The last `collect` failed, with this error (a checkpoint only logs it; VACUUM FULL reports it).
+    collect_failed: Option<String>,
     /// The shipper thread runs: until then (while the database opens) nothing waits for it.
     running: bool,
     stop: bool,
@@ -455,6 +457,7 @@ impl Ship {
                 fenced: None,
                 failing: None,
                 prev_first: first,
+                collect_failed: None,
                 running: false,
                 stop: false,
             }),
@@ -571,12 +574,21 @@ impl Ship {
     /// only the manifest before the last one needed.
     pub(crate) fn collect(&self, r: &Remote, first: u64) -> io::Result<()> {
         let before = std::mem::replace(&mut self.st.lock().unwrap().prev_first, first);
-        for (n, _) in r.list_after("wal-")? {
-            if parse_name(&n).is_some_and(|(s, _)| s < before) {
-                r.delete(&n)?;
+        let out = (|| {
+            for (n, _) in r.list_after("wal-")? {
+                if parse_name(&n).is_some_and(|(s, _)| s < before) {
+                    r.delete(&n)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.st.lock().unwrap().collect_failed = out.as_ref().err().map(|e: &io::Error| e.to_string());
+        out
+    }
+
+    /// Why the last `collect` failed, if it did: chunks it should have deleted may still be in the remote.
+    pub(crate) fn collect_failed(&self) -> Option<String> {
+        self.st.lock().unwrap().collect_failed.clone()
     }
 
     pub(crate) fn stop(&self) {

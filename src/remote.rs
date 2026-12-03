@@ -1,5 +1,5 @@
-//! Object storage for pages (feature `s3`): finished pack files, their indexes and the manifest
-//! are uploaded, so a database can be reopened on another machine (or after its local folder is
+//! Object storage for pages (feature `s3`; a `file://` folder in every build): finished pack files, their indexes
+//! and the manifest are uploaded, so a database can be reopened on another machine (or after its local folder is
 //! gone) and idle databases cost only storage. Works with any S3-compatible service.
 //!
 //!   s3://bucket/prefix   credentials and endpoint from the usual AWS_* environment variables
@@ -192,39 +192,152 @@ mod imp {
 #[cfg(not(feature = "s3"))]
 mod imp {
     use std::io;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Without the `s3` feature there is no remote: this type has no values.
-    pub enum Remote {}
+    /// Without the `s3` feature: `file://` alone, a local folder standing in for a bucket (tests, NFS), kept as
+    /// `object_store::local` keeps one (each object a file, written whole under a temporary name and renamed, so a
+    /// reader never sees part of one). Cloud URLs need the feature.
+    pub struct Remote {
+        dir: PathBuf,
+        url: String,
+    }
+
+    /// (the temporary names of objects being written: `name#tmp-<pid>-<n>`, never listed)
+    const TMP: &str = "#tmp-";
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn not_found(e: &io::Error) -> bool {
+        e.kind() == io::ErrorKind::NotFound
+    }
 
     impl Remote {
         pub fn new(url: &str) -> io::Result<Remote> {
-            Err(io::Error::other(format!(
-                "remote '{url}': this build has no cloud storage; rebuild with `--features s3`"
-            )))
+            let Some(dir) = url.strip_prefix("file://") else {
+                return Err(io::Error::other(format!(
+                    "remote '{url}': this build has no cloud storage (file:// only); rebuild with `--features s3`"
+                )));
+            };
+            crate::disk::private_dir_all(std::path::Path::new(dir))?;
+            Ok(Remote { dir: dir.into(), url: url.into() })
         }
+
         pub fn url(&self) -> &str {
-            match *self {}
+            &self.url
         }
-        pub fn put(&self, _: &str, _: Vec<u8>) -> io::Result<()> {
-            match *self {}
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.join(name)
         }
-        pub fn get(&self, _: &str) -> io::Result<Option<Vec<u8>>> {
-            match *self {}
+
+        /// `bytes` in a file of a temporary name next to `name`'s, synced: what `put` renames and `put_new` links.
+        /// The name is made only if no file has it (`create_new`), and drawn again if one does: two machines sharing
+        /// the folder (NFS) can have the same pid, so pid and counter alone don't keep them apart.
+        fn staged(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+            let mut f;
+            let tmp = loop {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let seed = format!("{} {n} {nanos:?} {:?} {:?}", std::process::id(), std::thread::current().id(), self.dir);
+                let tag = &crate::pages::hex(blake3::hash(seed.as_bytes()).as_bytes())[..24];
+                let tmp = self.path(&format!("{name}{TMP}{tag}"));
+                match crate::disk::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp) {
+                    Ok(file) => {
+                        f = file;
+                        break tmp;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            let written = std::io::Write::write_all(&mut f, bytes).and_then(|_| f.sync_all());
+            if let Err(e) = written {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(tmp)
         }
-        pub fn put_new(&self, _: &str, _: Vec<u8>) -> io::Result<bool> {
-            match *self {}
+
+        /// The folder synced: a rename, link or removal in it is kept through a power loss before it is reported
+        /// done (an object store's put is durable when it returns).
+        fn synced(&self) -> io::Result<()> {
+            crate::disk::sync_dir(&self.dir)
         }
-        pub fn delete(&self, _: &str) -> io::Result<()> {
-            match *self {}
+
+        pub fn put(&self, name: &str, bytes: Vec<u8>) -> io::Result<()> {
+            let tmp = self.staged(name, &bytes)?;
+            std::fs::rename(&tmp, self.path(name)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+            self.synced()
         }
+
+        /// Creates the object only if it doesn't exist yet; false if it already did. (A hard link fails where the
+        /// name is taken, at once: two writers racing for a lease, one wins.)
+        pub fn put_new(&self, name: &str, bytes: Vec<u8>) -> io::Result<bool> {
+            let tmp = self.staged(name, &bytes)?;
+            let linked = std::fs::hard_link(&tmp, self.path(name));
+            let _ = std::fs::remove_file(&tmp);
+            match linked {
+                Ok(()) => self.synced().map(|()| true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// None if the object doesn't exist.
+        pub fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+            match std::fs::read(self.path(name)) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if not_found(&e) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub fn delete(&self, name: &str) -> io::Result<()> {
+            match std::fs::remove_file(self.path(name)) {
+                Err(e) if !not_found(&e) => Err(e),
+                Err(_) => Ok(()),
+                Ok(()) => self.synced(),
+            }
+        }
+
+        /// Several objects, in the order asked; None for one that doesn't exist.
+        pub fn get_many(&self, names: &[String]) -> io::Result<Vec<Option<Vec<u8>>>> {
+            names.iter().map(|n| self.get(n)).collect()
+        }
+
+        /// Names and sizes of the objects directly under the folder whose names sort after `after`.
+        pub fn list_after(&self, after: &str) -> io::Result<Vec<(String, u64)>> {
+            Ok(self.list()?.into_iter().filter(|(n, _)| n.as_str() > after).collect())
+        }
+
+        /// Names and sizes of the objects directly under the folder (files, not the folders below it: another
+        /// database's), sorted by name.
         pub fn list(&self) -> io::Result<Vec<(String, u64)>> {
-            match *self {}
-        }
-        pub fn list_after(&self, _: &str) -> io::Result<Vec<(String, u64)>> {
-            match *self {}
-        }
-        pub fn get_many(&self, _: &[String]) -> io::Result<Vec<Option<Vec<u8>>>> {
-            match *self {}
+            let mut out = vec![];
+            let entries = match std::fs::read_dir(&self.dir) {
+                Ok(d) => d,
+                Err(e) if not_found(&e) => return Ok(out),
+                Err(e) => return Err(e),
+            };
+            for e in entries {
+                let e = e?;
+                let meta = match e.metadata() {
+                    Ok(m) => m,
+                    Err(err) if not_found(&err) => continue, // (deleted while listed)
+                    Err(err) => return Err(err),
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Ok(name) = e.file_name().into_string() else { continue };
+                if !name.contains(TMP) {
+                    out.push((name, meta.len()));
+                }
+            }
+            out.sort();
+            Ok(out)
         }
     }
 }
@@ -449,7 +562,7 @@ pub fn release(remote: &Remote, owner: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "s3"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

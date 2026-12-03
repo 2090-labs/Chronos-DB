@@ -21878,6 +21878,30 @@ fn dropping_a_column_two_uniques_include_keeps_their_keys_backed() {
     ]]);
 }
 
+/// A UNIQUE constraint's INCLUDE columns are kept: shown by pg_get_constraintdef and pg_get_indexdef, and DROP COLUMN
+/// of one drops the constraint, 2BP01 where a foreign key references it, as its index depends on the column (TODOS:
+/// "A UNIQUE constraint's INCLUDE list is read and dropped"). The constraint and its foreign keys stayed.
+#[test]
+fn dropping_a_column_a_unique_constraint_includes() {
+    check(&[&[
+        "create table ui (a int, b int, c int, unique (a) include (c), constraint u2 unique (b) include (c, a))",
+        "select conname, conkey, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'ui'::regclass order by 1",
+        "select indexrelid::regclass, indnatts, indnkeyatts, \
+         replace(pg_get_indexdef(indexrelid), current_schema() || '.', 'S.') from pg_index \
+         where indrelid = 'ui'::regclass order by 1",
+        "create table uref (x int references ui (a))",
+        "alter table ui drop column c",
+        "alter table ui drop column c cascade",
+        "select conname from pg_constraint where conrelid in ('ui'::regclass, 'uref'::regclass)",
+        "insert into uref values (7)",
+        "create table ui2 (a int, c int, constraint u unique (a) include (c))",
+        "alter table ui2 drop column c",
+        "select conname from pg_constraint where conrelid = 'ui2'::regclass",
+        "insert into ui2 values (1), (1)",
+        "create table ui3 (a int, c int, unique (a) include (nope))",
+    ]]);
+}
+
 /// DROP TYPE of a type with a transform: 2BP01 without CASCADE, and with it the transform goes too, so the type made
 /// again takes a transform again (TODOS: "`DROP TYPE ... CASCADE` leaves the type's transforms"). It stayed, and the
 /// second CREATE TRANSFORM said it already existed.
@@ -21892,6 +21916,57 @@ fn dropping_a_type_drops_its_transforms() {
         "create transform for e language sql (from sql with function prsd_lextype(internal))",
         "drop transform for e language sql",
         "drop type e",
+    ]]);
+}
+
+/// A transform made for a type in the default schema is that type's, not another's of the name a search_path puts
+/// first (TODOS: "A transform's type is kept by a name the search_path reads"). Its key names the type bare, which
+/// was read through the path: with `a.e` first, the transform made for the other `e` was found for `a.e`.
+#[test]
+fn a_transform_is_its_own_types_whatever_the_search_path() {
+    check(&[&[
+        "create type e as enum ('x')",
+        "create transform for e language sql (from sql with function prsd_lextype(internal))",
+        "create schema a",
+        "create type a.e as enum ('y')",
+        "set search_path = a, public",
+        "select classid::regclass, objsubid from pg_get_object_address('transform', '{e}', '{sql}')",
+        "drop transform for e language sql",
+        "create transform for e language sql (from sql with function prsd_lextype(internal))",
+        "select classid::regclass, objsubid from pg_get_object_address('transform', '{e}', '{sql}')",
+        "drop transform for e language sql",
+        "drop schema a cascade",
+    ]]);
+}
+
+/// An aggregate over a type in the default schema takes that type, not another's of the name a search_path puts first
+/// (TODOS: "aggregates in `objaddr` read their stored type names through the search_path"). Its key names the type
+/// bare, which was read through the path: with `aga.ae` first, the aggregate made over the other `ae` was taken to be
+/// over `aga.ae`, so its address wasn't found and it was identified with the wrong type.
+#[test]
+fn an_aggregates_argument_is_its_own_type_whatever_the_search_path() {
+    // (the test's own schema, S, named through a table: each script runs in a schema of its own)
+    check(&[&[
+        "create table agn as select current_schema() s",
+        "create type ae as enum ('x')",
+        "create function ag_ae_s(integer, ae) returns integer language sql as 'select $1'",
+        "create aggregate ag_ae(ae) (sfunc = ag_ae_s, stype = integer, initcond = '0')",
+        "create schema aga",
+        "create type aga.ae as enum ('y')",
+        "select set_config('search_path', 'aga, ' || s, false) is not null from agn",
+        "select i.type, i.schema = n.s, replace(i.identity, n.s || '.', 'S.'), \
+         replace(pg_describe_object(a.classid, a.objid, a.objsubid), n.s || '.', 'S.') \
+         from agn n, pg_get_object_address('aggregate', array[n.s, 'ag_ae'], array[n.s || '.ae']) a, \
+         pg_identify_object(a.classid, a.objid, a.objsubid) i",
+        "select x.type, replace(x.object_names::text, n.s, 'S'), replace(x.object_args::text, n.s, 'S') \
+         from agn n, pg_get_object_address('aggregate', array[n.s, 'ag_ae'], array[n.s || '.ae']) a, \
+         pg_identify_object_as_address(a.classid, a.objid, a.objsubid) x",
+        "select pg_get_object_address('aggregate', array[n.s, 'ag_ae'], array['aga.ae']) is not null from agn n",
+        "drop schema aga cascade",
+        "drop aggregate ag_ae(ae)",
+        "drop function ag_ae_s(integer, ae)",
+        "drop type ae",
+        "drop table agn",
     ]]);
 }
 
@@ -21919,6 +21994,29 @@ fn dropping_a_function_a_check_or_generated_column_calls() {
     ]]);
 }
 
+/// DROP FUNCTION of an overload that a generated column's or CHECK's call with literal arguments doesn't mean: `f(1)`
+/// calls f(int), so f(text) drops and the column stays, f(int) is refused; `g('1')` calls g(text) (Codex P2 on #478).
+/// The literal's type
+/// was taken as unknown, so f(text) was refused too, and CASCADE dropped the column.
+#[test]
+fn dropping_an_overload_a_call_with_literals_does_not_mean() {
+    check(&[&[
+        "create function f(int) returns int language sql immutable as 'select $1 * 2'",
+        "create function f(text) returns int language sql immutable as 'select 0'",
+        "create function g(int) returns boolean language sql immutable as 'select $1 > 0'",
+        "create function g(text) returns boolean language sql immutable as 'select true'",
+        "create table lf (id int primary key, x int, y int generated always as (x + f(1)) stored, check (g('1') or x > 0))",
+        "drop function f(text)",
+        "drop function f(int)",
+        "drop function g(text)",
+        "drop function g(int)",
+        "drop function g(text) cascade",
+        "insert into lf values (1, -1)",
+        "select * from lf",
+        "select conname from pg_constraint where conrelid = 'lf'::regclass order by 1",
+    ]]);
+}
+
 /// A generated column or CHECK naming its own columns with the table's name (`t.a`, `s.t.a`) still reads them
 /// after the table is renamed (#431).
 #[test]
@@ -21931,6 +22029,49 @@ fn a_generated_column_naming_its_table_after_a_rename() {
         "insert into u values (3, -1)",
         "select * from u order by id",
         "drop table u",
+    ]]);
+}
+
+/// A table made in a schema naming its own columns with its name (`t.a`, `auth.t.a`) in its generated columns and
+/// CHECKs, in CREATE TABLE and ALTER TABLE ADD: they are its columns, as in Postgres. It failed 42P01: the table's
+/// columns are bound under its stored name `auth.t`, which `t.a` doesn't name.
+#[test]
+fn a_table_in_a_schema_naming_itself_in_its_generated_columns_and_checks() {
+    check(&[&[
+        "create schema auth",
+        "create table auth.t (id int primary key, a int, b int generated always as (t.a * 2) stored, \
+         c int generated always as (auth.t.a + 1) stored, check (auth.t.a > 0), check (t.a < 100))",
+        "insert into auth.t values (1, 2)",
+        "insert into auth.t values (2, -1)",
+        "alter table auth.t add column d int generated always as (auth.t.a * 3) stored",
+        "alter table auth.t add constraint big check (t.a < 50)",
+        "insert into auth.t values (3, 60)",
+        "select * from auth.t order by id",
+        "select conname from pg_constraint where conrelid = 'auth.t'::regclass and contype = 'c' order by 1",
+        "drop schema auth cascade",
+    ]]);
+    // a call of a schema's function whose name is a column's, the schema named as the table: a call, kept qualified
+    // (Codex P2 on #513)
+    check(&[&[
+        "create schema gs",
+        "create function gs.f(int) returns int immutable language sql as 'select $1 + 10'",
+        "create table gs (a int, f int generated always as (gs.f(a)) stored, check (gs.f(a) > 0))",
+        "insert into gs values (1)",
+        "select * from gs",
+        "drop table gs",
+        "drop schema gs cascade",
+    ]]);
+    // a type of a schema named as the table, whose name is a column's, in a cast: a type, kept qualified (Codex P2
+    // on #513)
+    check(&[&[
+        "create schema ts",
+        "create type ts.a as enum ('x', 'y')",
+        "create table ts (a ts.a check (a = 'x'::ts.a or a = cast('y' as ts.a)))",
+        "insert into ts values ('x')",
+        "insert into ts values ('y')",
+        "select * from ts order by a",
+        "drop table ts",
+        "drop schema ts cascade",
     ]]);
 }
 

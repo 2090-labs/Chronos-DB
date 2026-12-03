@@ -1319,3 +1319,20 @@ fn a_quoted_catalog_type_name_is_that_type() {
     assert_eq!(code, "42704");
     assert!(m.starts_with("type \"integer\" does not exist"), "{m}");
 }
+
+/// A quoted catalog type name follows a search_path that names a schema with a type of that name before pg_catalog,
+/// as Postgres does (Codex P2 on #481); with pg_catalog first, named or not, it is the built-in type.
+#[test]
+fn a_quoted_catalog_type_name_follows_a_path_that_puts_a_schema_first() {
+    let db = Db::new();
+    let mut s = Session::new(chronos::MAIN);
+    ok(&db, &mut s, "create schema app; create type app.int4 as enum ('x', 'y')");
+    // pg_catalog first (not named): the built-in int4
+    assert_eq!(rows(&db, &mut s, r#"select '1'::"int4" + 1"#), [["2"]]);
+    ok(&db, &mut s, "set search_path = app, pg_catalog");
+    assert_eq!(rows(&db, &mut s, r#"select 'y'::"int4"::text, pg_typeof('y'::"int4")::text"#), [["y", "int4"]]);
+    assert_eq!(fails(&db, &mut s, r#"select '1'::"int4""#).0, "22P02");
+    // pg_catalog named first: the built-in again
+    ok(&db, &mut s, "set search_path = pg_catalog, app");
+    assert_eq!(rows(&db, &mut s, r#"select '1'::"int4" + 1"#), [["2"]]);
+}

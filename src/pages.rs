@@ -970,7 +970,6 @@ mod tests {
     /// A double takeover: A dies with pages in an unfinished pack N, B takes over, seals and uploads
     /// its own pack N and dies before publishing, and A takes over again. A's pack must not be
     /// read through B's index (nor deleted as uploaded): it moves to a number of its own.
-    #[cfg(feature = "s3")]
     #[test]
     fn a_local_pack_never_pairs_with_another_folders_index() {
         let (a, b, bucket) = (tmp("clash-a"), tmp("clash-b"), tmp("clash-bucket"));

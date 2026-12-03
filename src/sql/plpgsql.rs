@@ -3464,8 +3464,15 @@ impl Frame<'_> {
                 *list = old.into_iter().flat_map(|x| fields(&x).unwrap_or_else(|| vec![x])).collect();
             }
         };
-        if let Stmt::Insert { rows, .. } = st {
-            rows.iter_mut().for_each(&spread);
+        // (an INSERT's VALUES lists: the statement's, or those of each statement of a WITH whose queries write)
+        let members: Vec<&mut Stmt> = match &mut *st {
+            Stmt::With(w) => w.dml.iter_mut().map(|(_, s)| s).chain([&mut w.main]).collect(),
+            st => vec![st],
+        };
+        for m in members {
+            if let Stmt::Insert { rows, .. } = m {
+                rows.iter_mut().for_each(&spread);
+            }
         }
         let row = |x: &Expr| match fields(x) {
             Some(f) => Expr::Func(Func::RowValue, f),

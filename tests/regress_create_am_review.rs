@@ -642,3 +642,43 @@ fn a_partition_keys_operator_class_has_to_exist() {
     let (code, _) = fails(&db, &mut s, "drop operator family nosuch using hash");
     assert_eq!(code, "42704");
 }
+
+/// An operator class CREATE OPERATOR CLASS made has a pg_opclass row, of its access method and type, after Postgres's
+/// own, and an oid its address finds; DROP OPERATOR CLASS takes the row away (TODOS: "`pg_opclass` lists no operator
+/// class made with CREATE OPERATOR CLASS"). There was no row, for any method.
+#[test]
+fn a_made_operator_class_has_a_pg_opclass_row() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(&db, &mut s, "create function myhash(int4, int8) returns int8 language sql immutable as $$ select $1::int8 $$");
+    run(&db, &mut s, "create operator class myops for type int4 using hash as operator 1 =, function 2 myhash(int4, int8)");
+    run(&db, &mut s, "create operator class mybtops default for type int8 using btree as operator 1 <");
+    assert_eq!(one(&db, &mut s, "select count(*) from pg_opclass where opcname = 'myops'"), "1");
+    let row = run(
+        &db,
+        &mut s,
+        "select a.amname, c.opcintype::regtype::text, c.opcdefault, n.nspname from pg_opclass c \
+         join pg_am a on a.oid = c.opcmethod join pg_namespace n on n.oid = c.opcnamespace \
+         where c.opcname in ('myops', 'mybtops') order by c.opcname",
+    );
+    assert_eq!(
+        row,
+        vec![
+            vec!["btree".to_string(), "bigint".into(), "true".into(), "public".into()],
+            vec!["hash".to_string(), "integer".into(), "false".into(), "public".into()],
+        ]
+    );
+    // (Postgres's own are there still, and the made ones' oids are their own)
+    assert_eq!(one(&db, &mut s, "select count(*) from pg_opclass where opcname = 'int4_ops'"), "2");
+    assert_eq!(one(&db, &mut s, "select count(distinct oid) = count(*) from pg_opclass"), "true");
+    assert_eq!(
+        one(
+            &db,
+            &mut s,
+            "select (select objid from pg_get_object_address('operator class', '{hash,myops}', '{}')) = \
+             (select oid from pg_opclass where opcname = 'myops')"
+        ),
+        "true"
+    );
+    run(&db, &mut s, "drop operator class myops using hash");
+    assert_eq!(one(&db, &mut s, "select count(*) from pg_opclass where opcname = 'myops'"), "0");
+}

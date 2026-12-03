@@ -590,15 +590,25 @@ impl Db {
                 }
             }
             if let Some(c) = checks {
-                let br = self.branch(&w.name)?;
-                let (from, now) = (br.base(), br.snapshot());
-                let keys: Vec<String> = self.state_diff(&from, &now)?.into_iter().map(|c| c.key).collect();
                 let only = (!c.is_empty()).then_some(c);
-                // checks read every tenant's rows: an agent gets their reasons without values, as a merge's
-                let failed = self.failed_checks_of(&base.name, &now, &keys, only)?;
-                reasons.extend(
-                    failed.into_iter().map(|r| if agent.is_some() { crate::agents::values_free(&r) } else { r }),
-                );
+                // judged on what its merge would leave in the base as the base is now, not on the member alone: the
+                // base may have changed since the fork, and the checks hold on the merged result
+                match self.prospective_merge(&w.name, &base.name) {
+                    Ok((merged, keys)) => {
+                        // checks read every tenant's rows: an agent gets their reasons without values, as a merge's
+                        let failed = self.failed_checks_of(&base.name, &merged, &keys, only)?;
+                        reasons.extend(
+                            failed
+                                .into_iter()
+                                .map(|r| if agent.is_some() { crate::agents::values_free(&r) } else { r }),
+                        );
+                    }
+                    Err(Error::Constraint { code, message }) => {
+                        let message = if agent.is_some() { crate::agents::values_free(&message) } else { message };
+                        reasons.push(format!("its merge would be refused: {message} (SQLSTATE {code})"));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             let failed = !reasons.is_empty();
             out.push((

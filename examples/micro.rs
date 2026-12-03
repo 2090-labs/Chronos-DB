@@ -100,11 +100,16 @@ fn sql(n: usize) {
     let db = Db::new();
     db.fork("main", "w").unwrap();
     let mut s = Session::new("w");
-    s.run(&db, "create table t (id bigint primary key, name text not null, age integer)", &[]).unwrap();
-    for c in 0..20 {
-        let values: Vec<String> =
-            (c * 10_000..(c + 1) * 10_000).map(|i| format!("({i}, 'user {i}', {})", i % 90)).collect();
-        s.run(&db, &format!("insert into t values {}", values.join(",")), &[]).unwrap();
+    // `t` takes the insert cases' rows, so the scans read a table of their own that stays at 200,000
+    let scans = wanted("scan_count_200k") || wanted("groupby_200k");
+    for table in if scans { &["t", "scan"][..] } else { &["t"][..] } {
+        s.run(&db, &format!("create table {table} (id bigint primary key, name text not null, age integer)"), &[])
+            .unwrap();
+        for c in 0..20 {
+            let values: Vec<String> =
+                (c * 10_000..(c + 1) * 10_000).map(|i| format!("({i}, 'user {i}', {})", i % 90)).collect();
+            s.run(&db, &format!("insert into {table} values {}", values.join(",")), &[]).unwrap();
+        }
     }
     // (the parameters' types worked out once, as a Parse over the wire does: see `Session::params`)
     let point = s.parse(&db, "select name, age from t where id = $1").unwrap().remove(0);
@@ -136,16 +141,18 @@ fn sql(n: usize) {
         s.run(&db, "commit", &[]).unwrap();
     });
     case("scan_count_200k", 50, |_| {
-        black_box(s.run(&db, "select count(*) from t", &[]).unwrap());
+        black_box(s.run(&db, "select count(*) from scan", &[]).unwrap());
     });
     case("groupby_200k", 20, |_| {
-        black_box(s.run(&db, "select age, count(*) from t group by age", &[]).unwrap());
+        black_box(s.run(&db, "select age, count(*) from scan group by age", &[]).unwrap());
     });
 }
 
 fn folder(n: usize) {
     for (name, mode) in [("kv_put_disk_off", SyncCommit::Off), ("kv_put_disk_full", SyncCommit::Full)] {
-        if !wanted(name) {
+        // `reopen` opens the folder kv_put_disk_off wrote, so it needs that folder even when it runs alone
+        let reopen = wanted("reopen") && mode == SyncCommit::Off;
+        if !wanted(name) && !reopen {
             continue;
         }
         let dir = std::env::temp_dir().join(format!("chronos-micro-{}-{name}", std::process::id()));
@@ -155,11 +162,17 @@ fn folder(n: usize) {
         // only main's commits are synced: write main straight, as an app with protect_main off does
         db.set_setting(Setting::ProtectMain, 0).unwrap();
         let n = if mode == SyncCommit::Full { (n / 100).max(100) } else { n / 10 };
-        case(name, n, |i| {
-            black_box(db.put("main", &format!("k/{i:08}"), "v").unwrap());
-        });
+        if wanted(name) {
+            case(name, n, |i| {
+                black_box(db.put("main", &format!("k/{i:08}"), "v").unwrap());
+            });
+        } else {
+            for i in 0..n {
+                db.put("main", &format!("k/{i:08}"), "v").unwrap();
+            }
+        }
         drop(db);
-        if wanted("reopen") && mode == SyncCommit::Off {
+        if reopen {
             case("reopen", 20, |_| {
                 black_box(Db::open(&dir).unwrap());
             });

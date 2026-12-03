@@ -2468,29 +2468,46 @@ pub(super) fn retype(v: &View, from: &str, to: &str) -> Result<Vec<(String, Opti
 /// Whether parsed expression `e`, kept on table `t` (a CHECK's, a generated column's, a per-row default's), calls `f`:
 /// its calls found as `inline_row_calls` finds them (a plain name in the table's schema, else public's), of those that
 /// take as many arguments (the rest from their defaults) those whose parameters have the types of the arguments that
-/// are columns or casts; where that leaves more than one, any of them (Postgres bound it to one of them). A call of a
-/// built-in's name means `f` only where every argument's type is known and is `f`'s.
+/// are columns or casts; where that leaves more than one, any of them (Postgres bound it to one of them). Where every
+/// argument's type is known as written (a column's, a cast's, a literal's, a quoted literal or NULL unknown), the
+/// call means the one function its arguments' types choose, as the call resolves when it runs: `f(1)` is f(int),
+/// not f(text). A call of a built-in's name means `f` only where every argument's type is known and is `f`'s.
 pub(super) fn expr_calls(v: &View, e: &Expr, t: &Table, f: &Function) -> Result<bool> {
-    let mut calls: Vec<(String, Vec<Option<Type>>, bool)> = vec![];
+    type Found = (String, Vec<Option<Type>>, Option<Vec<Option<Type>>>, bool);
+    let mut calls: Vec<Found> = vec![];
     walk(e, &mut |x| {
         if let Expr::Call(c) = x {
+            let col = |n: &str| t.cols.iter().find(|col| col.name == n && col.domain.is_none()).map(|col| col.ty);
             let types = c
                 .args
                 .iter()
                 .map(|a| match a {
                     _ if !c.names.is_empty() => None, // (named arguments: not in the function's order)
-                    Expr::Col(_, n) => {
-                        t.cols.iter().find(|col| col.name == *n && col.domain.is_none()).map(|col| col.ty)
-                    }
+                    Expr::Col(_, n) => col(n),
                     Expr::Cast(_, ty) => Some(*ty),
                     _ => None,
                 })
                 .collect();
-            calls.push((c.name.clone(), types, c.builtin));
+            // (Some(None): of unknown type, as a quoted literal or NULL is to the choice)
+            let exact = match c.names.is_empty() {
+                true => c
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        Expr::Lit(Value::Null | Value::Text(_)) => Some(None),
+                        Expr::Lit(l) => value_type(l).map(Some),
+                        Expr::Col(_, n) => col(n).map(Some),
+                        Expr::Cast(_, ty) => Some(Some(*ty)),
+                        _ => None,
+                    })
+                    .collect(),
+                false => None,
+            };
+            calls.push((c.name.clone(), types, exact, c.builtin));
         }
     });
     let (schema, key) = (schema_part(&t.name), f.key());
-    for (name, types, builtin) in calls {
+    for (name, types, exact, builtin) in calls {
         if builtin && types.iter().any(Option::is_none) {
             continue;
         }
@@ -2514,7 +2531,15 @@ pub(super) fn expr_calls(v: &View, e: &Expr, t: &Table, f: &Function) -> Result<
             .collect();
         let fits = |g: &Function| g.args.iter().zip(&types).all(|(a, ty)| ty.is_none_or(|ty| ty == a.1));
         let typed: Vec<&Arc<Function>> = takes.iter().copied().filter(|g| fits(g)).collect();
-        let means = if typed.is_empty() && !builtin { takes } else { typed };
+        let chosen = match &exact {
+            Some(tys) if !builtin => pick_call(&name, &found, tys).ok(),
+            _ => None,
+        };
+        let means = match &chosen {
+            Some((g, _)) => vec![g],
+            None if typed.is_empty() && !builtin => takes,
+            None => typed,
+        };
         if means.iter().any(|g| g.key() == key) {
             return Ok(true);
         }
@@ -4119,8 +4144,28 @@ fn names_in(v: &View, s: &Stmt, target: bool) -> Result<HashSet<String>> {
                 names.insert(a.clone());
             }
         }
-        for src in q.from.iter().chain(q.joins.iter().map(|j| &j.src)) {
-            if src.sub.is_some() || src.srf.is_some() {
+        for src in q.from.iter_mut().chain(q.joins.iter_mut().map(|j| &mut j.src)) {
+            // a WITH query that writes is read by the columns its RETURNING gives, not by those of the table it
+            // writes, which its typing query reads: that one isn't looked into (it's this statement's copy)
+            if src.cte & DML_CTE != 0
+                && let Some(sub) = src.sub.take()
+            {
+                for it in &sub.items {
+                    match it {
+                        Item::Expr(_, Some(c)) => {
+                            names.insert(c.clone());
+                        }
+                        Item::Expr(Expr::Col(_, c), None) if c != "*" => {
+                            names.insert(c.clone());
+                        }
+                        Item::Expr(Expr::Col(..), None) | Item::Star | Item::TableStar(_) => {
+                            tables.extend(sub.from.iter().map(|f| f.table.clone()))
+                        }
+                        Item::Expr(..) => {}
+                    }
+                }
+            }
+            if src.sub.is_some() || src.srf.is_some() || src.cte & DML_CTE != 0 {
                 names.extend(src.names.iter().cloned());
                 names.insert(src.alias.clone());
             } else {
@@ -4944,12 +4989,13 @@ impl Exec<'_> {
             }
             let f = rows_of.as_ref().unwrap_or(f);
             let key = f.key();
-            if let Some(old) = v.get(&key)? {
+            let old = v.get(&key)?;
+            if let Some(old) = &old {
                 if !replace {
                     return err("42723", format!("function \"{}\" already exists with same argument types", f.name));
                 }
                 // (one OUT parameter's function returns its type, whatever the parameter is named)
-                let same = match (&Function::from_raw(&old)?.ret, &f.ret) {
+                let same = match (&Function::from_raw(old)?.ret, &f.ret) {
                     (Ret::Table(a), Ret::Table(b)) if a.len() == 1 && b.len() == 1 => a[0].1 == b[0].1,
                     (a, b) => a == b,
                 };
@@ -4963,10 +5009,13 @@ impl Exec<'_> {
             // its oid, kept from now on: the one it has (OR REPLACE), else a free one for its signature
             let mut j = f.to_json();
             j["oid"] = super::catalog_objects::new_func_oid(&self.db.core, v, &f.sig())?.into();
-            Ok((vec![(key, Some(j.to_string()))], ()))
+            Ok((vec![(key, Some(j.to_string()))], old.is_some()))
         })?;
         // function bodies parsed before it are parsed again: a call in one may mean it now
         forget_parsed();
+        // OR REPLACE leaves the indexes whose expression or WHERE calls it as the old body built them, as Postgres
+        // does (REINDEX builds them again): building them here would publish the new body before them, so a rebuild
+        // that failed, or one read while under way, would leave them out of step with it
         Ok(Output::tag(if procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }))
     }
 
@@ -4987,6 +5036,11 @@ impl Exec<'_> {
         self.db.batch_with(self.branch, |v| {
             let mut writes = vec![];
             let mut tables: Vec<Table> = schemas(v)?;
+            // the CHECKs, generated columns, defaults and indexes every function dropped takes with it, changed in
+            // their tables once all are found: a table two of them reach is written once, from what the statement
+            // left of it, not from its schema before (which would bring back what the first took)
+            let mut all_stored: Vec<(String, String, Alter)> = vec![];
+            let mut all_indexes: Vec<(String, String, String)> = vec![];
             for (name, types) in names {
                 // as in Postgres, a routine of the other kind still hides a later one of its argument types; without
                 // them, only those of the kind dropped count
@@ -5130,9 +5184,14 @@ impl Exec<'_> {
                     }
                 }
                 // the CHECKs, generated columns and per-row defaults that call it: refused, or dropped with it
-                // (CASCADE), as their dependencies on it make Postgres's
+                // (CASCADE), as their dependencies on it make Postgres's; and the indexes whose expression or WHERE
+                // calls it (dropped after their tables' other changes)
                 let mut stored: Vec<(String, String, Alter)> = vec![];
+                let mut indexes: Vec<(String, String, String)> = vec![];
+                // (what each is, as Postgres says it, a table's in turn)
+                let mut said: Vec<String> = vec![];
                 for t in &tables {
+                    let before = stored.len();
                     let calls = |text: &str| -> Result<bool> {
                         match check_expr(text) {
                             Ok(e) => expr_calls(v, &e, t, &f),
@@ -5168,15 +5227,48 @@ impl Exec<'_> {
                             ));
                         }
                     }
+                    said.extend(stored[before..].iter().map(|(w, ..)| w.clone()));
+                    for x in &t.indexes {
+                        let mut uses = false;
+                        for text in x.exprs.iter().chain(&x.filter) {
+                            uses = uses || calls(text)?;
+                        }
+                        if uses {
+                            let what = format!("index {}", x.name);
+                            said.push(what.clone());
+                            indexes.push((what, t.name.clone(), x.name.clone()));
+                        }
+                    }
                 }
-                if !stored.is_empty() {
+                // (what an earlier function of the statement already took is gone: the same object of the same table,
+                // its stored name, not another schema's table of that name)
+                let gone = |w: &str, t: &str| {
+                    all_stored.iter().any(|x| x.0 == w && x.1 == t) || all_indexes.iter().any(|x| x.0 == w && x.1 == t)
+                };
+                let mut dropped: Vec<String> = stored
+                    .iter()
+                    .map(|x| (&x.0, &x.1))
+                    .chain(indexes.iter().map(|x| (&x.0, &x.1)))
+                    .filter(|(w, t)| gone(w, t))
+                    .map(|(w, _)| w.clone())
+                    .collect();
+                said.retain(|w| match dropped.iter().position(|d| d == w) {
+                    Some(i) => {
+                        dropped.swap_remove(i);
+                        false
+                    }
+                    None => true,
+                });
+                stored.retain(|x| !gone(&x.0, &x.1));
+                indexes.retain(|x| !gone(&x.0, &x.1));
+                if !stored.is_empty() || !indexes.is_empty() {
                     let it = format!(
                         "function {}({})",
                         rel_part(&f.name),
                         f.args.iter().map(|a| type_named(&a.1)).collect::<Vec<_>>().join(",")
                     );
                     if !cascade {
-                        let detail: Vec<String> = stored.iter().map(|(w, ..)| format!("{w} depends on {it}")).collect();
+                        let detail: Vec<String> = said.iter().map(|w| format!("{w} depends on {it}")).collect();
                         return Err(SqlError {
                             code: "2BP01",
                             message: format!("cannot drop {it} because other objects depend on it"),
@@ -5187,27 +5279,65 @@ impl Exec<'_> {
                             })),
                         });
                     }
-                    match &stored[..] {
-                        [(w, ..)] => notice("NOTICE", format!("drop cascades to {w}")),
+                    match &said[..] {
+                        [w] => notice("NOTICE", format!("drop cascades to {w}")),
                         all => notice_detail(
                             "NOTICE",
                             format!("drop cascades to {} other objects", all.len()),
-                            all.iter().map(|(w, ..)| format!("drop cascades to {w}")).collect::<Vec<_>>().join("\n"),
+                            all.iter().map(|w| format!("drop cascades to {w}")).collect::<Vec<_>>().join("\n"),
                         ),
                     }
-                    // (each table's changes in one ALTER: its schema written once)
-                    let mut by_table: Vec<(String, Vec<Alter>)> = vec![];
-                    for (_, t, a) in stored {
-                        match by_table.iter_mut().find(|(n, _)| *n == t) {
-                            Some((_, alters)) => alters.push(a),
-                            None => by_table.push((t, vec![a])),
-                        }
-                    }
-                    for (t, alters) in by_table {
-                        writes.extend(self.alter_writes(v, &t, &alters)?);
-                    }
+                    all_stored.extend(stored);
+                    all_indexes.extend(indexes);
                 }
                 writes.push((f.key(), None));
+            }
+            // (each table's changes in one ALTER: its schema written once, from what the statement left of it
+            // (a trigger dropped with a trigger function))
+            let mut by_table: Vec<(String, Vec<Alter>)> = vec![];
+            for (_, t, a) in all_stored {
+                match by_table.iter_mut().find(|(n, _)| *n == t) {
+                    Some((_, alters)) => alters.push(a),
+                    None => by_table.push((t, vec![a])),
+                }
+            }
+            if !by_table.is_empty() {
+                let mut s = v.s.clone();
+                for (k, x) in writes.iter().filter(|(k, _)| k.starts_with(&format!("{SCHEMAS}/"))) {
+                    s.set(k, x.as_deref().map(Val::from));
+                }
+                let left = View { s, ..v.clone() };
+                for (t, alters) in by_table {
+                    writes.extend(self.alter_writes(&left, &t, &alters)?);
+                }
+            }
+            // the indexes: out of their table's schema (the one just written, if its columns changed too),
+            // with their entries (a unique index's keys too)
+            for (_, t, ix) in all_indexes {
+                let at = writes.iter().rposition(|(k, _)| *k == schema_key(&t));
+                let mut table = match at.map(|i| writes[i].1.clone()) {
+                    Some(Some(raw)) => schema_of(&Val::from(raw.as_str()))?,
+                    Some(None) => continue,
+                    None => need_table(v, &t)?,
+                };
+                table.name = t.clone();
+                table.indexes.retain(|x| x.name != ix);
+                table.uniques.retain(|u| u.name != ix); // (one CREATE UNIQUE INDEX made)
+                if table.hier.clustered.as_deref() == Some(ix.as_str()) {
+                    table.hier.clustered = None;
+                }
+                table.hier.index_reloptions.retain(|(x, _)| *x != ix);
+                table.hier.forget_index(&ix);
+                let json = schema_json(&table);
+                match at {
+                    Some(i) => writes[i].1 = Some(json),
+                    None => writes.push((schema_key(&t), Some(json))),
+                }
+                for p in [btree::prefix(&t, &ix), format!("{UNIQ}/{t}/{ix}/")] {
+                    for r in v.prefix(&p)? {
+                        writes.push((r?.0, None));
+                    }
+                }
             }
             Ok((writes, ()))
         })?;

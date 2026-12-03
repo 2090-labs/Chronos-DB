@@ -125,3 +125,38 @@ fn scrub_settings_are_checked() {
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The scrub reads a log segment a bounded piece at a time, pacing between pieces (Codex P2 on #489): a segment of
+/// several pieces, its records split across them, reads the same records `VERIFY DATABASE` does and finds nothing
+/// wrong, in a plain folder and an encrypted one (whose records are sealed with their place in the segment).
+#[test]
+fn a_scrub_reads_a_big_log_segment_in_pieces() {
+    for encrypted in [false, true] {
+        let dir = tmp(if encrypted { "pieces-encrypted" } else { "pieces" });
+        let db = if encrypted { Db::open_encrypted(&dir, &[7; 32]).unwrap() } else { Db::open(&dir).unwrap() };
+        q(&db, "alter system set scrub_mb_per_sec = 1000");
+        q(&db, "create table t (id int primary key, v text)");
+        // about 3 MB of log, in records of uneven sizes, none checkpointed (text that doesn't compress)
+        let mut x: u64 = 1;
+        let mut noise = |n: usize| -> String {
+            (0..n / 16 + 1)
+                .map(|_| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    format!("{x:016x}")
+                })
+                .collect()
+        };
+        for c in 0..40 {
+            let v: Vec<String> =
+                (0..100).map(|i| format!("({}, '{}')", c * 100 + i, noise(300 + (c * 37 + i) % 500))).collect();
+            q(&db, &format!("insert into t values {}", v.join(",")));
+        }
+        let verified = db.verify().unwrap();
+        let scrubbed = db.scrub().unwrap();
+        assert!(scrubbed.errors.is_empty(), "{:?}", scrubbed.errors);
+        assert!(verified.log_records >= 40, "{verified:?}");
+        assert_eq!(scrubbed.log_records, verified.log_records, "encrypted: {encrypted}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

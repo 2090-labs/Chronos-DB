@@ -462,3 +462,54 @@ fn adopt_keeps_max_live() {
     run(&db, MAIN, "adopt world second into set roomy");
     assert_eq!(db.world("second").unwrap().meta["_sonos_set"], "roomy");
 }
+
+/// A member is judged on what its merge would leave in the base, not on itself alone: the base changed another row
+/// since the fork, so the combined total passes a limit the member alone breaks.
+#[test]
+fn rank_judges_checks_on_the_merged_result() {
+    let db = Db::new();
+    setup(&db, 20);
+    run(&db, MAIN, "create world set s from world plan");
+    run(&db, MAIN, "fork world set s count 2 run $$update accounts set bal = bal + 50 + 100 * $1 where id = 1$$");
+    db.create_check("total_limit", "select 1 from accounts having sum(bal) > 2000", &["accounts".into()], None, false)
+        .unwrap();
+    // alone, s_0 holds 2050 and s_1 2150; the base takes 100 from another account
+    run(&db, "plan", "update accounts set bal = 0 where id = 2");
+    let o = run(&db, MAIN, "rank world set s by ($$select sum(bal) from accounts$$) with checks");
+    let failed: Vec<(String, Value)> = o.rows.iter().map(|r| (r[0].to_text(), r[4].clone())).collect();
+    // merged, s_0 makes 1950: viable; s_1 makes 2050: still past it
+    assert!(failed.contains(&("s_0".into(), Value::Bool(false))), "{:?}", o.rows);
+    assert!(failed.contains(&("s_1".into(), Value::Bool(true))), "{:?}", o.rows);
+    let o = run(&db, MAIN, "prune world set s where failed");
+    assert_eq!(col(&o, 0), ["s_1"]);
+    assert!(db.world("s_0").is_ok());
+}
+
+/// The merged result a member is judged on keeps the index entries of a row the base changed too: the base updates a
+/// column no index covers and the member deletes the row, so the row stays the base's, and an indexed lookup in a
+/// merge check still finds it (TODOS: "RANK/PRUNE's prospective merge takes a member's B-tree entries").
+#[test]
+fn rank_checks_find_a_row_both_sides_changed_by_its_index() {
+    let db = Db::new();
+    run(&db, MAIN, "create table accounts (id bigint primary key, bal double precision, note text)");
+    run(&db, MAIN, "create index accounts_bal on accounts (bal)");
+    run(&db, MAIN, "insert into accounts values (1, 777, 'a'), (2, 100, 'b')");
+    db.fork(MAIN, "plan").unwrap();
+    run(&db, MAIN, "create world set s from world plan");
+    run(&db, MAIN, "fork world set s count 1 run $$delete from accounts where id = 1$$");
+    db.create_check(
+        "keeps_777",
+        "select 'gone' where not exists (select 1 from accounts where bal = 777)",
+        &["accounts".into()],
+        None,
+        false,
+    )
+    .unwrap();
+    // alone, s_0 breaks it; merged, the row stays the base's (both changed it)
+    run(&db, "plan", "update accounts set note = 'kept' where id = 1");
+    let o = run(&db, MAIN, "rank world set s by ($$select count(*) from accounts$$) with checks");
+    assert_eq!(o.rows.len(), 1);
+    assert_eq!(o.rows[0][4], Value::Bool(false), "{:?}", o.rows);
+    let o = run(&db, MAIN, "prune world set s where failed");
+    assert!(o.rows.is_empty(), "{:?}", o.rows);
+}

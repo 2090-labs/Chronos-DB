@@ -416,3 +416,80 @@ fn serializable_reads_under_a_savepoint_in_a_world_reached_later_are_checked() {
     let e = a.run(&db, "commit", &[]).unwrap_err();
     assert_eq!(e.code, "40001", "{}", e.message);
 }
+
+/// A NOTIFY goes to the listeners of the world it was sent in, wherever the transaction is at COMMIT; the same one
+/// sent in two worlds reaches both, folded only within each.
+#[test]
+fn a_notify_reaches_the_world_it_was_sent_in() {
+    let db = Db::new();
+    setup(&db);
+    let (mut l1, mut l2) = (Session::new("w1"), Session::new("w2"));
+    run(&db, &mut l1, "listen c");
+    run(&db, &mut l2, "listen c");
+    let mut s = Session::new("w1");
+    run(&db, &mut s, "begin");
+    run(&db, &mut s, "notify c, 'x'");
+    run(&db, &mut s, "switch world w2");
+    run(&db, &mut s, "notify c, 'x'");
+    run(&db, &mut s, "select pg_notify('c', 'y')");
+    run(&db, &mut s, "notify c, 'y'");
+    run(&db, &mut s, "commit");
+    let heard = |l: &Session| l.inbox.take().into_iter().map(|n| n.payload).collect::<Vec<_>>();
+    assert_eq!(heard(&l1), ["x"]);
+    assert_eq!(heard(&l2), ["x", "y"]);
+}
+
+/// A deferred constraint trigger of a world the transaction left fires at COMMIT there, its nextval counting that
+/// world's sequence (one only it has), not looked up in the world COMMIT runs in.
+#[test]
+fn a_deferred_trigger_of_a_world_left_counts_its_own_sequences() {
+    let db = Db::new();
+    setup(&db);
+    let mut w2 = Session::new("w2");
+    run(
+        &db,
+        &mut w2,
+        "create sequence s2 start 7;
+         create table log (n bigint);
+         create function logged() returns trigger language plpgsql as $$
+         begin insert into log values (nextval('s2')); return null; end $$;
+         create constraint trigger t_logged after insert on t deferrable initially deferred
+           for each row execute function logged()",
+    );
+    let mut s = Session::new("w2");
+    run(&db, &mut s, "begin");
+    run(&db, &mut s, "insert into t values (1, 'in w2')");
+    run(&db, &mut s, "switch world w1");
+    run(&db, &mut s, "insert into t values (2, 'in w1')");
+    run(&db, &mut s, "commit");
+    assert_eq!(ids(&db, "w2"), "1");
+    assert_eq!(ids(&db, "w1"), "2");
+    let o = run(&db, &mut w2, "select n from log");
+    assert_eq!(o.rows.iter().map(|r| r[0].to_text()).collect::<Vec<_>>(), ["7"]);
+}
+
+/// A deferred constraint trigger that calls nextval at COMMIT, in a one-world transaction: COMMIT lands the rows and
+/// the trigger's. Its nextval used to ask for values to be reserved and the statement run again, and the run again
+/// found the transaction ended and landed nothing, saying COMMIT.
+#[test]
+fn a_deferred_trigger_calling_nextval_at_commit_keeps_the_transaction() {
+    let db = Db::new();
+    setup(&db);
+    let mut s = Session::new("w1");
+    run(
+        &db,
+        &mut s,
+        "create sequence s1 start 5;
+         create table log (n bigint);
+         create function logged() returns trigger language plpgsql as $$
+         begin insert into log values (nextval('s1')); return null; end $$;
+         create constraint trigger t_logged after insert on t deferrable initially deferred
+           for each row execute function logged()",
+    );
+    run(&db, &mut s, "begin");
+    run(&db, &mut s, "insert into t values (1, 'a'), (2, 'b')");
+    run(&db, &mut s, "commit");
+    assert_eq!(ids(&db, "w1"), "1,2");
+    let o = run(&db, &mut s, "select string_agg(n::text, ',' order by n) from log");
+    assert_eq!(o.rows[0][0].to_text(), "5,6");
+}

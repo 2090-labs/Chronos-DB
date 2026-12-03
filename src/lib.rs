@@ -711,6 +711,8 @@ pub struct Core {
     kick: Option<SyncSender<()>>,                           // wakes the background worker
     owner: Option<String>,                                  // holder of the remote's lease
     indexes: Mutex<HashMap<String, Anchors>>,               // search indexes per table
+    index_builds: Mutex<HashMap<String, Arc<Mutex<()>>>>,   // per table: held while one of its indexes builds
+    indexes_built: AtomicU64,                               // search indexes built from a table's rows, ever
     deltas: Mutex<HashMap<(String, u64), Delta>>,           // per (table, branch): its delta, while unchanged
     answers: Mutex<HashMap<(u64, String), (State, Found)>>, // per (branch, query): its answer, while unchanged
     seqs: Mutex<HashMap<String, (i64, i64)>>,               // sequence -> (next value, end of reserved block)
@@ -1529,6 +1531,8 @@ impl Core {
             kick: None,
             owner: None,
             indexes: Mutex::new(HashMap::new()),
+            index_builds: Mutex::new(HashMap::new()),
+            indexes_built: AtomicU64::new(0),
             deltas: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
             seqs: Mutex::new(HashMap::new()),
@@ -2933,13 +2937,22 @@ impl Core {
     /// but rewrites every pack holding a page nothing needs, not only the mostly dead ones. Rows history still keeps
     /// (within the retention window, or a pinned checkpoint) and rows a world still has are needed, and stay.
     /// Holds the checkpoint lock throughout, and the page writer's while the packs are rewritten: checkpoints,
-    /// cleanup and statements that write pages wait. Returns (pages dropped, bytes freed).
+    /// cleanup and statements that write pages wait. Returns (pages dropped, bytes freed). Fails when the second
+    /// checkpoint couldn't delete the shipped log chunks it should have: they may hold deleted rows, and a checkpoint
+    /// only logs that (`shipped_log_cleanup_failed`), so VACUUM FULL would report them gone when they aren't.
     pub fn vacuum_full(&self) -> io::Result<(usize, u64)> {
         let (Some(log), Some(pages)) = (&self.log, &self.pages) else { return Ok((0, 0)) };
         let _one = log.ckpt.lock().unwrap();
         self.checkpoint_now(log, false)?;
         self.checkpoint_now(log, false)?;
-        self.gc_with(pages, true)
+        let freed = self.gc_with(pages, true)?;
+        // (the checkpoint lock is held since the second checkpoint: no other collect has run)
+        if let (Some(ship), Some(_)) = (&log.ship, pages.remote())
+            && let Some(e) = ship.collect_failed()
+        {
+            return Err(io::Error::other(format!("deleting the old shipped log from the remote failed: {e}")));
+        }
+        Ok(freed)
     }
 
     fn gc_now(&self, pages: &Pages) -> io::Result<(usize, u64)> {
@@ -5268,7 +5281,7 @@ impl Core {
                     put.insert(k, val);
                 }
             }
-            sql::check_merge(&View { s: next, ..v.clone() }, v, &keys).map_err(undone)?;
+            sql::check_merge(&View { s: next, ..v.clone() }, v, &keys, b, b).map_err(undone)?;
             let out = put.into_iter().map(|(k, v)| (k, v.as_deref().map(String::from))).collect();
             Ok((out, (n, changed.len() + kept)))
         })?;
@@ -5837,11 +5850,18 @@ impl Core {
         self.indexes.lock().unwrap().values().flatten().all(|(_, ix)| ix.graphs_ready())
     }
 
+    /// How many search indexes have been built from a table's rows (not caught up from a cached one). For tests
+    /// and benchmarks.
+    pub fn search_index_builds(&self) -> u64 {
+        self.indexes_built.load(Ordering::Relaxed)
+    }
+
     /// The newest cached index of `table` that `s` is close to, with `s`'s changes since it;
     /// otherwise a fresh index of `s`, or None if that would read more than `budget` bytes of rows
     /// (the index holds them all in memory, and several times their size).
-    // ponytail: builds inline and keeps 4 anchors per table; build in the background and keep
-    // anchors per branch lineage if large tables or many diverged branches make this slow.
+    /// Builds inline and keeps 4 anchors per table. One build per table at a time: queries that miss
+    /// the cache together (all of them, right after a burst of writes) wait for the first one's build
+    /// and use it, instead of each reading and indexing the whole table at once.
     fn index_for(
         &self,
         s: &State,
@@ -5852,14 +5872,14 @@ impl Core {
         // the distances its pgvector indexes are for: an index built for others (made before CREATE INDEX ...
         // vector_cosine_ops, say) is built again
         let metrics = sql::ann_metrics(self.val(s, &format!("{}/{table}", sql::SCHEMAS))?.as_ref());
-        let cached = self.indexes.lock().unwrap().get(table).cloned().unwrap_or_default();
-        for (anchor, ix) in cached.iter().rev().filter(|(_, ix)| ix.built_for(&metrics)) {
-            let delta: Vec<Change> =
-                self.state_diff(anchor, s)?.into_iter().filter(|c| c.key.starts_with(&prefix)).collect();
-            if delta.len() <= 256.max(ix.len() / 20) {
-                let delta = delta.into_iter().map(|c| self.show_change(anchor, s, c)).collect::<Result<_>>()?;
-                return Ok(Some((ix.clone(), delta)));
-            }
+        if let Some(hit) = self.cached_index(s, table, &prefix, &metrics)? {
+            return Ok(Some(hit));
+        }
+        let gate = self.index_builds.lock().unwrap().entry(table.to_string()).or_default().clone();
+        let _building = gate.lock().unwrap_or_else(|e| e.into_inner());
+        // what another query built while this one waited
+        if let Some(hit) = self.cached_index(s, table, &prefix, &metrics)? {
+            return Ok(Some(hit));
         }
         let (mut rows, mut bytes) = (vec![], 0);
         for r in self.rows(s, &prefix)? {
@@ -5876,6 +5896,7 @@ impl Core {
         let schema = self.val(s, &format!("{}/{table}", sql::SCHEMAS))?;
         let rows = sql::search_rows(schema, rows);
         let ix = Arc::new(index::TableIndex::build_for(rows, &metrics));
+        self.indexes_built.fetch_add(1, Ordering::Relaxed);
         let mut c = self.indexes.lock().unwrap();
         let anchors = c.entry(table.to_string()).or_default();
         anchors.push((s.clone(), ix.clone()));
@@ -5883,6 +5904,27 @@ impl Core {
             anchors.remove(0);
         }
         Ok(Some((ix, vec![])))
+    }
+
+    /// The newest cached index of `table` built for `metrics` that `s` is close to (its changes since are at
+    /// most 256 or a twentieth of the index), with those changes.
+    fn cached_index(
+        &self,
+        s: &State,
+        table: &str,
+        prefix: &str,
+        metrics: &HashMap<String, Vec<search::Metric>>,
+    ) -> Result<Option<(Arc<index::TableIndex>, Vec<Change>)>> {
+        let cached = self.indexes.lock().unwrap().get(table).cloned().unwrap_or_default();
+        for (anchor, ix) in cached.iter().rev().filter(|(_, ix)| ix.built_for(metrics)) {
+            let delta: Vec<Change> =
+                self.state_diff(anchor, s)?.into_iter().filter(|c| c.key.starts_with(prefix)).collect();
+            if delta.len() <= 256.max(ix.len() / 20) {
+                let delta = delta.into_iter().map(|c| self.show_change(anchor, s, c)).collect::<Result<_>>()?;
+                return Ok(Some((ix.clone(), delta)));
+            }
+        }
+        Ok(None)
     }
 
     /// Up to `limit` rows with key >= `from`, in key order.
@@ -6897,6 +6939,42 @@ impl Core {
         self.preview(b, o, None)
     }
 
+    /// The state world `b`'s merge into its parent `parent` would leave there as both are now, with the rows it would
+    /// change: resolved as a plain merge does (rows both changed stay the parent's), with the index rows the result
+    /// needs, and nothing published, locked or judged. For what is judged on a merge before it is made (see
+    /// `rank_world_set`). Err where the result can't be indexed (a unique value both sides took): the merge would be
+    /// refused.
+    pub(crate) fn prospective_merge(&self, b: &str, parent: &str) -> Result<(State, Vec<String>)> {
+        let (child, into) = (self.branch(b)?, self.branch(parent)?);
+        let (base, ours, theirs) = (child.base(), child.snapshot(), into.snapshot());
+        let diff = self.state_diff(&base, &ours)?;
+        if base.same(&theirs) {
+            // (the parent unchanged since the fork: the result is the world's own)
+            return Ok((ours, diff.into_iter().map(|c| c.key).collect()));
+        }
+        let o = MergeOptions::default();
+        let rules = writeback::Rules::default();
+        let resolved =
+            self.resolve(diff, [&base, &ours, &theirs], into.born, &HashMap::new(), o.how, o.columns, &rules)?;
+        // (B-tree index entries aren't taken from the world, as `merge_locked` doesn't take them: a row both sides
+        // changed stays the parent's while the world's entries for it would go, so they're rebuilt from the rows)
+        let mut apply = resolved.apply;
+        apply.retain(|c: &Change| !sql::btree_entry(&c.key));
+        let mut next = theirs.clone();
+        let keys: Vec<String> = apply.iter().map(|c| c.key.clone()).collect();
+        for ch in apply {
+            next.set(&ch.key, relayout(&resolved.relayouts, &ch.key, ch.after));
+        }
+        let before = View { core: self, born: into.born, s: theirs, branch: String::new(), reads: None };
+        let after = View { core: self, born: into.born, s: next.clone(), branch: String::new(), reads: None };
+        let entries = sql::reindex(&after, &before, &keys, b)
+            .map_err(|e| Error::Constraint { code: e.code, message: e.message })?;
+        for (k, v) in entries {
+            next.set(&k, v);
+        }
+        Ok((next, keys))
+    }
+
     /// `merge_preview`, with the write-back to Postgres of an attached folder's main run there and rolled back
     /// (`MERGE WORLD b REHEARSE [FAIL AT n]`, see `attach::rehearse`): what Postgres returned, and that it holds what
     /// it held before. `stop`: stop after that many write statements. Refused outside a merge into main of an attached
@@ -7371,7 +7449,7 @@ impl Core {
             let rebased = child.rebased.load(Ordering::Relaxed);
             if seen
                 && let Some(next) =
-                    self.merge_published(&base_state, &ours_state, &theirs_state, parent.born, rebased, b)?
+                    self.merge_published(&base_state, &ours_state, &theirs_state, parent.born, rebased, b, &name)?
             {
                 let notes = if name == MAIN { self.landed(&theirs_state, &next)? } else { vec![] };
                 let rec = self.record(|| Op::Merge(b.to_string(), how, expected));
@@ -7763,6 +7841,7 @@ impl Core {
                 parent.born,
                 next,
                 b,
+                &name,
             )?;
             p.version = actual;
             p.target = target_now;
@@ -7907,10 +7986,11 @@ impl Core {
             let (rows, deletes, effects) = agents::counts(&apply);
             (self.tally_of(&disk::actor()).0, rows, deletes, effects)
         });
-        // and toward what its policy's merges usually change (see `max_unusual`)
-        let sized = match (&policy, name == MAIN && !tx && !rebase) {
-            (Some(p), true) => Some((p.name.clone(), agents::counts(&apply).0)),
-            _ => None,
+        // and toward what its policy's merges usually change (see `max_unusual`): the world's and, when the world keeps
+        // to another, the merging agent's own, so an agent that only merges worlds handed to it still builds a history
+        let sized: Vec<(String, u64)> = match name == MAIN && !tx && !rebase {
+            true => policy.iter().chain(also.iter()).map(|p| (p.name.clone(), agents::counts(&apply).0)).collect(),
+            false => vec![],
         };
         // and into the count every agent under the policy shares (see `tally::policy_key`): an agent's merge, and one
         // its reviewer or a person approved after the policy held it, so approvals can't go past the shared limits
@@ -8031,7 +8111,7 @@ impl Core {
             }
         }
         let merged = View { core: self, born: parent.born, s: next.clone(), branch: String::new(), reads: None };
-        if let Err(e) = if unchanged { Ok(()) } else { sql::check_merge(&merged, &before, &keys) } {
+        if let Err(e) = if unchanged { Ok(()) } else { sql::check_merge(&merged, &before, &keys, b, &name) } {
             if let Some(r) = review(broken, person) {
                 return Ok(r);
             }
@@ -8328,7 +8408,7 @@ impl Core {
         if let Some((wrote, cleared)) = &tainting {
             self.taint_rows(wrote, cleared);
         }
-        if let Some((p, rows)) = &sized {
+        for (p, rows) in &sized {
             self.note_size(p, *rows);
         }
         Ok(Merged::Done(n, pos, notes, kept))
@@ -8517,6 +8597,7 @@ impl Core {
         born: u64,
         rebased: bool,
         world: &str,
+        into: &str,
     ) -> Result<Option<State>> {
         // (a transaction brought up to its world (`rebased`) has the world as its fork point, and its rows still to
         // check on it: its statements before were checked on what the world had then)
@@ -8527,7 +8608,7 @@ impl Core {
         let (before, merged) = (view(theirs), view(ours));
         let mut fixes: Vec<(String, Option<Val>)> = vec![];
         let mut check = |part: &mut Vec<String>| -> Result<()> {
-            let entries = sql::check_published(&merged, &before, part, world).map_err(|e| Error::Constraint {
+            let entries = sql::check_published(&merged, &before, part, world, into).map_err(|e| Error::Constraint {
                 code: e.code,
                 message: format!("{}; nothing was merged", e.message),
             })?;
@@ -8600,6 +8681,7 @@ impl Core {
         born: u64,
         mut next: State,
         world: &str,
+        into: &str,
     ) -> Result<(MergePlan, State)> {
         let mut schemas = [HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()];
         let mut show =
@@ -8616,7 +8698,9 @@ impl Core {
                 for (k, v) in entries {
                     next.set(&k, v);
                 }
-                sql::check_merge(&View { s: next.clone(), ..before.clone() }, &before, &keys).err().map(|e| e.message)
+                sql::check_merge(&View { s: next.clone(), ..before.clone() }, &before, &keys, world, into)
+                    .err()
+                    .map(|e| e.message)
             }
         };
         // a row both sides changed, settled: what each side did, and the columns each changed

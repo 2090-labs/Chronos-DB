@@ -850,7 +850,7 @@ fn may_vacuum_full() -> Result<()> {
 
 /// VACUUM FULL's own work here: the page files are rewritten so no deleted row's bytes are left in them (see
 /// `Core::vacuum_full`). A database in memory has no page files: nothing to do.
-fn vacuum_full(db: &Db) -> Result<()> {
+pub(super) fn vacuum_full(db: &Db) -> Result<()> {
     db.core.vacuum_full().map_err(|e| SqlError { code: "58030", message: e.to_string(), info: None })?;
     Ok(())
 }

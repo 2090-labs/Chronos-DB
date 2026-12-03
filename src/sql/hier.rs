@@ -2638,10 +2638,11 @@ fn recursed(t: &Table, kids: &[Table], kid: &Table, changes: &[Alter], only: boo
                 ConstraintDef::Check { no_inherit: false, .. } => out.push(c.clone()),
                 // (a partition names its own unique constraint, as it names its own key; its index is kept where
                 // the parent's statement says, as Postgres's DefineIndex gives each partition's the statement)
-                ConstraintDef::Unique { cols, nnd, space, defer, .. } if t.hier.part.is_some() => {
+                ConstraintDef::Unique { cols, include, nnd, space, defer, .. } if t.hier.part.is_some() => {
                     out.push(Alter::AddConstraint(ConstraintDef::Unique {
                         name: None,
                         cols: cols.clone(),
+                        include: include.clone(),
                         nnd: *nnd,
                         space: space.clone(),
                         defer: *defer,
@@ -3475,7 +3476,8 @@ pub(super) fn clone_constraints(
             }
             continue;
         }
-        let all: Vec<u32> = u.cols.iter().chain(backing.map_or(&[][..], |x| &x.include[..])).copied().collect();
+        let all: Vec<u32> =
+            u.cols.iter().chain(&u.include).chain(backing.map_or(&[][..], |x| &x.include[..])).copied().collect();
         let cn = index_words(parent, &all, backing.map_or(&[][..], |x| &x.exprs));
         let taken = |n: &str| {
             child.uniques.iter().any(|x| x.name == n)
@@ -3487,6 +3489,7 @@ pub(super) fn clone_constraints(
         child.uniques.push(Unique {
             name: name.clone(),
             cols: cols.clone(),
+            include: map_ids(&u.include, parent, child).unwrap_or_default(),
             nnd: u.nnd,
             primary: u.primary,
             deferrable: u.deferrable,
@@ -4038,6 +4041,7 @@ pub(super) fn spread_index(
                     kid.uniques.push(Unique {
                         name: name.clone(),
                         cols,
+                        include: vec![], // (its index's, kept by the index)
                         nnd: u.nnd,
                         primary: u.primary,
                         deferrable: u.deferrable,

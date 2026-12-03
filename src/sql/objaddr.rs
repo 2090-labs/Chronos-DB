@@ -346,7 +346,9 @@ fn aggregates(cat: &Catalog) -> Result<Vec<MadeAgg>> {
     for (oid, sig, j) in numbered("agg", AGG_KIND)? {
         let (name, rest) = sig.split_once('(').unwrap_or((&sig, ")"));
         let rest = rest.strip_suffix(')').unwrap_or(rest);
-        let args = rest.split(',').filter(|t| !t.is_empty()).map(|t| type_oid(cat, t).unwrap_or(0)).collect();
+        // (its arguments' stored names, see `userdefs::agg_key`: read as the types it was made for, not through the
+        // search_path, which may find another type of the name first)
+        let args = rest.split(',').filter(|t| !t.is_empty()).map(|t| stored_type_oid(cat, t).unwrap_or(0)).collect();
         // (in the schema it was made in: public for one made before that was kept)
         let stored = super::userdefs::agg_stored(name, &j);
         out.push(MadeAgg { oid, stored, args });
@@ -490,6 +492,15 @@ pub(super) fn qualified(names: &[String]) -> Result<(Option<&str>, &str)> {
 /// A type's name read as regtype (and Postgres's LookupTypeNameOid) reads it: its oid, 42704 for one no type has.
 fn type_oid(cat: &Catalog, name: &str) -> Result<i64> {
     catalog::reg_oid(cat, Reg::Type, name.trim())
+}
+
+/// The oid of the type a stored name (`qualify`'s: bare in public) means, found without the search_path: one with
+/// its schema as it says, a bare one public's, else a built-in type's.
+fn stored_type_oid(cat: &Catalog, stored: &str) -> Result<i64> {
+    match stored.contains('.') {
+        true => type_oid(cat, stored),
+        false => type_oid(cat, &format!("public.{stored}")).or_else(|_| type_oid(cat, stored)),
+    }
 }
 
 /// A text array argument's elements (None for a NULL one).
@@ -811,9 +822,11 @@ fn resolve(cat: &Catalog, ot: Ot, names: &[String], args: &[String]) -> Result<(
             let ty = type_oid(cat, only)?;
             language(&args[0])?;
             let lang = args[0].to_lowercase();
-            // (kept by its type's name: see `userdefs`'s `transform`)
-            let of =
-                |k: &str| k.rsplit_once('/').is_some_and(|(t, l)| l == lang && type_oid(cat, t).is_ok_and(|o| o == ty));
+            // (kept by its type's stored name, see `userdefs`'s `transform`: read as the type it was made for, not
+            // through the search_path, which may find another type of the name first)
+            let of = |k: &str| {
+                k.rsplit_once('/').is_some_and(|(t, l)| l == lang && stored_type_oid(cat, t).is_ok_and(|o| o == ty))
+            };
             match numbered("transform", TRANSFORM_KIND)?.into_iter().find(|(_, k, _)| of(k)) {
                 Some((o, ..)) => (PG_TRANSFORM, o, 0),
                 None => {
@@ -1091,6 +1104,13 @@ fn opclass(cat: &Catalog, am: &str, names: &[String]) -> Result<i64> {
         need_schema(cat, s)?;
     }
     let found = op_data().classes.iter().find(|(_, m, n, _)| m == am && n == name).filter(|_| in_catalog(schema));
+    // (one CREATE OPERATOR CLASS made: kept in public, see `catalog_objects`'s pg_opclass)
+    let made = cat.opclasses.iter().position(|(k, _)| *k == format!("{name}/{am}"));
+    if found.is_none()
+        && let Some(k) = made.filter(|_| schema.is_none_or(|s| s == "public"))
+    {
+        return Ok(super::catalog_objects::opclass_oids(cat)[k]);
+    }
     match found {
         Some((Some(o), ..)) => Ok(*o),
         Some((None, ..)) => no_oid(&format!("operator class \"{name}\" for access method \"{am}\"")),

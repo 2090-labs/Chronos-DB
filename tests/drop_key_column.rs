@@ -74,3 +74,54 @@ fn a_foreign_key_of_its_own_on_the_column_goes_with_it() {
     assert_eq!(run(&db, &mut s, "SELECT payload FROM t"), [["a"]]);
     assert_eq!(run(&db, &mut s, "SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass"), [["0"]]);
 }
+
+/// The keys kept for `table`'s index or UNIQUE constraint `name` (its B-tree entries and its unique rows).
+fn kept(db: &Db, table: &str, name: &str) -> usize {
+    let at = |kind: &str| db.prefix(MAIN, &format!("{kind}/{table}/{name}/")).unwrap().len();
+    at("_sonos_idx") + at("_sonos_uniq")
+}
+
+/// The UNIQUE constraints and unique indexes a dropped column takes with it (on it, reading it in an expression,
+/// INCLUDE-ing it, or through CASCADE) leave none of their rows behind, and the others keep theirs (TODOS: "DROP
+/// COLUMN doesn't delete the stored unique-key rows of the UNIQUE constraints it drops"). Stale rows would be found
+/// by a constraint made again under the same name: the same values again would fail 23505.
+#[test]
+fn the_uniques_a_column_takes_leave_no_rows() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(
+        &db,
+        &mut s,
+        "CREATE TABLE u (id int4, a int4 CONSTRAINT u_a_key UNIQUE, b int4, c int4,
+                         CONSTRAINT u_ab UNIQUE (a, b), CONSTRAINT u_ci UNIQUE (c) INCLUDE (a));
+         CREATE UNIQUE INDEX u_b ON u (b);
+         CREATE UNIQUE INDEX u_sum ON u ((a + b));
+         INSERT INTO u VALUES (1, 1, 1, 1), (2, 2, 3, 2)",
+    );
+    for n in ["u_a_key", "u_ab", "u_ci", "u_b", "u_sum"] {
+        assert_ne!(kept(&db, "u", n), 0, "{n}");
+    }
+    run(&db, &mut s, "ALTER TABLE u DROP COLUMN a");
+    for n in ["u_a_key", "u_ab", "u_ci", "u_sum"] {
+        assert_eq!(kept(&db, "u", n), 0, "{n}");
+    }
+    assert_ne!(kept(&db, "u", "u_b"), 0);
+    // made again under its name, the same values go in again
+    run(
+        &db,
+        &mut s,
+        "ALTER TABLE u ADD COLUMN a int4 CONSTRAINT u_a_key UNIQUE; UPDATE u SET a = id;
+         INSERT INTO u (id, a) VALUES (3, 3)",
+    );
+    assert_eq!(run(&db, &mut s, "SELECT a FROM u ORDER BY a"), [["1"], ["2"], ["3"]]);
+    // a referenced one, with CASCADE
+    run(
+        &db,
+        &mut s,
+        "CREATE TABLE p (id int4, k int4 CONSTRAINT p_k_key UNIQUE); CREATE TABLE r (k int4 REFERENCES p (k));
+         INSERT INTO p VALUES (1, 1), (2, 2); INSERT INTO r VALUES (1);
+         ALTER TABLE p DROP COLUMN k CASCADE;
+         ALTER TABLE p ADD COLUMN k int4 CONSTRAINT p_k_key UNIQUE; UPDATE p SET k = id",
+    );
+    assert_eq!(kept(&db, "p", "p_k_key"), 2);
+    assert_eq!(run(&db, &mut s, "SELECT k FROM p ORDER BY k"), [["1"], ["2"]]);
+}

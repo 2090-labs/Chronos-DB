@@ -543,3 +543,216 @@ fn creation_path_matrix() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A foreign key's parent, for an agent held to a tenant, is looked up among the rows it can read: a row of another
+/// tenant's is not there, and the check fails exactly as for a key no row has (23503), so a child row of its own can't
+/// be tied to another tenant's row, nor tell it whether another tenant's key exists (Radioso load test, FINDINGS #1:
+/// a refund of customer 1138's against an order of customer 1137's merged).
+#[test]
+fn a_foreign_key_finds_only_the_tenants_parent_rows() {
+    let db = Db::new();
+    setup_keys(&db);
+    run(
+        &db,
+        MAIN,
+        "create table refunds (id int primary key, org_id int not null, order_id int references orders (id),
+                               item_id int references order_items (id), country text references countries (code));
+         create table late_refunds (id int primary key, org_id int not null,
+                                    order_id int references orders (id) deferrable initially deferred)",
+        &[],
+    )
+    .unwrap();
+    let mut s = agent("run42");
+    s.run(&db, "create world w; use world w", &[]).unwrap();
+    let fk_error = |s: &mut Session, q: &str| {
+        let e = s.run(&db, q, &[]).unwrap_err();
+        assert_eq!(e.code, "23503", "{q}: {}", e.message);
+        e
+    };
+    // another tenant's order (3, org 7), and an order no one has (99): the same error, word for word
+    let theirs = fk_error(&mut s, "insert into refunds (id, org_id, order_id) values (1, 42, 3)");
+    let nobodys = fk_error(&mut s, "insert into refunds (id, org_id, order_id) values (1, 42, 99)");
+    assert_eq!(theirs.message, nobodys.message);
+    let detail = |e: &chronos::sql::SqlError| e.info.as_ref().and_then(|i| i.detail.clone()).unwrap_or_default();
+    assert_eq!(detail(&theirs), r#"Key (order_id)=(3) is not present in table "orders"."#);
+    assert_eq!(detail(&nobodys), r#"Key (order_id)=(99) is not present in table "orders"."#);
+    // a parent held to the tenant through its own foreign key: another tenant's order item (12, of order 3)
+    fk_error(&mut s, "insert into refunds (id, org_id, item_id) values (1, 42, 12)");
+    // moving a row of its own under another tenant's parent
+    s.run(&db, "insert into refunds (id, org_id, order_id, item_id, country) values (1, 42, 1, 10, 'de')", &[])
+        .unwrap();
+    fk_error(&mut s, "update refunds set order_id = 3 where id = 1");
+    fk_error(&mut s, "update refunds set item_id = 12 where id = 1");
+    // a check put off to COMMIT is held the same
+    s.run(&db, "begin", &[]).unwrap();
+    s.run(&db, "insert into late_refunds values (1, 42, 3)", &[]).unwrap();
+    fk_error(&mut s, "commit");
+    // its own parents, one written earlier in the same transaction, and a shared table's rows: found
+    s.run(&db, "begin", &[]).unwrap();
+    s.run(&db, "insert into orders values (5, 42, 'new')", &[]).unwrap();
+    s.run(&db, "insert into refunds (id, org_id, order_id, item_id, country) values (2, 42, 5, 11, 'fr')", &[])
+        .unwrap();
+    s.run(&db, "insert into late_refunds values (2, 42, 2)", &[]).unwrap();
+    s.run(&db, "commit", &[]).unwrap();
+    // what merges into main ties no refund to another tenant's order
+    s.run(&db, "use world main", &[]).unwrap();
+    s.run(&db, "merge world w", &[]).unwrap();
+    assert_eq!(main_texts(&db, "select string_agg(id || ':' || order_id, ',' order by id) from refunds"), "1:1,2:5");
+    assert_eq!(
+        main_texts(&db, "select count(*) from refunds r join orders o on o.id = r.order_id where o.org_id <> r.org_id"),
+        "0"
+    );
+    // the database's own user, held to no tenant, still finds every row
+    run(&db, MAIN, "insert into refunds (id, org_id, order_id) values (3, 42, 3)", &[]).unwrap();
+}
+
+/// The parent check follows the statement's own writes all the way to the tenant: an ON UPDATE CASCADE that moves an
+/// order, its items (held to the tenant through the order) and their refunds finds each moved parent where it now is
+/// (Codex P2 on #502).
+#[test]
+fn a_cascade_through_a_held_parent_finds_the_moved_rows() {
+    let db = Db::new();
+    run(
+        &db,
+        MAIN,
+        "create table orders (id int primary key, org_id int not null);
+         create table items (order_id int references orders (id) on update cascade, line int,
+                             primary key (order_id, line));
+         create table refunds (id int primary key, org_id int not null, order_id int, line int,
+                               foreign key (order_id, line) references items (order_id, line) on update cascade);
+         insert into orders values (1, 42), (2, 7);
+         insert into items values (1, 1), (2, 1);
+         insert into refunds values (1, 42, 1, 1);
+         create agent run42 with (can = 'read,fork,write_own,merge_own,write_main', tenant = 'org_id = 42')",
+        &[],
+    )
+    .unwrap();
+    let mut s = agent("run42");
+    s.run(&db, "create world w; use world w", &[]).unwrap();
+    s.run(&db, "update orders set id = 50 where id = 1", &[]).unwrap();
+    assert_eq!(texts(&db, &mut s, "select order_id || ':' || line from refunds"), ["50:1"]);
+    // another tenant's item is still not there
+    let e = s.run(&db, "insert into refunds values (2, 42, 2, 1)", &[]).unwrap_err();
+    assert_eq!(e.code, "23503", "{}", e.message);
+}
+
+/// The same through UNIQUE columns: the parent's way to the tenant is followed through the unique entries the
+/// statement itself writes (Codex P2 on #502).
+#[test]
+fn a_cascade_through_unique_keys_finds_the_moved_rows() {
+    let db = Db::new();
+    run(
+        &db,
+        MAIN,
+        "create table orders (id int primary key, org_id int not null, code text unique);
+         create table items (code text primary key references orders (code) on update cascade);
+         create table refunds (id int primary key, org_id int not null,
+                               item_code text references items (code) on update cascade);
+         insert into orders values (1, 42, 'a'), (2, 7, 'b');
+         insert into items values ('a'), ('b');
+         insert into refunds values (1, 42, 'a');
+         create agent run42 with (can = 'read,fork,write_own,merge_own,write_main', tenant = 'org_id = 42')",
+        &[],
+    )
+    .unwrap();
+    let mut s = agent("run42");
+    s.run(&db, "create world w; use world w", &[]).unwrap();
+    s.run(&db, "update orders set code = 'z' where id = 1", &[]).unwrap();
+    assert_eq!(texts(&db, &mut s, "select item_code from refunds"), ["z"]);
+    let e = s.run(&db, "insert into refunds values (2, 42, 'b')", &[]).unwrap_err();
+    assert_eq!(e.code, "23503", "{}", e.message);
+}
+
+/// The tenant's value is compared as the tenant column's type, as reads compare it: a uuid tenant written in
+/// uppercase finds its own (lowercase-stored) parent rows (Codex P2 on #502).
+#[test]
+fn a_tenant_value_is_compared_as_its_columns_type() {
+    let db = Db::new();
+    run(
+        &db,
+        MAIN,
+        "create table orders (id int primary key, org_id uuid not null);
+         create table refunds (id int primary key, org_id uuid not null, order_id int references orders (id));
+         insert into orders values (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
+         create agent runu with (can = 'read,fork,write_own,merge_own,write_main',
+                                 tenant = 'org_id = ''A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11''')",
+        &[],
+    )
+    .unwrap();
+    let mut s = agent("runu");
+    s.run(&db, "create world w; use world w", &[]).unwrap();
+    assert_eq!(texts(&db, &mut s, "select id from orders"), ["1"]);
+    s.run(&db, "insert into refunds values (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1)", &[]).unwrap();
+    let e = s.run(&db, "insert into refunds values (2, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 2)", &[]).unwrap_err();
+    assert_eq!(e.code, "23503", "{}", e.message);
+}
+
+/// A char(n) tenant value with trailing blanks finds the tenant's own parents (Codex P2 on #502): bpchar's
+/// comparison ignores the blanks, as the tenant's read does; another tenant's parent is still refused.
+#[test]
+fn a_padded_char_tenant_value_finds_its_own_parents() {
+    let db = Db::new();
+    run(
+        &db,
+        MAIN,
+        "create table orders (id int primary key, org_id char(8) not null);
+         create table refunds (id int primary key, org_id char(8) not null, order_id int references orders (id));
+         insert into orders values (1, 'acme'), (2, 'globex');
+         create agent runc with (can = 'read,fork,write_own,merge_own,write_main', tenant = 'org_id = ''acme ''')",
+        &[],
+    )
+    .unwrap();
+    let mut s = agent("runc");
+    s.run(&db, "create world w; use world w", &[]).unwrap();
+    assert_eq!(texts(&db, &mut s, "select id from orders"), ["1"]);
+    s.run(&db, "insert into refunds values (1, 'acme', 1)", &[]).unwrap();
+    let e = s.run(&db, "insert into refunds values (2, 'acme', 2)", &[]).unwrap_err();
+    assert_eq!(e.code, "23503", "{}", e.message);
+}
+
+/// Deleting a tenant's parent that another tenant's rows reference (a cross-tenant reference main made): the agent
+/// may not write those rows, so a CASCADE or SET NULL into them is refused as RESTRICT, and the refusal names none of
+/// them (no hint with their ids); the agent's own children cascade as ever.
+#[test]
+fn deleting_a_parent_touches_and_names_no_other_tenants_child() {
+    let db = Db::new();
+    run(
+        &db,
+        MAIN,
+        "create table orders (id int primary key, org_id int not null);
+         create table refunds (id int primary key, org_id int not null, order_id int references orders (id));
+         create table notes (id int primary key, org_id int not null,
+                             order_id int references orders (id) on delete cascade);
+         create table pins (id int primary key, org_id int not null,
+                            order_id int references orders (id) on delete set null);
+         insert into orders values (1, 1), (2, 1), (3, 1), (4, 1);
+         insert into refunds values (1, 2, 1);
+         insert into notes values (2, 2, 2), (3, 1, 3);
+         insert into pins values (4, 2, 4);
+         create agent runp with (can = 'read,fork,write_own,merge_own,write_main', tenant = 'org_id = 1')",
+        &[],
+    )
+    .unwrap();
+    let mut s = agent("runp");
+    s.run(&db, "create world w; use world w", &[]).unwrap();
+    let hint = |e: &chronos::sql::SqlError| e.info.as_ref().and_then(|i| i.hint.clone());
+    // RESTRICT (NO ACTION): refused, naming no row of tenant 2's
+    let e = s.run(&db, "delete from orders where id = 1", &[]).unwrap_err();
+    assert_eq!(e.code, "23503", "{}", e.message);
+    assert_eq!(hint(&e), None);
+    // CASCADE and SET NULL into tenant 2's rows: refused as RESTRICT
+    for id in [2, 4] {
+        let e = s.run(&db, &format!("delete from orders where id = {id}"), &[]).unwrap_err();
+        assert_eq!(e.code, "23503", "{}", e.message);
+        assert_eq!(hint(&e), None);
+    }
+    assert_eq!(texts(&db, &mut s, "select id from orders order by id"), ["1", "2", "3", "4"]);
+    // its own child cascades
+    s.run(&db, "delete from orders where id = 3", &[]).unwrap();
+    assert_eq!(texts(&db, &mut s, "select id from orders order by id"), ["1", "2", "4"]);
+    assert_eq!(texts(&db, &mut s, "select id from notes order by id"), Vec::<String>::new());
+    // main's rows of tenant 2 untouched
+    let cell = |sql: &str| run(&db, MAIN, sql, &[]).unwrap().pop().unwrap().rows[0][0].to_text();
+    assert_eq!(cell("select count(*) from notes where id = 2"), "1");
+    assert_eq!(cell("select order_id from pins where id = 4"), "4");
+}

@@ -2,7 +2,7 @@
 //! Close record: the anchor can't be walked forward, a crash stays a crash), damage after the
 //! last synced position is a crash tail and damage before it is corruption, a torn tail full of
 //! plausible frame headers opens quickly, settings entries this Chronos doesn't know survive a
-//! write, and (with `--features s3`) a takeover opens under an anchor.
+//! write, and a takeover opens under an anchor.
 
 use chronos::{Db, MAIN, Open, Resolve, Setting, SyncCommit};
 use std::fs;
@@ -205,7 +205,6 @@ fn settings_entries_that_are_not_numbers_survive_a_write() {
 
 /// A takeover sets the folder's own database aside and opens the remote's, whose log starts
 /// anew: that's not a rollback, so the anchor follows it.
-#[cfg(feature = "s3")]
 #[test]
 fn a_takeover_opens_under_an_anchor() {
     let (a, b, bucket) = (tmp("take-a"), tmp("take-b"), tmp("take-bucket"));

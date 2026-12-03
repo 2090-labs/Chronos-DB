@@ -1098,3 +1098,83 @@ fn language_internal_functions() {
     let q = "create function test1 (int) returns int language internal as 'nosuch'";
     assert_eq!(fails(&db, &mut s, q), ("42883", "there is no built-in function named \"nosuch\"".to_string()));
 }
+
+/// An index on a user function's result, or with a WHERE calling it, depends on the function: DROP FUNCTION is 2BP01
+/// without CASCADE and drops the indexes with it, and CREATE OR REPLACE FUNCTION builds them again with the new body
+/// (Codex P2 on #483). The drop went through, leaving indexes that called a function no longer there, and a replace
+/// left the entries the old body made.
+#[test]
+fn an_index_on_a_function_depends_on_it() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(&db, &mut s, "create function h(int) returns int language sql immutable as 'select $1 * 2'");
+    run(&db, &mut s, "create table ti (a int)");
+    run(&db, &mut s, "insert into ti values (1), (2), (3)");
+    run(&db, &mut s, "create index ti_h on ti (h(a))");
+    run(&db, &mut s, "create index ti_w on ti (a) where h(a) > 2");
+    let e = s.run(&db, "drop function h(int)", &[]).err().expect("drop function h(int): should fail");
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        ("2BP01", "cannot drop function h(integer) because other objects depend on it")
+    );
+    assert_eq!(
+        e.info.as_ref().and_then(|i| i.detail.clone()).as_deref(),
+        Some("index ti_h depends on function h(integer)\nindex ti_w depends on function h(integer)")
+    );
+    // replaced, then built again (as in Postgres, OR REPLACE leaves the indexes as the old body built them)
+    run(&db, &mut s, "create or replace function h(int) returns int language sql immutable as 'select $1 * 3'");
+    run(&db, &mut s, "reindex table ti");
+    assert_eq!(run(&db, &mut s, "select a from ti where h(a) = 6"), vec![vec!["2".to_string()]]);
+    assert_eq!(run(&db, &mut s, "select a from ti where h(a) = 4"), Vec::<Vec<String>>::new());
+    assert_eq!(
+        run(&db, &mut s, "select a from ti where h(a) > 2 order by a"),
+        vec![vec!["1".to_string()], vec!["2".into()], vec!["3".into()]]
+    );
+    run(&db, &mut s, "drop function h(int) cascade");
+    assert_eq!(one(&db, &mut s, "select count(*) from pg_indexes where tablename = 'ti'"), "0");
+    run(&db, &mut s, "insert into ti values (4)");
+    assert_eq!(one(&db, &mut s, "select count(*) from ti"), "4");
+}
+
+/// One DROP FUNCTION ... CASCADE of two functions reaching one table: an index on the first's result and a default
+/// calling the second, a trigger of a trigger function and a CHECK calling another. Each table is changed from what
+/// the statement left of it: what the first function took doesn't come back with the second's change (Codex P2 on
+/// #513: the default's ALTER rewrote the table's schema as it was, the index in it, its entries and function gone).
+#[test]
+fn one_drop_function_cascade_through_two_functions_of_one_table() {
+    let (db, mut s) = (Db::new(), Session::new(MAIN));
+    run(&db, &mut s, "create function f(int) returns int language sql immutable as 'select $1 * 2'");
+    run(&db, &mut s, "create function g() returns int language sql as 'select 7'");
+    run(&db, &mut s, "create table tc (a int, b int default g())");
+    run(&db, &mut s, "insert into tc (a) values (1), (2)");
+    run(&db, &mut s, "create index tc_f on tc (f(a))");
+    run(&db, &mut s, "drop function f(integer), g() cascade");
+    assert_eq!(one(&db, &mut s, "select count(*) from pg_indexes where tablename = 'tc'"), "0");
+    assert_eq!(one(&db, &mut s, "select count(*) from pg_attrdef where adrelid = 'tc'::regclass"), "0");
+    run(&db, &mut s, "insert into tc (a) values (3)");
+    assert_eq!(one(&db, &mut s, "select count(*) from tc where a = 3 and b is null"), "1");
+    // a trigger function's trigger, then a CHECK
+    run(&db, &mut s, "create table tt (a int)");
+    run(&db, &mut s, "create table seen (a int)");
+    run(
+        &db,
+        &mut s,
+        "create function tf() returns trigger language plpgsql as $$ begin insert into seen values (new.a); return new; end $$",
+    );
+    run(&db, &mut s, "create function pos(int) returns bool language sql immutable as 'select $1 > 0'");
+    run(&db, &mut s, "create trigger tt_t before insert on tt for each row execute function tf()");
+    run(&db, &mut s, "alter table tt add constraint tt_pos check (pos(a))");
+    run(&db, &mut s, "drop function tf(), pos(integer) cascade");
+    assert_eq!(one(&db, &mut s, "select count(*) from pg_trigger where tgrelid = 'tt'::regclass"), "0");
+    run(&db, &mut s, "insert into tt values (-1)");
+    assert_eq!(one(&db, &mut s, "select count(*) from seen"), "0");
+    // two schemas' tables of one name, each with a CHECK of one name calling one of the functions: each goes (Codex
+    // P2 on #514: told apart by the description alone, the second schema's was kept)
+    run(&db, &mut s, "create schema s2");
+    run(&db, &mut s, "create function p1(int) returns bool language sql immutable as 'select $1 > 0'");
+    run(&db, &mut s, "create function p2(int) returns bool language sql immutable as 'select $1 > 0'");
+    run(&db, &mut s, "create table td (a int constraint td_c check (p1(a)))");
+    run(&db, &mut s, "create table s2.td (a int constraint td_c check (p2(a)))");
+    run(&db, &mut s, "drop function p1(integer), p2(integer) cascade");
+    assert_eq!(one(&db, &mut s, "select count(*) from pg_constraint where conname = 'td_c'"), "0");
+    run(&db, &mut s, "insert into s2.td values (-1)");
+}
