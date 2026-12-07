@@ -12,6 +12,8 @@
 ![rust](https://img.shields.io/badge/rust-1.90%2B-2c2c2c?style=flat-square&labelColor=050505&logo=rust&logoColor=f2f2ee)
 ![license](https://img.shields.io/badge/license-FSL--1.1--ALv2%20engine%20%2B%20MIT-2c2c2c?style=flat-square&labelColor=050505)
 
+[![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
+
 [**Docs site**](https://chronosdb-docs.vercel.app/) ·
 [**Install**](#install) ·
 [**Quickstart**](docs/quickstart.md) ·
