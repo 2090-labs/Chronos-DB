@@ -22,7 +22,7 @@ This replaces guessing about what matters. Real data on what breaks tells us whi
 3. **Analysis phase:**
    - Tally: total tests, passed, failed, error rate
    - Group failures by category (type system, DDL, DML, functions, etc.)
-   - Correlate to gap list in [`designs/postgres-full-gap-list.md`](designs/postgres-full-gap-list.md)
+   - Correlate to the gap list of Postgres features not yet supported
    - Identify highest-impact gaps to close next
 
 ## Test Categories (from parallel_schedule)

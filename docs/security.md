@@ -364,7 +364,7 @@ See [operations](operations.md#encryption-at-rest).
 
 ### Masking at import
 
-`chronos import ... --mask email=hash,phone=partial` keeps personal data out of the folder altogether: the values are replaced before they are stored, so no page, log record, spill file or backup holds them, encrypted or not, and no capability (`unmask` included) can show them. Hashes are keyed (`CHRONOS_MASK_KEY`, or the database's own mask key), so they can't be looked up in a table of likely values, and equal values still hash alike, so joins work. Use it for a copy agents test or develop on; for a database that must keep the real values, mask on read with `SET MASKED` instead. See [the CLI reference](reference/cli.md). An attached folder can't mask at import: see [designs/masking-attached.md](designs/masking-attached.md).
+`chronos import ... --mask email=hash,phone=partial` keeps personal data out of the folder altogether: the values are replaced before they are stored, so no page, log record, spill file or backup holds them, encrypted or not, and no capability (`unmask` included) can show them. Hashes are keyed (`CHRONOS_MASK_KEY`, or the database's own mask key), so they can't be looked up in a table of likely values, and equal values still hash alike, so joins work. Use it for a copy agents test or develop on; for a database that must keep the real values, mask on read with `SET MASKED` instead. See [the CLI reference](reference/cli.md). An attached folder can't mask at import: its merges are written back to your database, so masked values in main would overwrite the real ones. Mask on read there with `SET MASKED`.
 
 ### Spill files
 
