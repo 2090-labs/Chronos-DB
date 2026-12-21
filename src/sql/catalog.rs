@@ -1039,6 +1039,92 @@ enum Slot {
 /// The kinds' ranges: the first at 2^26, each 2^26 long.
 const NAMED_OIDS: i64 = 1 << 26;
 
+/// pg_catalog's oid, Postgres's: every built-in function's schema.
+pub(crate) const PG_CATALOG_OID: i64 = 11;
+
+/// How many built catalogs `Catalog::kept` keeps, one per world and kind of session at most.
+const KEEP: usize = 4;
+
+static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+
+/// A catalog `Catalog::kept` built: the world's state it was built from, the roles then, and the session it was
+/// built for.
+struct Kept {
+    session: Session,
+    stamp: crate::Stamp,
+    reg: Arc<super::roles::Registry>,
+    cat: Arc<Catalog>,
+}
+
+impl Kept {
+    fn is(&self, stamp: &crate::Stamp) -> bool {
+        self.stamp.same(stamp)
+    }
+}
+
+/// What a catalog holds besides the world's rows and the roles, for one session: the database and world; the
+/// search_path (`shown_name` and the like write a name bare where it finds it); the settings values are written with
+/// (a default's or a check's text); the role and agent acting, and the worlds that agent sees (pg_database).
+struct Session {
+    core: usize,
+    branch: String,
+    path: Option<(Vec<String>, Option<usize>, usize, Option<usize>, Option<String>)>,
+    zone: (i32, Option<Arc<super::tz::Rules>>, super::time::IntervalStyle),
+    date: (super::time::DateStyle, super::time::DateOrder),
+    float_digits: i32,
+    escape: bool,
+    role: Option<(i64, String, bool, Vec<i64>)>,
+    actor: String,
+    worlds: Vec<(String, String)>,
+}
+
+impl PartialEq for Session {
+    fn eq(&self, o: &Session) -> bool {
+        let rules = match (&self.zone.1, &o.zone.1) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.core == o.core
+            && self.branch == o.branch
+            && self.path == o.path
+            && (self.zone.0, self.zone.2) == (o.zone.0, o.zone.2)
+            && rules
+            && self.date == o.date
+            && self.float_digits == o.float_digits
+            && self.escape == o.escape
+            && self.role == o.role
+            && self.actor == o.actor
+            && self.worlds == o.worlds
+    }
+}
+
+impl Session {
+    /// This thread's session, reading `branch` of `core`; None when its search_path looks names up in another
+    /// world, whose state the stamp doesn't tell (its catalog is then built each time).
+    fn now(core: &crate::Core, branch: &str) -> Option<Session> {
+        let (secs, rules, interval) = super::time::zone_state();
+        let path = PATH.with_borrow(|p| match p {
+            None => Some(None),
+            Some(p) if std::ptr::eq(&*p.core, core) && p.world == branch => {
+                Some(Some((p.schemas.clone(), p.info, p.catalog, p.temp_at, p.builtin_first.clone())))
+            }
+            Some(_) => None,
+        })?;
+        Some(Session {
+            core: core as *const crate::Core as usize,
+            branch: branch.to_string(),
+            path,
+            zone: (secs, rules, interval),
+            date: super::time::date_style(),
+            float_digits: FLOAT_DIGITS.get(),
+            escape: super::bytes::ESCAPE.get(),
+            role: super::roles::current().map(|w| (w.oid, w.name.clone(), w.superuser, w.privs_of.clone())),
+            actor: crate::disk::actor(),
+            worlds: core.visible_worlds().into_iter().map(|w| (w.name, w.id)).collect(),
+        })
+    }
+}
+
 /// The oids of `keys` (stored names) of the kind with this place (see `Named`), in their order; by twos with
 /// `pairs`.
 fn named_oids(kind: i64, keys: &[String], pairs: bool) -> Vec<i64> {
@@ -1131,6 +1217,38 @@ impl Catalog {
     /// temporary tables in pg_class.
     pub(crate) fn of_session(core: &crate::Core, branch: &str) -> Result<Catalog> {
         Catalog::build(core, branch, true)
+    }
+
+    /// `of_session`, kept: the catalog built last for the world in this very state (its stamp: a world written to
+    /// since has another), with the same roles and for a session alike in all that changes what it holds (its
+    /// search_path, which decides how names are shown; the settings values are written with; its role, agent and the
+    /// worlds it sees). A query of information_schema or pg_catalog builds one each time otherwise, most of its time.
+    /// Not kept when the session has temporary tables (its own), or reads are recorded or traced (they must be made).
+    pub(crate) fn kept(core: &crate::Core, branch: &str) -> Result<Arc<Catalog>> {
+        let v = core.view_tx(branch)?;
+        if v.reads.is_some() || crate::traced::on() || TEMP.with_borrow(Option::is_some) {
+            return Ok(Arc::new(Catalog::of_session(core, branch)?));
+        }
+        let Some(session) = Session::now(core, branch) else { return Ok(Arc::new(Catalog::of_session(core, branch)?)) };
+        let (stamp, reg) = (v.s.stamp(), super::roles::registry(core)?);
+        drop(v);
+        {
+            let kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(k) = kept.iter().find(|k| k.session == session && Arc::ptr_eq(&k.reg, &reg) && k.is(&stamp)) {
+                return Ok(k.cat.clone());
+            }
+        }
+        let cat = Arc::new(Catalog::of_session(core, branch)?);
+        // (kept only when nothing was written while it was built: what it holds is then the world at `stamp`)
+        if core.view_tx(branch)?.s.is(&stamp) && Arc::ptr_eq(&reg, &super::roles::registry(core)?) {
+            let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+            kept.retain(|k| k.session != session);
+            if kept.len() >= KEEP {
+                kept.remove(0);
+            }
+            kept.push(Kept { session, stamp, reg, cat: cat.clone() });
+        }
+        Ok(cat)
     }
 
     fn build(core: &crate::Core, branch: &str, temp: bool) -> Result<Catalog> {
@@ -1509,7 +1627,7 @@ impl Catalog {
     pub(crate) fn schema_oid(&self, s: &str) -> i64 {
         match s {
             "public" => 2200,
-            "pg_catalog" => 11,
+            "pg_catalog" => PG_CATALOG_OID,
             "information_schema" => 13000,
             "pg_toast" => super::catalog_objects::TOAST_SCHEMA_OID,
             TEMP_SCHEMA => TEMP_SCHEMA_OID,
@@ -2910,13 +3028,45 @@ const TS_OLD_OIDS: i64 = 13626;
 /// The name of the text search configuration (`all` is `TS_CONFIGS`) or dictionary (`TS_DICTS`) of this oid, its own
 /// or the one Chronos gave it before (see `TS_OLD_OIDS`).
 pub(super) fn ts_name(all: &[(i64, &'static str)], oid: i64) -> Option<&'static str> {
-    if let Some((_, n)) = all.iter().find(|(o, _)| *o == oid) {
-        return Some(*n);
+    let now = ts_now(all, oid);
+    all.iter().find(|(o, _)| *o == now).map(|(_, n)| *n)
+}
+
+/// The oid of the text search configuration (`all` is `TS_CONFIGS`) or dictionary (`TS_DICTS`) that had `oid` before
+/// it had its own (see `TS_OLD_OIDS`); any other oid as it is.
+fn ts_now(all: &[(i64, &'static str)], oid: i64) -> i64 {
+    if all.iter().any(|(o, _)| *o == oid) {
+        return oid;
     }
     let configs = all.first() == TS_CONFIGS.first();
     let k = oid - TS_OLD_OIDS - i64::from(configs);
-    let lang = usize::try_from(k).ok().filter(|_| k % 2 == 0)? / 2;
-    all.get(lang + 1).map(|(_, n)| *n)
+    let lang = usize::try_from(k).ok().filter(|_| k % 2 == 0).map(|k| k / 2);
+    lang.and_then(|l| all.get(l + 1)).map_or(oid, |(o, _)| *o)
+}
+
+/// A regconfig or regdictionary value's oid as it is now: one Chronos gave a snowball configuration or dictionary
+/// before #478 (see `TS_OLD_OIDS`, kept in rows written then) reads as the object's own oid, so it equals, sorts and
+/// hashes as a value written since does. The old oids (13626 to 13683) are no configuration's or dictionary's now.
+/// Any other kind's oid as it is.
+pub(super) fn ts_oid_now(kind: Reg, oid: i64) -> i64 {
+    match kind {
+        Reg::Config => ts_now(&TS_CONFIGS, oid),
+        Reg::Dictionary => ts_now(&TS_DICTS, oid),
+        _ => oid,
+    }
+}
+
+/// The oid Chronos gave this snowball configuration or dictionary before #478 (see `TS_OLD_OIDS`), which keys made
+/// from a value stored then still hold (an index entry, a unique or reference row, a row's own key); None for any
+/// other object or kind. The inverse of `ts_oid_now`.
+pub(super) fn ts_oid_then(kind: Reg, oid: i64) -> Option<i64> {
+    let (all, configs) = match kind {
+        Reg::Config => (&TS_CONFIGS, 1),
+        Reg::Dictionary => (&TS_DICTS, 0),
+        _ => return None,
+    };
+    let lang = all.iter().position(|(o, _)| *o == oid).filter(|l| *l > 0)?;
+    Some(TS_OLD_OIDS + configs + 2 * (lang as i64 - 1))
 }
 
 /// A built-in operator (see `builtin_opers.tsv`): oid, name, left and right operand types' oids (0: none), and those
@@ -2959,8 +3109,9 @@ pub(super) fn proc_oid(cat: &Catalog, kind: Reg, text: &str) -> Result<i64> {
 /// A string read as a reg value where no cast names it (a value written to a column of one, a parameter): its
 /// object's oid, as `reg_oid` finds it in the running statement's world (or among the built-in objects, outside one).
 pub(super) fn reg_value(kind: Reg, text: &str) -> Result<i64> {
+    // (a text search configuration's or dictionary's oid from before #478 is its object's now: see `ts_oid_now`)
     if let Some(o) = oid_digits(text) {
-        return o;
+        return o.map(|o| ts_oid_now(kind, o));
     }
     let cat = match HOME.with_borrow(Clone::clone) {
         // the session's world, from its temporary tables' database (which has no types of its own)
@@ -3232,7 +3383,7 @@ pub(super) fn reg_oid(cat: &Catalog, kind: Reg, text: &str) -> Result<i64> {
         return proc_oid(cat, kind, text);
     }
     if let Some(o) = oid_digits(text) {
-        return o;
+        return o.map(|o| ts_oid_now(kind, o));
     }
     if text == if matches!(kind, Reg::Oper | Reg::Operator) { "0" } else { "-" } {
         return Ok(0);
@@ -3544,7 +3695,7 @@ fn reg_cast(cat: &Catalog, kind: Reg, to_oid: bool, v: &Value) -> Result<Value> 
     use Value::*;
     if to_oid {
         let o = match v {
-            Int(n) => int_oid(*n)?,
+            Int(n) => ts_oid_now(kind, int_oid(*n)?),
             Reg(o, from) if from.casts_to(kind) => *o,
             Reg(_, from) => return err("42846", format!("cannot cast type {} to {}", from.name(), kind.name())),
             v => reg_oid(cat, kind, &v.to_text())?,

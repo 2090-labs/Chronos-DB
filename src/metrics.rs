@@ -254,7 +254,8 @@ impl Metrics {
         }
         for (name, n) in counters {
             let (kind, name) = match *name {
-                "rows_written" | "errors" | "conflicts" | "cache_hits" | "cache_misses" | "agent_yield_ms" => {
+                "rows_written" | "errors" | "conflicts" | "cache_hits" | "cache_misses" | "agent_yield_ms"
+                | "log_fsyncs" => {
                     ("counter", format!("{name}_total"))
                 }
                 _ => ("gauge", name.to_string()),

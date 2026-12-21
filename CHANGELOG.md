@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+## 0.9.4 (beta), 2026-12-20
+
+**A fix for wrong query results after `ALTER TABLE`, and faster catalog, commit and `ORDER BY` reads.** Upgrade if you
+add, rename or drop columns on tables already in use: on 0.9.3 and earlier, a filter on such a column could find no
+rows, and an `UPDATE` or `DELETE` with it could change none, with no error, until a restart. No stored row was
+damaged, but such a write that matched nothing has to be run again. Nothing changes in how rows are stored: 0.9.4
+opens and writes data format 8 as 0.9.3 does. Built and signed on the maintainer's Mac as 0.9.3 was.
+
+- **A filter on a column just added finds its rows.** On a big table, `ALTER TABLE ... ADD COLUMN ... DEFAULT`,
+  `RENAME COLUMN` and `DROP COLUMN` write no rows, and a search index made before one was still used after it:
+  `where note = 'a'` found nothing though every row had the value, and an `UPDATE` or `DELETE` with that filter
+  changed nothing, until the index was made again (a restart, or enough writes). Such a change now makes a new index;
+  one that leaves the rows reading the same (a column with no default, an index, a comment) keeps it.
+- **Catalog queries reuse the catalog while nothing changed.** A query of `information_schema` or `pg_catalog` built
+  the whole catalog (every relation described, names, grants) each time: three quarters of its time, and a schema
+  load of a dozen such queries (PostgREST's, Forkbase's) built it a dozen times. It is now kept for the world in that
+  very state and a session that shows things the same way (its `search_path`, DateStyle, IntervalStyle, time zone,
+  `extra_float_digits`, `bytea_output`, role and agent); any write to the world, a role change or a session that shows
+  them otherwise builds it again. And `pg_proc` read in one schema other than `pg_catalog` (`join pg_namespace n on
+  n.oid = p.pronamespace where n.nspname = $1`) no longer goes through the 3,286 built-in functions.
+- **Commits into a busy world wait less for each other.** A transaction's commit runs its merge checks under the lock
+  of the world it goes into, and the checks began by copying every table's schema (a hundred of them in a Forkbase
+  database) and freeing them again: most of the time each commit held the lock, so commits queued behind one another.
+  They now read the tables the last commit on the connection read, while the schema rows are the very same ones.
+- **`ORDER BY <primary key> LIMIT n` reads n rows, not the whole table.** A table with no index of its own on its key
+  read every row and sorted them for `order by id desc limit 20`, the query every REST list and feed makes: 2 ms on
+  10,000 rows and growing with the table. The rows are kept in key order, so the query now reads them in that order
+  and stops, as Postgres's Index Scan on the primary key does (EXPLAIN: `Index Scan Backward using t_pkey`). It works
+  forwards and backwards, for keys of several columns with the first ones pinned, and with a range on the key; rows a
+  world or a transaction changed are read as it sees them. Text keys of one column and non-byte collations sort as
+  before.
+- **Text search settings stored by old versions compare right.** A `regconfig` or `regdictionary` value written before
+  0.8.0 showed the right name but compared by its old number, so `where c = 'english'::regconfig` missed it (#518).
+- **`serde_json` 1.0.157**, past three published advisories (RUSTSEC-2026-0649, 0650 and 0659). Chronos doesn't use
+  the features they are in, so earlier versions aren't known to be affected.
+- **A metric for disk syncs.** `chronos_log_fsyncs_total` counts the log's fsyncs, so commits per fsync can be read
+  beside it (#532).
+
+Known on Linux, in 0.9.3 as well, to be fixed in the next release: in the shell and over stdio MCP (`chronos <folder>`,
+`chronos mcp`) a SQL function that calls itself even 3 times can be refused with 54001, and on ARM a query with about
+190 nested casts ends `chronos eval`. `chronos serve` isn't affected. On ARM Linux some degree functions differ from
+Postgres on x86 in the last digits: `asind(-0.5)` is -30.000000000000007.
+
+Release checks: the supply-chain step (no advisory, every licence on the list; SBOM attached as
+`chronos-0.9.4.cdx.json`); the release gate (crash points, kill -9 under concurrent merges, simulated interleavings,
+fuzz tests at 100,000 rounds, the tenant-agent simulation); the cargo-fuzz targets, 10 minutes each with no crash
+(`sql_parse` 1.32 million inputs, `sql_run` 0.62 million); a 10-minute soak; the whole suite on the Mac (2,950 tests,
+2,942 passed, 8 known failures, none outside `tests/known_failures.txt`; one of those passed failed first, against a
+reference Postgres with an extension too many); the **whole suite on Linux, on ARM only**: Ubuntu 24.04, aarch64, against Postgres 16.16, with S3 against
+moto (commit bb78565: 2,950 tests, 2,933 passed, 14 known failures, 17 skipped, and **3 new failures**: two tests of
+deep expressions on a 2 MB stack and one of the degree functions, the points above). Not run for this release: the
+Linux gate on x86_64, and its installer test and latency budgets. Summary attached as `linux-gate-summary.md`.
+Drivers and ORMs: psycopg, SQLAlchemy, Django, Alembic, LangGraph, a pytest fixture, node-postgres, Knex, Prisma,
+TypeORM, Sequelize, JDBC, Flyway and Hibernate passed; pgx and GORM were not run (no Go toolchain on the Mac).
+
 ## 0.9.3 (beta), 2026-12-03
 
 **Tenant agents, attach refresh, and queries after a burst of writes.** An agent held to a tenant can no longer reach
@@ -32,6 +87,16 @@ as 0.9.2 does. Built and signed on the maintainer's Mac as 0.9.2 was.
   functions of the merged state when both sides replaced functions (#516).
 - **Smaller fixes**: an aggregate's argument types read back without the caller's `search_path`; DROP COLUMN of a
   column in a multi-column UNIQUE is tested; a `file://` remote works in builds without S3 (#516).
+
+Release checks: the supply-chain step (no advisory, every licence on the list; SBOM attached as
+`chronos-0.9.3.cdx.json`); the release gate (crash points, kill -9 under concurrent merges, simulated interleavings,
+fuzz tests at 100,000 rounds, the tenant-agent simulation); the cargo-fuzz targets, 10 minutes each with no crash
+(`sql_parse` 1.29 million inputs, `sql_run` 0.67 million); a 10-minute soak; the whole suite on the Mac (2,939 tests,
+2,931 passed, 8 known failures, none outside `tests/known_failures.txt`); the **Linux gate passed** on Ubuntu 24.04,
+x86_64, against Postgres 16.16 (commit 2106e4b: 2,939 tests, 2,927 passed, 12 known failures, 17 skipped; S3 against
+moto, doctests, the installer test and the latency budgets passed; summary attached as `linux-gate-summary.md`).
+Drivers and ORMs: psycopg, SQLAlchemy, Django, Alembic, LangGraph, a pytest fixture, node-postgres, Knex, Prisma,
+TypeORM, Sequelize, JDBC, Flyway and Hibernate passed; pgx and GORM were not run (no Go toolchain on the Mac).
 
 ## 0.9.2 (beta), 2026-11-30
 

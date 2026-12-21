@@ -83,6 +83,75 @@ fn integer_key_ranges_read_by_key_and_match_a_scan() {
     assert_eq!(s, scan);
 }
 
+/// A schema change that writes no rows still changes what they read as: the search index made before it isn't used.
+#[test]
+fn the_search_index_follows_schema_changes_that_write_no_rows() {
+    let n = 20_000;
+    // (the change, then a filter on it the search index answers, and how many rows match)
+    for (change, filter, want) in [
+        ("alter table t add column note text default 'a'", "note = 'a'", n),
+        ("alter table t add column k int default 7", "k = 7", n),
+        ("alter table t rename column s to was", "was = 'n'", n),
+        ("alter table t rename column s to x; alter table t rename column o to s", "s = 'n'", 0),
+        ("alter table t drop column s; alter table t add column s text", "s = 'n'", 0),
+        ("alter table t drop column s; alter table t add column s text default 'b'", "s = 'b'", n),
+        ("alter table t alter column v type text using 'v' || v", "v = 'v1'", n),
+        ("alter type mood rename value 'ok' to 'fine'", "m = 'fine'", n),
+        (
+            "drop table t; create table t (id int primary key, o text, s text); \
+             insert into t select i, 'n', 'o' from generate_series(1, 20000) i",
+            "s = 'n'",
+            0,
+        ),
+    ] {
+        for world in [false, true] {
+            let db = Db::new();
+            let mut s = sql::Session::new(MAIN);
+            let mut q = |text: &str| format!("{:?}", s.run(&db, text, &[]).unwrap_or_else(|e| panic!("{text}: {e:?}")));
+            q("create type mood as enum ('ok', 'sad')");
+            q("create table t (id int primary key, s text, o text, v int, m mood)");
+            q(&format!("insert into t select i, 'n', 'o', 1, 'ok' from generate_series(1, {n}) i"));
+            assert!(q("select count(*) from t where s = 'n'").contains(&format!("Int({n})")));
+            assert!(db.search_index_builds() == 1, "the index is made before the change");
+            if world {
+                q("create world w");
+                q("switch world w");
+            }
+            change.split("; ").for_each(|c| drop(q(c)));
+            let out = q(&format!("select count(*) from t where {filter}"));
+            assert!(out.contains(&format!("Int({want})")), "{change} (world: {world}), where {filter}: {out}");
+            if world {
+                // and main's rows read as before
+                q("switch world main");
+                let out = q("select count(*) from t where s = 'n'");
+                assert!(out.contains(&format!("Int({n})")), "main after {change} in a world: {out}");
+            }
+        }
+    }
+}
+
+/// The other side of it: a change that leaves the rows reading the same doesn't index the table again.
+#[test]
+fn the_search_index_is_kept_by_schema_changes_that_leave_rows_alike() {
+    let db = Db::new();
+    run(&db, "create table t (id int primary key, s text)");
+    run(&db, "insert into t select i, 'n' from generate_series(1, 20000) i");
+    run(&db, "select count(*) from t where s = 'n'");
+    let built = db.search_index_builds();
+    for change in [
+        "alter table t add column note text",
+        "alter table t alter column note set default 'x'",
+        "create index t_s on t (note)",
+        "comment on column t.note is 'a note'",
+        "update t set note = 'a' where id <= 3",
+    ] {
+        run(&db, change);
+        assert!(run(&db, "select count(*) from t where s = 'n'").contains("Int(20000)"), "{change}");
+    }
+    assert!(run(&db, "select count(*) from t where note = 'a'").contains("Int(3)"));
+    assert_eq!(db.search_index_builds(), built, "no change here needs a new index");
+}
+
 #[test]
 fn equality_on_a_big_table_scans_instead_of_indexing_it_all_in_memory() {
     let db = Db::new();

@@ -94,3 +94,24 @@ fn discard_all_puts_the_login_world_back() {
     s.run(&db, "discard all", &[]).unwrap();
     assert_eq!(s.branch, MAIN);
 }
+
+/// A pooler with no reset query between clients (PgBouncer with `server_reset_query = ''`, or a pool in application
+/// code): the world one client switched to is the next one's, as `search_path` would be. Each transaction that names
+/// its world with SET LOCAL still lands in that world, whatever world the connection was left in, and the connection
+/// is back in the left-over world after it; an unnamed transaction runs where the last client left it.
+#[test]
+fn without_a_reset_query_the_next_client_gets_the_world_left() {
+    let db = Db::new();
+    let mut s = setup(&db);
+    s.run(&db, "create world x", &[]).unwrap();
+    // client A switches and leaves
+    s.run(&db, "switch world x", &[]).unwrap();
+    // client B, on the same connection with nothing sent between: in x
+    s.run(&db, "insert into t values (2)", &[]).unwrap();
+    assert_eq!(s.branch, "x", "the world client A left is client B's");
+    assert_eq!((count(&db, MAIN), count(&db, "x")), ("1".into(), "2".into()));
+    // client C names its world: its transaction lands in w, not x
+    s.run(&db, "begin; set local chronos.world = 'w'; insert into t values (3); commit", &[]).unwrap();
+    assert_eq!((count(&db, "w"), count(&db, "x")), ("2".into(), "2".into()), "the commit went to w");
+    assert_eq!(s.branch, "x", "and the connection is where it was left");
+}

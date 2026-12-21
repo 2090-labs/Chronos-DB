@@ -528,6 +528,7 @@ fn metrics_for_prometheus() {
         "chronos_op_seconds{op=\"select\",quantile=\"0.99\"} ",
         "# TYPE chronos_errors_total counter\nchronos_errors_total 1",
         "chronos_rows_written_total ",
+        "# TYPE chronos_log_fsyncs_total counter\nchronos_log_fsyncs_total ",
         "chronos_worlds 1",
     ] {
         assert!(text.contains(want), "no {want:?} in\n{text}");

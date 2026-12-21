@@ -417,6 +417,134 @@ fn order_by_limit_reads_the_index_in_order() {
     assert!(p.iter().all(|l| !l.contains("Index Scan")), "{p:?}");
 }
 
+/// `q` with `t` read the plain way (a subquery, which `ordered` never takes): what the ordered read must equal.
+fn plain(q: &str, table: &str) -> String {
+    q.replacen(&format!(" from {table}"), &format!(" from (select * from {table}) {table}"), 1)
+}
+
+/// `q` on `branch`, and the same read the plain way, give the same rows in the same order.
+fn same_as_plain(db: &Db, branch: &str, q: &str, table: &str) -> Vec<String> {
+    let got = rows(&on(db, branch, q));
+    assert_eq!(got, rows(&on(db, branch, &plain(q, table))), "{q} on {branch}");
+    got
+}
+
+/// ORDER BY the primary key's columns with LIMIT reads the rows in key order and stops, as Postgres's Index Scan on
+/// the primary key does, without an index of its own; the answers are always those of reading every row and sorting.
+#[test]
+fn order_by_primary_key_reads_rows_in_key_order() {
+    let db = Db::new();
+    sql(&db, "create table t (id bigint primary key, v int, note text)");
+    let vals: Vec<String> = (1..=3000).map(|i| format!("({i}, {}, 'n{}')", (i * 37) % 101, i % 7)).collect();
+    sql(&db, &format!("insert into t values {}", vals.join(", ")));
+    assert!(sql(&db, "select indexname from pg_indexes where tablename = 't'").rows.len() == 1, "only the key");
+
+    // the read, in EXPLAIN: the key's rows in order, just as many as asked
+    let p = plan(&db, "explain select id from t order by id desc limit 20", &[]);
+    assert_eq!(p, ["Limit", "  ->  Sort", "        ->  Index Scan Backward using t_pkey on t  (rows=20)"]);
+    let p = plan(&db, "explain select id from t order by id limit 5", &[]);
+    assert_eq!(p, ["Limit", "  ->  Sort", "        ->  Index Scan using t_pkey on t  (rows=5)"]);
+    assert_eq!(rows(&sql(&db, "select id from t order by id desc limit 3")), ["3000", "2999", "2998"]);
+    assert_eq!(rows(&sql(&db, "select id from t order by id limit 3")), ["1", "2", "3"]);
+
+    for q in [
+        "select id, v from t order by id desc limit 20",
+        "select id, v from t order by id limit 20 offset 7",
+        "select id from t order by id desc limit 0",
+        "select id from t order by id desc limit 5000",
+        // a WHERE the key can't answer: checked on each row read until enough pass
+        "select id, v from t where v = 13 order by id desc limit 4",
+        "select id from t where note = 'n3' and v > 50 order by id limit 6",
+        // ranges on the key narrow the read, every operator
+        "select id from t where id < 2000 order by id desc limit 5",
+        "select id from t where id <= 2000 order by id desc limit 5",
+        "select id from t where id > 1000 order by id limit 5",
+        "select id from t where id >= 1000 order by id limit 5",
+        "select id from t where id between 10 and 20 order by id desc limit 50",
+        "select id from t where id > 2995 order by id desc limit 50",
+        "select id from t where id > 5000 order by id limit 5",
+        // later keys past the key: rows tied on the key, sorted as usual
+        "select id, v from t order by id desc, v limit 5",
+        // NULLS FIRST in ASC is another order: read as usual
+        "select id from t order by id nulls first limit 3",
+    ] {
+        same_as_plain(&db, MAIN, q, "t");
+    }
+    // with parameters, as a prepared statement binds them
+    let q = "select id from t where id < $1 order by id desc limit 3";
+    let got = rows(&run(&db, MAIN, q, &[Value::Int(100)]).unwrap().pop().unwrap());
+    assert_eq!(got, ["99", "98", "97"]);
+
+    // a key of several columns, its rows in (a, b) order; a text part sorted by its bytes
+    sql(&db, "create table c (a int, b text, n int, primary key (a, b))");
+    let vals: Vec<String> = (0..600).map(|i| format!("({}, '{}{}', {i})", i % 6, ["x", "B", "a", ""][i % 4], i)).collect();
+    sql(&db, &format!("insert into c values {}", vals.join(", ")));
+    let p = plan(&db, "explain select a, b from c where a = 3 order by b desc limit 4", &[]);
+    assert!(p.iter().any(|l| l.contains("Index Scan Backward using c_pkey on c")), "{p:?}");
+    for q in [
+        "select a, b from c order by a, b limit 9",
+        "select a, b from c order by a desc, b desc limit 9",
+        "select a, b from c where a = 3 order by b desc limit 4",
+        "select a, b from c where a = 3 order by b limit 4",
+        "select a, b from c where a = 3 and b > 'B3' order by b limit 4",
+        "select a, b from c where a = 3 and b <= 'B3' order by b desc limit 4",
+        "select a, b from c where a > 2 order by a limit 7",
+        "select a, b from c where a >= 2 and a < 4 order by a desc, b desc limit 300",
+        "select a, b, n from c order by a limit 5",
+        // a direction that changes between keys: the first key read in order, the rest sorted
+        "select a, b from c order by a, b desc limit 9",
+        // a collation that isn't by bytes: sorted as usual
+        "select a, b from c where a = 1 order by b collate \"en-x-icu\" limit 5",
+    ] {
+        same_as_plain(&db, MAIN, q, "c");
+    }
+
+    // one text column: its empty value's key sorts out of place, so it is read as usual, and right
+    sql(&db, "create table s (k text primary key)");
+    sql(&db, "insert into s values (''), (chr(1) || 'a'), ('a'), ('B'), ('b'), ('zz')");
+    let p = plan(&db, "explain select k from s order by k limit 2", &[]);
+    assert!(p.iter().all(|l| !l.contains("s_pkey")), "{p:?}");
+    same_as_plain(&db, MAIN, "select k from s order by k limit 3", "s");
+    same_as_plain(&db, MAIN, "select k from s order by k desc limit 3", "s");
+
+    // dates, times and numbers: keys in their types' order (numeric's NaN last, as Postgres orders it)
+    sql(&db, "create table d (at date primary key); create table ts (at timestamptz primary key); create table nm (x numeric primary key)");
+    sql(&db, "insert into d select date '2020-01-01' + g from generate_series(-50, 50) g");
+    sql(&db, "insert into ts select timestamptz '2020-01-01 00:00:00+00' + g * interval '7 hours' from generate_series(-50, 50) g");
+    sql(&db, "insert into nm values ('NaN'), (-1.5), (0), (2.25), (10), (-100)");
+    for (q, t) in [
+        ("select at from d order by at desc limit 4", "d"),
+        ("select at from d where at < date '2020-01-03' order by at desc limit 4", "d"),
+        ("select at from ts order by at limit 4", "ts"),
+        ("select at from ts where at >= timestamptz '2020-01-02 00:00:00+00' order by at limit 3", "ts"),
+        ("select x from nm order by x desc limit 3", "nm"),
+        ("select x from nm order by x limit 3", "nm"),
+    ] {
+        same_as_plain(&db, MAIN, q, t);
+    }
+
+    // in a world: its own inserts, updates and deletes, read in key order; main doesn't see them
+    db.fork(MAIN, "w").unwrap();
+    on(&db, "w", "insert into t values (5000, 1, 'w'), (4000, 2, 'w'); delete from t where id in (3000, 2999); update t set v = 77 where id = 2998");
+    let got = same_as_plain(&db, "w", "select id, v from t order by id desc limit 4", "t");
+    assert_eq!(got[..3], ["5000|1", "4000|2", "2998|77"]);
+    assert!(got[3].starts_with("2997|"), "{got:?}");
+    same_as_plain(&db, "w", "select id from t where id < 4500 order by id desc limit 3", "t");
+    assert_eq!(rows(&sql(&db, "select id from t order by id desc limit 2")), ["3000", "2999"]);
+    // a transaction sees its own writes, and nothing of them once it rolls back
+    let outs = run(&db, MAIN, "begin; insert into t values (9999, 0, 'tx'); delete from t where id = 1; \
+                               select id from t order by id desc limit 2; select id from t order by id limit 1; rollback", &[])
+        .unwrap();
+    let selects: Vec<Vec<String>> = outs.iter().filter(|o| o.tag.starts_with("SELECT")).map(rows).collect();
+    assert_eq!(selects, [vec!["9999", "3000"], vec!["2"]]);
+    assert_eq!(rows(&sql(&db, "select id from t order by id desc limit 1")), ["3000"]);
+    assert_eq!(rows(&sql(&db, "select id from t order by id limit 1")), ["1"]);
+    // merged, main reads the world's rows in order
+    db.merge("w", Resolve::Fail).unwrap();
+    let got = same_as_plain(&db, MAIN, "select id, v from t order by id desc limit 4", "t");
+    assert_eq!(got[..3], ["5000|1", "4000|2", "2998|77"]);
+}
+
 /// An index on an expression serves conditions on that expression; a partial index serves
 /// queries that ask for its WHERE too, and holds entries only for those rows.
 #[test]

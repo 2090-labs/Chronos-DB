@@ -222,6 +222,13 @@ struct Stamp {
     over: Over,
 }
 
+impl Stamp {
+    /// Whether both were taken of the same version (O(1)).
+    fn same(&self, o: &Stamp) -> bool {
+        self.tree == o.tree && self.over.ptr_eq(&o.over)
+    }
+}
+
 impl fmt::Debug for State {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "State({} overlaid rows)", self.over.len())
@@ -5642,6 +5649,8 @@ impl Core {
             out.push(("pages_bytes", size(&log.dir.join("pages"))));
             out.push(("log_bytes", size(&log.dir)));
             out.push(("history_bytes", size(&log.dir.join("history"))));
+            // fsyncs of the log: with commits waiting on one together, fewer than commits
+            out.push(("log_fsyncs", log.fsyncs.load(Ordering::Relaxed)));
             if let Some(ship) = &log.ship {
                 out.extend(ship.counters(log));
             }
@@ -5871,14 +5880,15 @@ impl Core {
         let prefix = format!("{table}/");
         // the distances its pgvector indexes are for: an index built for others (made before CREATE INDEX ...
         // vector_cosine_ops, say) is built again
-        let metrics = sql::ann_metrics(self.val(s, &format!("{}/{table}", sql::SCHEMAS))?.as_ref());
-        if let Some(hit) = self.cached_index(s, table, &prefix, &metrics)? {
+        let schema = self.val(s, &format!("{}/{table}", sql::SCHEMAS))?;
+        let metrics = sql::ann_metrics(schema.as_ref());
+        if let Some(hit) = self.cached_index(s, table, &prefix, schema.as_ref(), &metrics)? {
             return Ok(Some(hit));
         }
         let gate = self.index_builds.lock().unwrap().entry(table.to_string()).or_default().clone();
         let _building = gate.lock().unwrap_or_else(|e| e.into_inner());
         // what another query built while this one waited
-        if let Some(hit) = self.cached_index(s, table, &prefix, &metrics)? {
+        if let Some(hit) = self.cached_index(s, table, &prefix, schema.as_ref(), &metrics)? {
             return Ok(Some(hit));
         }
         let (mut rows, mut bytes) = (vec![], 0);
@@ -5893,7 +5903,6 @@ impl Core {
             }
             rows.push((k, v));
         }
-        let schema = self.val(s, &format!("{}/{table}", sql::SCHEMAS))?;
         let rows = sql::search_rows(schema, rows);
         let ix = Arc::new(index::TableIndex::build_for(rows, &metrics));
         self.indexes_built.fetch_add(1, Ordering::Relaxed);
@@ -5907,16 +5916,23 @@ impl Core {
     }
 
     /// The newest cached index of `table` built for `metrics` that `s` is close to (its changes since are at
-    /// most 256 or a twentieth of the index), with those changes.
+    /// most 256 or a twentieth of the index), with those changes. `schema` is the table's schema row in `s`: an
+    /// index made under one that reads the same stored rows otherwise (ADD COLUMN ... DEFAULT writes no row of a
+    /// big table, so no change shows it) isn't reused.
     fn cached_index(
         &self,
         s: &State,
         table: &str,
         prefix: &str,
+        schema: Option<&Val>,
         metrics: &HashMap<String, Vec<search::Metric>>,
     ) -> Result<Option<(Arc<index::TableIndex>, Vec<Change>)>> {
         let cached = self.indexes.lock().unwrap().get(table).cloned().unwrap_or_default();
         for (anchor, ix) in cached.iter().rev().filter(|(_, ix)| ix.built_for(metrics)) {
+            let then = self.val(anchor, &format!("{}/{table}", sql::SCHEMAS))?;
+            if !sql::reads_rows_alike(then.as_ref(), schema) {
+                continue;
+            }
             let delta: Vec<Change> =
                 self.state_diff(anchor, s)?.into_iter().filter(|c| c.key.starts_with(prefix)).collect();
             if delta.len() <= 256.max(ix.len() / 20) {

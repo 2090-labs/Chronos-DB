@@ -520,6 +520,9 @@ pub(crate) struct Log {
     pub(crate) live: std::sync::atomic::AtomicBool,
     /// `Inner::end`, readable without the lock: how far the shipper has to go.
     appended: AtomicU64,
+    /// fsyncs of the log since opening: commits that wait on one together share it, so fewer than commits (see
+    /// `sync_local`)
+    pub(crate) fsyncs: AtomicU64,
     /// Shipping to the remote, when there is one (see `wal_ship`).
     pub(crate) ship: Option<Arc<crate::wal_ship::Ship>>,
     /// The folder's manifest is `MAN_APPLIED` or later, so `Op::Applied` may be logged (see `Core::upgrade_log`).
@@ -719,6 +722,7 @@ impl Log {
             anchor: None,
             live: Default::default(),
             appended: AtomicU64::new(0),
+            fsyncs: AtomicU64::new(0),
             ship: None,
             applied_ok: std::sync::atomic::AtomicBool::new(applied_ok),
             lock,
@@ -839,6 +843,7 @@ impl Log {
             SyncCommit::Normal => plain_fsync(&file).unwrap_or_else(|e| fatal(e)),
             SyncCommit::Off => unreachable!("returned above"),
         }
+        self.fsyncs.fetch_add(1, Ordering::Relaxed);
         *synced = end;
         // buffered, so it costs no write of its own: the next flush takes it
         let mut g = self.inner.lock().unwrap();

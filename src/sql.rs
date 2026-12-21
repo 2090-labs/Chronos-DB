@@ -5146,7 +5146,7 @@ pub fn coerce(v: Value, ty: Type) -> Result<Value> {
         (Json(j), Type::Vector) => vector_value(vector::from_json(&j), &jsonb::text(&j))?,
         (Text(s), Type::Uuid) => Text(parse_uuid(&s).ok_or_else(|| bad_input(ty, &s))?),
         // (an object's oid; a name is read as its kind's input function reads it)
-        (Int(n), Type::Reg(r)) => Reg(catalog::int_oid(n)?, r),
+        (Int(n), Type::Reg(r)) => Reg(catalog::ts_oid_now(r, catalog::int_oid(n)?), r),
         (Reg(n, from), Type::Reg(r)) if from.casts_to(r) => Reg(n, r),
         (Text(s), Type::Reg(r)) => Reg(catalog::reg_value(r, &s)?, r),
         // and back to its oid, or its name; there is no other cast from one
@@ -9994,7 +9994,7 @@ fn srf_columns(full: &str, tys: &[Type], alias: &str) -> Result<Vec<(String, Typ
         }
         // pg_proc's columns, and its system columns (see `catalog_system`)
         BUILTIN_PROCS => {
-            need(0..=2)?;
+            need(0..=4)?;
             let mut cols = catalog_schema::columns("pg_proc");
             cols.extend(catalog_system_cols());
             cols
@@ -10536,7 +10536,19 @@ fn srf_rows(full: &str, a: &[Value]) -> Result<Vec<Vec<Value>>> {
         "txid_snapshot_xip" => xid::xip_rows(&a[0], "txid_snapshot", false)?,
         // all of them, or (see `proc_key`) those with an oid or a name: the query's WHERE decides the rest
         BUILTIN_PROCS => {
-            let mut rows = match a {
+            // (a schema other than pg_catalog, where every built-in function is, or none: none of them)
+            let elsewhere = a.chunks(2).any(|kv| match kv {
+                [Text(k), v] if k == "pronamespace" => match coerce(v.clone(), Type::BigInt) {
+                    Ok(Int(o)) => o != catalog::PG_CATALOG_OID,
+                    Ok(_) => true,
+                    Err(_) => false,
+                },
+                [Text(k), Text(n)] if k == "nspname" => n != "pg_catalog",
+                [Text(k), Null] if k == "nspname" => true,
+                _ => false,
+            });
+            let mut rows = match a.get(..2).unwrap_or(&[]) {
+                _ if elsewhere => vec![],
                 [Text(k), v] if k == "oid" => match coerce(v.clone(), Type::BigInt) {
                     Ok(Int(o)) => catalog_schema::builtin_proc_rows_of(Some(o), None),
                     Ok(_) => vec![],
@@ -26578,23 +26590,25 @@ fn schema_of(s: &Val) -> Result<Table> {
     schema_in(None, s)
 }
 
+/// Whether a parsed schema still stands for its text (read from `v` where it's given): its enum columns' label sets
+/// held, unless one was forgotten, and its composite columns' types as they are now (not as they were before an ALTER
+/// TYPE), and its record columns' shapes held unless one was swept. Else it's parsed again.
+fn schema_held(v: Option<&View>, t: &Table) -> bool {
+    let stale = |ty: Type| match v {
+        Some(v) => userdefs::stale_in(v, ty),
+        None => stale_record(ty),
+    };
+    t.cols.iter().all(|c| {
+        !matches!(c.ty, Type::Enum(i) if enum_of(i).map(hold_enum).is_err())
+            && !matches!(c.ty, Type::Record(_) if c.ty.fields().is_none())
+            && !stale(c.ty)
+    })
+}
+
 /// `schema_of`, of a schema row read from `v` where it's given: its composite columns of the types as `v`'s world has
 /// them (another world may have changed one, and parsed the same text first).
 fn schema_in(v: Option<&View>, s: &Val) -> Result<Table> {
-    let stale = |t: Type| match v {
-        Some(v) => userdefs::stale_in(v, t),
-        None => stale_record(t),
-    };
-    // its enum columns' label sets held, unless one was forgotten, and its composite columns' types as they are now
-    // (not as they were before an ALTER TYPE), and its record columns' shapes held unless one was swept: else it's
-    // parsed again
-    let held = |t: &Table| {
-        t.cols.iter().all(|c| {
-            !matches!(c.ty, Type::Enum(i) if enum_of(i).map(hold_enum).is_err())
-                && !matches!(c.ty, Type::Record(_) if c.ty.fields().is_none())
-                && !stale(c.ty)
-        })
-    };
+    let held = |t: &Table| schema_held(v, t);
     // (first the very text this thread found before: a statement reads its tables' schemas, and a commit all of
     // them, as rows the world shares, so most are found by their address, with no hash of the text and no lock)
     let at = Arc::as_ptr(s) as *const u8 as usize;
@@ -26852,17 +26866,57 @@ fn parse_schema(name: &str, s: &str) -> Result<Table> {
     }
 }
 
+thread_local! {
+    /// The last `schemas_shared` answer on this thread: the schema rows it was made from (key and text), and the
+    /// tables.
+    static ALL_SCHEMAS: std::cell::RefCell<Option<(Vec<(String, Val)>, Arc<Vec<Table>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `schemas`, shared rather than copied: what a merge's checks read, under the lock of the world merged into, for
+/// every commit. The tables of the last call on this thread when the world has the very same schema rows (each its
+/// text by address, which the kept answer holds, so no other text can take that address) and each table still holds
+/// as `schema_of` would find it (see `schema_held`); else made as `schemas` makes them. The rows are read either way,
+/// so a world that records its reads records these.
+fn schemas_shared(v: &View) -> Result<Arc<Vec<Table>>> {
+    let rows: Vec<(String, Val)> = v.prefix(&format!("{SCHEMAS}/"))?.collect::<crate::Result<_>>()?;
+    let kept = ALL_SCHEMAS.with_borrow(|k| {
+        k.as_ref()
+            .filter(|(was, tables)| {
+                was.len() == rows.len()
+                    && was.iter().zip(&rows).all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1))
+                    && tables.iter().all(|t| schema_held(None, t))
+            })
+            .map(|(_, tables)| tables.clone())
+    });
+    if let Some(tables) = kept {
+        return Ok(tables);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for (k, raw) in &rows {
+        out.push(named_schema(k, raw)?);
+    }
+    let tables = Arc::new(out);
+    ALL_SCHEMAS.set(Some((rows, tables.clone())));
+    Ok(tables)
+}
+
+/// The table of schema row `k` (`_sonos_tables/<name>`) holding `raw`, named.
+fn named_schema(k: &str, raw: &Val) -> Result<Table> {
+    let mut t = schema_of(raw)?;
+    t.name = k[SCHEMAS.len() + 1..].to_string();
+    for c in &mut t.cols {
+        c.table = t.name.clone();
+    }
+    Ok(t)
+}
+
 /// Every table with a schema on this branch.
 fn schemas(v: &View) -> Result<Vec<Table>> {
     let mut out = vec![];
     for r in v.prefix(&format!("{SCHEMAS}/"))? {
         let (k, raw) = r?;
-        let mut t = schema_of(&raw)?;
-        t.name = k[SCHEMAS.len() + 1..].to_string();
-        for c in &mut t.cols {
-            c.table = t.name.clone();
-        }
-        out.push(t);
+        out.push(named_schema(&k, &raw)?);
     }
     Ok(out)
 }
@@ -27372,11 +27426,19 @@ fn old_uniq_keys(t: &Table, u: &Unique, vals: &[Value]) -> Vec<String> {
     // (the values worked out under the session's settings, written in all their digits: see `uniq_key`)
     let Some(these) = uniq_vals(t, u, vals) else { return vec![] };
     let now = uniq_key(t, u, vals);
-    exact_floats(|| old_forms(&these))
+    let mut out: Vec<String> = exact_floats(|| old_forms(&these))
         .into_iter()
         .map(|k| format!("{UNIQ}/{}/{}/[{k}]", t.name, u.name))
         .filter(|k| now.as_ref() != Some(k))
-        .collect()
+        .collect();
+    // (the key a row written before #478 has, every text search value in its old form, whatever `OLD_FORMS` left out)
+    if let Some(then) = ts_then(vals).and_then(|then| uniq_key(t, u, &then))
+        && now.as_ref() != Some(&then)
+        && !out.contains(&then)
+    {
+        out.push(then);
+    }
+    out
 }
 
 /// Each form an older Chronos could have written `these` in, as a key's JSON array's insides (see `old_uniq_keys`).
@@ -27392,6 +27454,12 @@ fn old_forms(these: &[Value]) -> Vec<String> {
                 f
             }
             Value::Float(x) if *x == 0.0 => vec!["0.0".into(), "-0.0".into()],
+            // (a snowball text search configuration's or dictionary's oid before #478: see `ts_then_one`)
+            v @ Value::Reg(..) => {
+                let mut f = vec![v.kept_json().to_string()];
+                f.extend(ts_then_one(v).map(|old| old.kept_json().to_string()));
+                f
+            }
             v => vec![v.kept_json().to_string()],
         };
         // never the whole cross product: 2 forms in each of 30 columns is 2^30 keys. Past
@@ -27604,6 +27672,34 @@ fn ref_prefix(t: &Table, f: &Fk, parent: &[Value]) -> String {
         many => Json::Array(many.iter().map(Value::kept_json).collect()),
     });
     format!("{REFS}/{}/{}/{p}/", t.name, f.name)
+}
+
+/// `ref_prefix`, then, where the parent's key holds a snowball text search configuration or dictionary, the prefix of
+/// the reference rows made before #478, which hold its oid as it was then (see `ts_then`): nothing rewrites those.
+fn ref_prefixes(t: &Table, f: &Fk, parent: &[Value]) -> Vec<String> {
+    let mut out = vec![ref_prefix(t, f, parent)];
+    out.extend(ts_then(parent).map(|old| ref_prefix(t, f, &old)));
+    out
+}
+
+/// A regconfig or regdictionary value of a snowball configuration or dictionary, with the oid Chronos gave it before
+/// #478 (see `catalog::ts_oid_then`); None for any other value. A row written then reads with the oid it has now
+/// (`catalog::ts_oid_now`), but the keys made from it then (index entries, unique and reference rows, its own key)
+/// hold the old one, and nothing rewrites them: a rewrite would have to reach every world, every past state and data
+/// adopted from a remote, and two worlds rewriting one entry would clash when merged (see `old_uniq_keys`). So where
+/// such keys are looked up or taken away, the old form is tried too (a regconfig is never a primary key's).
+fn ts_then_one(v: &Value) -> Option<Value> {
+    match v {
+        Value::Reg(o, r) => catalog::ts_oid_then(*r, *o).map(|old| Value::Reg(old, *r)),
+        _ => None,
+    }
+}
+
+/// `vals` as a row written before #478 holds them (see `ts_then_one`); None when that is how they are now.
+fn ts_then(vals: &[Value]) -> Option<Vec<Value>> {
+    vals.iter()
+        .any(|v| ts_then_one(v).is_some())
+        .then(|| vals.iter().map(|v| ts_then_one(v).unwrap_or_else(|| v.clone())).collect())
 }
 
 /// The values of foreign key `f` in a row of `t`; None when one is null (it references nothing).
@@ -28072,6 +28168,14 @@ fn reindex_in(v: &View, before: &View, keys: &[String]) -> Result<Vec<(String, O
             if let (Some(t), Some(raw)) = (old.get(tn), before.get(k)?) {
                 for e in entries(t, id, &raw)? {
                     out.entry(e).or_insert(None);
+                }
+                // (and a row's from before #478, holding a text search oid as it was then: see `ts_then`)
+                if let Some(then) = ts_then(&decode_raw(t, id, &raw, None)?) {
+                    for e in t.indexes.iter().flat_map(|ix| btree::entries(t, ix, &then, id)) {
+                        if !out.contains_key(&e) && v.get(&e)?.is_some() {
+                            out.insert(e, None);
+                        }
+                    }
                 }
             }
         }
@@ -28721,10 +28825,13 @@ fn enforce_in(
                     None => (fk.on_delete, "DELETE"),
                 };
                 let prefix = ref_prefix(child, fk, &key);
-                let mut ids: Vec<String> = v
-                    .prefix(&prefix)?
-                    .map(|r| r.map(|(k, _)| k[prefix.len()..].to_string()))
-                    .collect::<crate::Result<_>>()?;
+                let mut ids: Vec<String> = vec![];
+                // (and the references made before #478, where the key holds a text search oid: see `ts_then_one`)
+                for p in ref_prefixes(child, fk, &key) {
+                    for r in v.prefix(&p)? {
+                        ids.push(r?.0[p.len()..].to_string());
+                    }
+                }
                 ids.extend(
                     pending
                         .iter()
@@ -28922,6 +29029,14 @@ fn enforce_in(
             for key in t.fks.iter().filter_map(|f| ref_key(t, f, &vals, id)) {
                 claimed.insert(key, None);
             }
+            // (and the ones a row written before #478 has, holding a text search oid as it was then: see `ts_then`)
+            if let Some(then) = ts_then(&vals) {
+                for key in t.fks.iter().filter_map(|f| ref_key(t, f, &then, id)) {
+                    if !claimed.contains_key(&key) && v.get(&key)?.is_some() {
+                        claimed.insert(key, None);
+                    }
+                }
+            }
         }
     }
     let mut late = vec![]; // foreign keys to UNIQUE columns, checked when the loop has claimed them all
@@ -29046,6 +29161,14 @@ fn enforce_in(
             let vals = decode_raw(t, id, &raw, None)?;
             for key in t.indexes.iter().flat_map(|ix| btree::entries(t, ix, &vals, id)) {
                 claimed.insert(key, None);
+            }
+            // (and a row's from before #478, holding a text search oid as it was then: see `ts_then`)
+            if let Some(then) = ts_then(&vals) {
+                for key in t.indexes.iter().flat_map(|ix| btree::entries(t, ix, &then, id)) {
+                    if !claimed.contains_key(&key) && v.get(&key)?.is_some() {
+                        claimed.insert(key, None);
+                    }
+                }
             }
         }
         let t = by_name[tn];
@@ -29380,11 +29503,11 @@ pub(crate) fn published_part() -> usize {
 
 /// `check_merge`; `fresh`: tables whose every row is among `keys` (see `check_published`).
 fn check_merge_in(v: &View, before: &View, keys: &[String], fresh: &HashSet<String>) -> Result<()> {
-    let tables = schemas(v)?;
+    let tables = schemas_shared(v)?;
     // a collation the merge drops while a table keeps naming it (one side dropped it, the other gave a column it)
     let colls = format!("{}/", collation::COLLATIONS);
     if keys.iter().any(|k| k.starts_with(&colls) || k.starts_with(SCHEMAS)) {
-        for t in &tables {
+        for t in tables.iter() {
             let named = t.cols.iter().map(|c| c.coll).chain(t.indexes.iter().flat_map(|x| x.colls.iter().copied()));
             for c in named {
                 let (name, builtin) = c.name();
@@ -29535,10 +29658,17 @@ fn check_merge_in(v: &View, before: &View, keys: &[String], fresh: &HashSet<Stri
             }
             None => {
                 let Some(key) = key_values(t, id)? else { continue };
-                for child in &tables {
+                for child in tables.iter() {
                     // (a foreign key to UNIQUE values is caught from the referencing rows' side)
                     for f in child.fks.iter().filter(|f| f.table == t.name && f.refs.is_empty()) {
-                        if let Some(r) = v.prefix(&ref_prefix(child, f, &key))?.next() {
+                        let mut refs = ref_prefixes(child, f, &key).into_iter();
+                        let r = loop {
+                            let Some(p) = refs.next() else { break None };
+                            if let Some(r) = v.prefix(&p)?.next() {
+                                break Some(r);
+                            }
+                        };
+                        if let Some(r) = r {
                             let (rk, _) = r?;
                             let cid = rk.rsplit('/').next().unwrap_or_default();
                             return Err(violation(
@@ -29577,9 +29707,9 @@ pub(crate) fn recheck_merge(v: &View, before: &View, keys: &[String]) -> Result<
 }
 
 fn recheck_merge_in(v: &View, before: &View, keys: &[String]) -> Result<Vec<(String, Option<crate::Val>)>> {
-    let tables = schemas(v)?;
+    let tables = schemas_shared(v)?;
     let mut out: BTreeMap<String, Option<crate::Val>> = BTreeMap::new();
-    for t in &tables {
+    for t in tables.iter() {
         if !keys.iter().any(|k| *k == schema_key(&t.name)) {
             continue;
         }
@@ -29716,7 +29846,7 @@ fn recheck_merge_in(v: &View, before: &View, keys: &[String]) -> Result<Vec<(Str
 /// (UNDO ... SKIP CHANGED leaves them as they are).
 pub(crate) fn left_referenced(v: &View, before: &View, keys: &[String]) -> Result<Vec<String>> {
     userdefs::in_world(v, || {
-        let tables = schemas(v)?;
+        let tables = schemas_shared(v)?;
         let mut cache = HashMap::new();
         let mut out = vec![];
         for k in keys {
@@ -29789,10 +29919,12 @@ fn left_referencing(
                     })
                     .collect::<Result<_>>()?
             };
-            if let Some(r) = v.prefix(&ref_prefix(child, f, &x))?.next() {
-                let (rk, _) = r?;
-                let cid = rk.rsplit('/').next().unwrap_or_default().to_string();
-                return Ok(Some((child.name.clone(), f.name.clone(), cid)));
+            for p in ref_prefixes(child, f, &x) {
+                if let Some(r) = v.prefix(&p)?.next() {
+                    let (rk, _) = r?;
+                    let cid = rk.rsplit('/').next().unwrap_or_default().to_string();
+                    return Ok(Some((child.name.clone(), f.name.clone(), cid)));
+                }
             }
         }
     }
@@ -31096,7 +31228,8 @@ fn unpack_fields(
                 let v = match tag {
                     _ if !want => Value::Null,
                     b'i' => Value::Int(body[i..end].parse().ok()?),
-                    _ => Value::Reg(body.get(at..end)?.parse().ok()?, kind),
+                    // (a text search configuration's or dictionary's oid from before #478: its own now)
+                    _ => Value::Reg(catalog::ts_oid_now(kind, body.get(at..end)?.parse().ok()?), kind),
                 };
                 i = end + 1;
                 v
@@ -31267,6 +31400,28 @@ pub(crate) fn ann_metrics(schema: Option<&Val>) -> HashMap<String, Vec<crate::se
         }
     }
     out
+}
+
+/// Whether a stored row reads the same (as `json_of` writes it) under the schema rows `old` and `new` of one table,
+/// so a search index made under `old` still holds for the rows not written since. A column's name, type and value
+/// for rows older than it are the schema's, not the row's: RENAME COLUMN, ADD COLUMN ... DEFAULT and DROP COLUMN
+/// change what rows read as without writing them. A column added with no such value reads as null, which the index
+/// doesn't hold either; indexes, constraints and comments don't matter.
+pub(crate) fn reads_rows_alike(old: Option<&Val>, new: Option<&Val>) -> bool {
+    let (old, new) = match (old, new) {
+        (None, None) => return true,
+        (Some(a), Some(b)) if a == b => return true,
+        (Some(a), Some(b)) => (a, b),
+        _ => return false,
+    };
+    let (Ok(old), Ok(new)) = (schema_of(old), schema_of(new)) else { return false };
+    // the layouts rows were packed with are only ever added to; a table made again under the name has its own
+    new.layouts.starts_with(&old.layouts)
+        && old.cols.iter().all(|a| {
+            let same = |b: &Col| b.id == a.id && b.name == a.name && b.ty == a.ty && b.missing == a.missing;
+            new.cols.iter().any(same)
+        })
+        && new.cols.iter().all(|b| b.missing.is_none() || old.cols.iter().any(|a| a.id == b.id))
 }
 
 /// Rows of one table for the search index (see `index::TableIndex::build_for`): each as JSON without
@@ -32928,6 +33083,13 @@ enum Ordered {
     Rows(Vec<(String, Val)>),
 }
 
+/// Where `ordered` reads a table's rows in order from: an index's entries (each row looked up), or the rows themselves
+/// in their primary key's order (`key_order`: the pinned key columns in `prefix`). `m`: how many ORDER BY keys it keeps.
+enum Via<'a> {
+    Index { ix: &'a btree::Index, m: usize, span: btree::Span },
+    Key { m: usize, prefix: String, after: Option<String>, upto: Option<String> },
+}
+
 /// How to reach the rows a filter wants: all of them, the one with a key, or the ones an index found.
 enum Access {
     All,
@@ -33777,6 +33939,9 @@ fn flip(op: Op) -> Op {
 /// compares those as numbers: '05' = 5), or an integer column against 5.5.
 fn same_order(ty: Type, x: &Value) -> bool {
     match (ty, x) {
+        // (none for a regconfig or regdictionary: an index entry made before #478 holds the old oid a row of then reads
+        // as its own now, see `catalog::ts_oid_now`, so a lookup by value would miss that row)
+        (Type::Reg(Reg::Config | Reg::Dictionary), _) => false,
         (_, Value::Text(_)) => true, // text constants are read as the column's type
         (Type::Text, _) => false,
         (t, Value::Int(_)) if t.whole() => true,
@@ -55781,13 +55946,14 @@ fn inline_catalog(db: &Db, branch: &str, q: &mut Select) -> Result<bool> {
     if catalog_names.is_empty() {
         return Ok(!sequences.is_empty());
     }
-    let cat = catalog::Catalog::of_session(db, branch)?;
+    let cat = catalog::Catalog::kept(db, branch)?;
     let world = db.world(branch).map_or_else(|_| branch.to_string(), |w| w.name);
     for n in catalog_names {
         let mut catalog = catalog_query(&world, &n, &cat);
-        // pg_proc read once, by its oid or name: only those of the built-in rows are made
-        if let (Some((col, value)), Some(Source { srf: Some(f), .. })) = (proc_key(q, &n), &mut catalog.from) {
-            f.1 = vec![Expr::Lit(Value::Text(col.into())), value];
+        // pg_proc read once, by its oid or name, or in one schema: only those of the built-in rows are made
+        let keys = proc_key(q, &n);
+        if let (false, Some(Source { srf: Some(f), .. })) = (keys.is_empty(), &mut catalog.from) {
+            f.1 = keys.into_iter().flat_map(|(col, value)| [Expr::Lit(Value::Text(col.into())), value]).collect();
         }
         inline(q, &n, &[], &catalog, None, 0, 0, &Default::default());
     }
@@ -55839,12 +56005,21 @@ fn reader_of(q: &Select, name: &str) -> Option<Select> {
 
 /// For a statement's query `q` reading pg_proc (as `name`) once: the `oid = <value>` or `proname = <value>` among the
 /// WHERE's conditions (ANDed) of the query that reads it, the value being one no row of that query decides (a
-/// constant, a parameter, an outer query's column), which the built-in rows are narrowed to (see `BUILTIN_PROCS`).
-fn proc_key(q: &Select, name: &str) -> Option<(&'static str, Expr)> {
+/// constant, a parameter, an outer query's column), which the built-in rows are narrowed to (see `BUILTIN_PROCS`);
+/// and the schema its rows must be in, when the query pins one (see `proc_schema`), which leaves out every built-in
+/// row (all in pg_catalog) unless it is pg_catalog.
+fn proc_key(q: &Select, name: &str) -> Vec<(&'static str, Expr)> {
     if name.trim_start_matches("pg_catalog.") != "pg_proc" || reads_of_table(q, name) != 1 {
-        return None;
+        return vec![];
     }
-    let q = &reader_of(q, name)?;
+    let Some(q) = &reader_of(q, name) else { return vec![] };
+    let mut keys: Vec<(&'static str, Expr)> = proc_by(q, name).into_iter().collect();
+    keys.extend(proc_schema(q, name));
+    keys
+}
+
+/// `proc_key`'s `oid = <value>` or `proname = <value>`, in `q`, the query whose FROM reads pg_proc.
+fn proc_by(q: &Select, name: &str) -> Option<(&'static str, Expr)> {
     let srcs: Vec<&Source> = q.from.iter().chain(q.joins.iter().map(|j| &j.src)).collect();
     let src = srcs.iter().find(|s| s.sub.is_none() && s.srf.is_none() && s.table == name)?;
     let own = |t: &str| srcs.iter().any(|s| s.alias.eq_ignore_ascii_case(t));
@@ -55896,6 +56071,56 @@ fn proc_key(q: &Select, name: &str) -> Option<(&'static str, Expr)> {
         }
     }
     found
+}
+
+/// The schema `q` (the query whose FROM reads pg_proc, as `name`) pins its rows to, as PostgREST and the like ask for a
+/// schema's functions: `p.pronamespace = <value>` (an oid), or `n.oid = p.pronamespace` with `n.nspname = <value>`
+/// (`n` reading pg_namespace), each ANDed in the WHERE or, when every join is an inner one, in a join's ON (an outer
+/// join's ON doesn't drop its preserved side's rows). The value is a constant or a parameter. ("pronamespace" or
+/// "nspname", the value); None when nothing pins it.
+fn proc_schema(q: &Select, name: &str) -> Option<(&'static str, Expr)> {
+    let srcs: Vec<&Source> = q.from.iter().chain(q.joins.iter().map(|j| &j.src)).collect();
+    let plain = |s: &&Source| s.sub.is_none() && s.srf.is_none() && s.rec.is_none() && !s.working && s.at.is_none();
+    let p = srcs.iter().find(|s| plain(s) && s.table == name)?;
+    let is_ns = |t: &str| t.trim_start_matches("pg_catalog.") == "pg_namespace";
+    let mut conds: Vec<&Expr> = q.filter.iter().collect();
+    if q.joins.iter().all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Cross)) {
+        conds.extend(q.joins.iter().filter_map(|j| j.on.as_ref()));
+    }
+    let mut eqs: Vec<(&Expr, &Expr)> = vec![];
+    while let Some(c) = conds.pop() {
+        match c {
+            Expr::Bin(a, Op::And, b) => conds.extend([&**a, &**b]),
+            Expr::Bin(a, Op::Eq, b) => eqs.extend([(&**a, &**b), (&**b, &**a)]),
+            _ => {}
+        }
+    }
+    // a constant or a parameter (cast or not): the same for every row
+    fn pinned(e: &Expr) -> bool {
+        match e {
+            Expr::Lit(_) | Expr::Param(_) => true,
+            Expr::Cast(x, _) => pinned(x),
+            _ => false,
+        }
+    }
+    // `alias.column`, or the column alone when only one source could have it
+    let col = |e: &Expr, alias: &str, c: &str, alone: bool| match e {
+        Expr::Col(Some(t), x) => t == alias && x == c,
+        Expr::Col(None, x) => alone && x == c,
+        _ => false,
+    };
+    let pronamespace = |e: &Expr| col(e, &p.alias, "pronamespace", true);
+    if let Some((_, v)) = eqs.iter().find(|(a, v)| pronamespace(a) && pinned(v)) {
+        return Some(("pronamespace", (*v).clone()));
+    }
+    for n in srcs.iter().filter(|s| plain(s) && is_ns(&s.table) && !s.alias.eq_ignore_ascii_case(&p.alias)) {
+        let joined = eqs.iter().any(|(a, b)| col(a, &n.alias, "oid", false) && pronamespace(b));
+        let named = eqs.iter().find(|(a, v)| col(a, &n.alias, "nspname", false) && pinned(v));
+        if let (true, Some((_, v))) = (joined, named) {
+            return Some(("nspname", (*v).clone()));
+        }
+    }
+    None
 }
 
 /// The names among `names` that are sequences (made by CREATE SEQUENCE, or a serial column's `t_col_seq`),
@@ -59219,7 +59444,8 @@ impl Exec<'_> {
         let want = limit.saturating_add(offset);
         // (the plan's table: its schema read and its WHERE bound once for every run of a prepared query)
         let [t] = tables else { return Ok(None) };
-        if !t.schema || t.indexes.is_empty() || t.mem.is_some() || t.past.is_some() || p.cols.len() != t.cols.len() {
+        // (no index of its own is needed: the primary key keeps its rows in order, see `key_order`)
+        if !t.schema || t.mem.is_some() || t.past.is_some() || p.cols.len() != t.cols.len() {
             return Ok(None);
         }
         // the ORDER BY columns, all one direction, and not output names standing for something else
@@ -59233,6 +59459,7 @@ impl Exec<'_> {
         let mut ord = vec![];
         // (and the order each sorts in: its column's collation, or COLLATE's; an index part keeps one)
         let mut sorts = vec![];
+        let mut colls = vec![]; // (the collation itself: by bytes or not, for the primary key's order)
         for (e, d) in &s.order {
             let (e, explicit) = match e {
                 Expr::Func(Func::Collate(c), args) => (&args[0], Some(*c)),
@@ -59248,7 +59475,8 @@ impl Exec<'_> {
                 break;
             }
             // an enum sorts by its labels' places, which an index doesn't keep; nor does it keep money, time with
-            // time zone, ltree or a range in their order (it has them by their text)
+            // time zone, ltree or a range in their order (it has them by their text), nor a regconfig or regdictionary
+            // (an entry made before #478 holds an old oid: see `same_order`)
             let unkept = |t: Type| {
                 matches!(
                     t,
@@ -59259,14 +59487,14 @@ impl Exec<'_> {
                         | Type::PgLsn
                         | Type::Range(_)
                         | Type::Multirange(_)
+                        | Type::Reg(Reg::Config | Reg::Dictionary)
                 )
             };
             let Some(c) = t.cols.iter().find(|c| c.name == *n && !unkept(c.ty)) else { break };
             ord.push(c.id);
-            sorts.push(match collation::collatable(c.ty) {
-                true => explicit.unwrap_or(c.coll).locale(),
-                false => None,
-            });
+            let coll = collation::collatable(c.ty).then(|| explicit.unwrap_or(c.coll));
+            sorts.push(coll.and_then(|c| c.locale()));
+            colls.push(coll);
         }
         if ord.is_empty() {
             return Ok(None);
@@ -59296,18 +59524,58 @@ impl Exec<'_> {
                 (0..=pinned).rev().map(|k| (k, kept(k))).find(|(_, m)| *m > 0).map(|(k, m)| (ix, k, m))
             })
             .max_by_key(|(_, k, m)| (*k, *m));
-        let Some((ix, k, m)) = pick else { return Ok(None) };
-        // keys past those the index keeps: read on while rows tie with the last one on these
+        // or the primary key, which keeps the rows themselves in order: taken when it pins and keeps as many columns
+        // as the best index (no lookup of each row through an index entry)
+        let by_key = self.key_order(t, &ord, &colls, &bounds);
+        let via = match (pick, by_key) {
+            (Some((_, ik, im)), Some((k, m, prefix, after, upto))) if (k, m) >= (ik, im) => Via::Key { m, prefix, after, upto },
+            (Some((ix, k, m)), _) => {
+                let eq: Vec<Value> =
+                    ix.cols[..k].iter().filter_map(|c| position(t, *c)).map(|i| bounds[&i].eq.clone().unwrap()).collect();
+                let first = position(t, ord[0]).and_then(|i| bounds.get(&i)).filter(|b| b.ranges_in(ix.coll(k)));
+                let lo = first.and_then(|b| b.lo.as_ref()).map(|(x, inc)| (x, *inc));
+                let hi = first.and_then(|b| b.hi.as_ref()).map(|(x, inc)| (x, *inc));
+                let Some(span) = btree::span(t, ix, &eq, lo, hi) else { return Ok(None) };
+                Via::Index { ix, m, span }
+            }
+            (None, Some((_, m, prefix, after, upto))) => Via::Key { m, prefix, after, upto },
+            (None, None) => return Ok(None),
+        };
+        let m = match &via {
+            Via::Key { m, .. } | Via::Index { m, .. } => *m,
+        };
+        // keys past those the index (or key) keeps: read on while rows tie with the last one on these
         let ties: Vec<usize> =
             if m < s.order.len() { ord[..m].iter().filter_map(|c| position(t, *c)).collect() } else { vec![] };
-        let eq: Vec<Value> =
-            ix.cols[..k].iter().filter_map(|c| position(t, *c)).map(|i| bounds[&i].eq.clone().unwrap()).collect();
-        let first = position(t, ord[0]).and_then(|i| bounds.get(&i)).filter(|b| b.ranges_in(ix.coll(k)));
-        let lo = first.and_then(|b| b.lo.as_ref()).map(|(x, inc)| (x, *inc));
-        let hi = first.and_then(|b| b.hi.as_ref()).map(|(x, inc)| (x, *inc));
-        let Some(span) = btree::span(t, ix, &eq, lo, hi) else { return Ok(None) };
-        let (after, upto) = (span.after.as_deref(), span.upto.as_deref());
-        let how = || format!("Index Scan{} using {}", if desc { " Backward" } else { "" }, ix.name);
+        let how = || match &via {
+            Via::Index { ix, .. } => format!("Index Scan{} using {}", if desc { " Backward" } else { "" }, ix.name),
+            Via::Key { .. } => format!("Index Scan{} using {}", if desc { " Backward" } else { "" }, t.pkey_name()),
+        };
+        // the rows in order, each handed to `f` with its key (`id`) until it returns false: through the index's
+        // entries (each row looked up), or the rows themselves under the key's prefix
+        let walk = |f: &mut dyn FnMut(&str, &Val) -> Result<bool>| -> Result<()> {
+            match &via {
+                Via::Index { span, .. } => {
+                    let (after, upto) = (span.after.as_deref(), span.upto.as_deref());
+                    let mut each = |_: &str, id: &Val| -> Result<bool> {
+                        match v.get(&row_key(&t.name, id))? {
+                            Some(raw) => f(id, &raw),
+                            None => Ok(true),
+                        }
+                    };
+                    if desc { v.each_rev(&span.prefix, after, upto, &mut each) } else { v.each(&span.prefix, after, upto, &mut each) }
+                }
+                Via::Key { prefix, after, upto, .. } => {
+                    let n = t.name.len() + 1; // (`<table>/`, then the key)
+                    let mut each = |k: &str, raw: &Val| f(&k[n..], raw);
+                    if desc {
+                        v.each_rev(prefix, after.as_deref(), upto.as_deref(), &mut each)
+                    } else {
+                        v.each(prefix, after.as_deref(), upto.as_deref(), &mut each)
+                    }
+                }
+            }
+        };
         // the columns the query reads: the rest of each row is left undecoded
         let mut used = vec![false; p.cols.len()];
         p.mark(&mut used);
@@ -59323,9 +59591,8 @@ impl Exec<'_> {
             // something runs for them)
             let each_time = offset > 0 && p.proj.iter().any(|(_, e)| runs_each_time(e, &|c| self.call_varies(c)));
             let (mut buf, mut outs, mut passed) = (vec![Value::Null; t.cols.len()], vec![], 0usize);
-            let mut take = |_: &str, id: &Val| -> Result<bool> {
-                let Some(raw) = v.get(&row_key(&t.name, id))? else { return Ok(true) };
-                decode_into(t, id, &raw, Some(&used), &mut buf)?;
+            let mut take = |id: &str, raw: &Val| -> Result<bool> {
+                decode_into(t, id, raw, Some(&used), &mut buf)?;
                 // (WHERE's conditions one by one, as a scan checks them)
                 if !self.all(&conds, &p.cols, &buf)? {
                     return Ok(true);
@@ -59354,11 +59621,7 @@ impl Exec<'_> {
                 Ok(passed < want)
             };
             if want > 0 {
-                if desc {
-                    v.each_rev(&span.prefix, after, upto, &mut take)?;
-                } else {
-                    v.each(&span.prefix, after, upto, &mut take)?;
-                }
+                walk(&mut take)?;
             }
             // (as the rows a read handed on are counted, for the cumulative statistics: see `Parts`)
             if let Some(read) = pgstat::taken(&t.name) {
@@ -59374,11 +59637,10 @@ impl Exec<'_> {
         let mut rows = vec![];
         if want > 0 {
             let mut last: Option<Vec<Value>> = None; // the tie keys of the last row taken
-            let mut take = |_: &str, id: &Val| -> Result<bool> {
+            let mut take = |id: &str, raw: &Val| -> Result<bool> {
                 let k = row_key(&t.name, id);
-                let Some(raw) = v.get(&k)? else { return Ok(true) };
                 let vals =
-                    if bound.is_some() || !ties.is_empty() { decode_raw(t, id, &raw, Some(&used))? } else { vec![] };
+                    if bound.is_some() || !ties.is_empty() { decode_raw(t, id, raw, Some(&used))? } else { vec![] };
                 if rows.len() >= want {
                     // enough rows: only ones tied with the last still count
                     let key: Vec<Value> = ties.iter().map(|i| vals[*i].clone()).collect();
@@ -59395,19 +59657,127 @@ impl Exec<'_> {
                 if !ties.is_empty() {
                     last = Some(ties.iter().map(|i| vals[*i].clone()).collect());
                 }
-                rows.push((k, raw));
+                rows.push((k, raw.clone()));
                 Ok(rows.len() < want || !ties.is_empty())
             };
-            if desc {
-                v.each_rev(&span.prefix, after, upto, &mut take)?;
-            } else {
-                v.each(&span.prefix, after, upto, &mut take)?;
-            }
+            walk(&mut take)?;
         }
         if self.trace.borrow().is_some() {
             self.traced(t, &how(), vec![], Some(rows.len()));
         }
         Ok(Some(Ordered::Rows(rows)))
+    }
+
+    /// The primary key as an index for `ordered`: rows are kept in their key's order (an integer key of a table made
+    /// after 0.1.0 by number, see `key_id`; a key of several columns, or of a date, time, number or address, by
+    /// `btree::enc`, which keeps SQL's order), so ORDER BY the key's columns reads them in that order, as Postgres's
+    /// Index Scan on its primary key does, without an index of its own. `ord` are the ORDER BY columns (ids) in
+    /// order, `colls` the collation each sorts in. Some((pinned, kept, the rows' prefix, after, upto)): the key's
+    /// first `pinned` columns equal values the query pins, then its next `kept` columns are the first ORDER BY keys;
+    /// the read goes over the rows under the prefix, from after `after` up to `upto` (both keys of rows, either
+    /// None). None when the key doesn't keep the rows in the order asked: one text column (whose empty value's key
+    /// sorts out of place), an integer key of an old table (by decimal text), text in a collation that isn't by bytes.
+    #[allow(clippy::type_complexity)]
+    fn key_order(
+        &self,
+        t: &Table,
+        ord: &[u32],
+        colls: &[Option<collation::Coll>],
+        bounds: &HashMap<usize, Bounds>,
+    ) -> Option<(usize, usize, String, Option<String>, Option<String>)> {
+        let base = format!("{}/", t.name);
+        // the key's columns (positions), and whether its rows are in their values' order
+        let (cols, composite): (Vec<usize>, bool) = match (t.key, t.pk.len()) {
+            (Some(k), _) => (vec![k], false),
+            (None, n) if n > 1 => (t.pk.clone(), true),
+            _ => return None,
+        };
+        // a column whose stored form sorts as SQL sorts it, in the collation asked
+        let in_order = |pos: usize, coll: Option<collation::Coll>| -> bool {
+            let ty = t.cols[pos].ty;
+            if composite {
+                // (`key_part`'s forms keep SQL's order; text by its bytes)
+                return match ty {
+                    Type::Text | Type::Name | Type::Letter => coll.is_none_or(|c| c.bytes()),
+                    Type::Enum(_) => false, // by its labels' text, not their places
+                    _ => key_part_type(ty),
+                };
+            }
+            // one column: `key_id`'s composite forms sort as the type does; plain text (and an old table's integers)
+            // don't
+            (ty.whole() && t.ordered)
+                || matches!(
+                    ty,
+                    Type::Date
+                        | Type::Bool
+                        | Type::Timestamp
+                        | Type::TimestampTz
+                        | Type::Time
+                        | Type::Numeric
+                        | Type::Float
+                        | Type::Float4
+                )
+                || net::kind_of(ty).is_some()
+        };
+        let pinned = cols.iter().take_while(|p| bounds.get(p).is_some_and(|b| b.eq.is_some())).count();
+        if pinned == cols.len() {
+            return None; // one row: nothing to order
+        }
+        // the key's columns from `k` on that are the first ORDER BY keys, each in its order
+        let kept = |k: usize| {
+            (k..cols.len())
+                .zip(ord.iter().zip(colls))
+                .take_while(|(p, (id, coll))| t.cols[cols[*p]].id == **id && in_order(cols[*p], **coll))
+                .count()
+        };
+        let (k, m) = (0..=pinned).rev().map(|k| (k, kept(k))).find(|(_, m)| *m > 0)?;
+        // the rows whose key starts with the pinned values
+        let mut prefix = base.clone();
+        if k > 0 {
+            prefix.push(COMPOSITE);
+            for p in &cols[..k] {
+                key_part(&mut prefix, bounds[p].eq.as_ref()?).ok()?;
+            }
+        }
+        // a range on the first ordered column narrows the read, where its bounds have the column's own form (the
+        // rows read are checked against WHERE either way)
+        let first = cols[k];
+        let ty = t.cols[first].ty;
+        let fits = |x: &Value| match x {
+            Value::Int(_) => ty.whole(),
+            Value::Date(_) => ty == Type::Date,
+            Value::Timestamp(_) => ty == Type::Timestamp,
+            Value::TimestampTz(_) => ty == Type::TimestampTz,
+            Value::Time(_) => ty == Type::Time,
+            Value::Numeric(_) => ty == Type::Numeric,
+            Value::Text(_) => composite && matches!(ty, Type::Text | Type::Name | Type::Letter),
+            _ => false,
+        };
+        let at = |x: &Value| -> Option<String> {
+            if composite {
+                let mut s = prefix.clone();
+                if k == 0 {
+                    s.push(COMPOSITE);
+                }
+                key_part(&mut s, x).ok()?;
+                Some(s)
+            } else {
+                Some(row_key(&t.name, &key_id(t.ordered, x).ok()?))
+            }
+        };
+        // (key forms are in byte order: a range compared in an ICU collation isn't one of them)
+        let b = bounds.get(&first).filter(|b| b.ranges_in(collation::Coll::DEFAULT));
+        let after = b.and_then(|b| b.lo.as_ref()).filter(|(x, _)| fits(x)).and_then(|(x, inc)| {
+            let key = at(x)?;
+            if *inc { just_before(&key, t.name.len() + 1) } else { Some(key) }
+        });
+        // (later key columns follow the range column's form in a key, each starting with a letter: one past them all)
+        let upto = b
+            .and_then(|b| b.hi.as_ref())
+            .filter(|(x, _)| fits(x))
+            .and_then(|(x, _)| at(x))
+            .map(|key| if composite && k + 1 < cols.len() { format!("{key}\u{10ffff}") } else { key });
+        Some((k, m, prefix, after, upto))
     }
 
     /// Records how `t`'s rows were reached, under EXPLAIN. The last decision for a table stands
@@ -78561,6 +78931,167 @@ mod tests {
         super::run(&db, crate::MAIN, "insert into t values (5, 1)", &[]).unwrap();
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A regconfig and a regdictionary kept before #478 gave the snowball configurations and dictionaries their own
+    /// oids (english 13639, english_stem 13638, in the row and in an index on the column) read as the objects' oids
+    /// now: shown, compared, ordered and found by value as one written since, the index on the column or not.
+    #[test]
+    fn a_text_search_oid_kept_before_478_reads_as_its_own() {
+        let db = crate::Db::new();
+        let q = |sql: &str| -> Vec<String> {
+            let out = super::run(&db, crate::MAIN, sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let rows = &out.last().unwrap().rows;
+            rows.iter().map(|r| r.iter().map(Value::to_text).collect::<Vec<_>>().join("|")).collect()
+        };
+        q("create table tso_old (id int primary key, c regconfig, d regdictionary)");
+        q("create index tso_old_c on tso_old (c)");
+        q("insert into tso_old values (1, 'english', 'english_stem'), (2, 'simple', 'simple')");
+        // the row and its index entry as they were written before #478
+        let hex = |o: u64| format!("{:016x}", o ^ (1 << 63));
+        let view = db.view_tx(crate::MAIN).unwrap();
+        let mut old: Vec<(String, Option<String>)> = vec![];
+        for prefix in ["tso_old/", "_sonos_idx/tso_old/"] {
+            for r in view.prefix(prefix).unwrap() {
+                let (k, raw) = r.unwrap();
+                let (raw, was) = (raw.to_string(), k.replace(&hex(15106), &hex(13639)));
+                let then = raw.replace("15106;", "13639;").replace("15006;", "13638;");
+                if was != k {
+                    old.push((k.clone(), None));
+                }
+                if was != k || then != raw {
+                    old.push((was, Some(then)));
+                }
+            }
+        }
+        assert_eq!(old.len(), 3, "the row, and the index entry moved: {old:?}");
+        let rows: Vec<(&str, Option<&str>)> = old.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+        db.write(crate::MAIN, &rows).unwrap();
+        assert_eq!(
+            q("select c, d, c::oid, d::oid from tso_old order by id"),
+            ["english|english_stem|15106|15006", "simple|simple|3748|3765"]
+        );
+        assert_eq!(q("select id from tso_old where c = 'english'::regconfig"), ["1"]);
+        assert_eq!(q("select id from tso_old where c = 'english' and d = 'english_stem'::regdictionary"), ["1"]);
+        assert_eq!(q("select id from tso_old where c in ('english', 'simple') order by id"), ["1", "2"]);
+        assert_eq!(q("select c from tso_old order by c"), ["simple", "english"]);
+        assert_eq!(
+            q("select count(*) from tso_old a join tso_old b on a.c = 'english'::regconfig and b.c = a.c"),
+            ["1"]
+        );
+        // the old oids, typed, are the objects' own too
+        assert_eq!(
+            q("select 13639::regconfig = 'english'::regconfig, 13639::regconfig::oid, '13638'::regdictionary::oid"),
+            ["true|15106|15006"]
+        );
+        // a row written again keeps being found by its configuration
+        q("update tso_old set d = 'simple' where id = 1");
+        assert_eq!(q("select id, d from tso_old where c = 'english'"), ["1|simple"]);
+        q("insert into tso_old values (3, 'english', 'english_stem')");
+        assert_eq!(q("select id from tso_old where c = 'english' order by id"), ["1", "3"]);
+    }
+
+    /// The keys a row written before #478 made from a regconfig value (english was 13639 then, 15106 now) still hold the
+    /// old oid: its unique, reference and index entries. Nothing rewrites
+    /// them, so each is looked up and taken away in that form too: a duplicate of such a unique value is refused, a child finds its parent, a parent's DELETE finds its children, and when the rows go, so do their keys.
+    #[test]
+    fn keys_made_from_a_text_search_oid_before_478_are_found() {
+        let db = crate::Db::new();
+        let q = |sql: &str| -> Vec<String> {
+            let out = super::run(&db, crate::MAIN, sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let rows = &out.last().unwrap().rows;
+            rows.iter().map(|r| r.iter().map(Value::to_text).collect::<Vec<_>>().join("|")).collect()
+        };
+        let code = |sql: &str| super::run(&db, crate::MAIN, sql, &[]).map(|_| ()).unwrap_err().code;
+        q("create table tsk_p (id int primary key, c regconfig unique, n int)");
+        q("create table tsk_c (id int primary key, c regconfig references tsk_p (c), u regconfig unique)");
+        q("create index tsk_c_c on tsk_c (c, id)");
+        q("insert into tsk_p values (1, 'english', 1), (2, 'simple', 2)");
+        q("insert into tsk_c values (1, 'english', 'english'), (2, 'simple', 'simple')");
+        // every row and key as written before #478
+        let hex = |o: u64| format!("{:016x}", o ^ (1 << 63));
+        let then = |s: &str| s.replace(&hex(15106), &hex(13639)).replace("15106", "13639");
+        let view = db.view_tx(crate::MAIN).unwrap();
+        let mut old: Vec<(String, Option<String>)> = vec![];
+        let mut planted = std::collections::BTreeSet::new();
+        for prefix in ["tsk_p/", "tsk_c/", "_sonos_idx/tsk_c", "_sonos_uniq/tsk_", "_sonos_ref/tsk_c"] {
+            for r in view.prefix(prefix).unwrap() {
+                let (k, raw) = r.unwrap();
+                let (was, raw) = (then(&k), raw.to_string());
+                if was != k {
+                    old.push((k.clone(), None));
+                    planted.insert(prefix);
+                }
+                if was != k || then(&raw) != raw {
+                    old.push((was, Some(then(&raw))));
+                    planted.insert(prefix);
+                }
+            }
+        }
+        assert_eq!(planted.len(), 5, "each kind of key holds the old oid: {old:?}");
+        let rows: Vec<(&str, Option<&str>)> = old.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+        db.write(crate::MAIN, &rows).unwrap();
+        let olds = |prefix: &str| -> usize {
+            let view = db.view_tx(crate::MAIN).unwrap();
+            let had = |k: &str| k.contains(&hex(13639)) || k.contains("13639");
+            view.prefix(prefix).unwrap().filter(|r| had(&r.as_ref().unwrap().0)).count()
+        };
+        assert_eq!(q("select c, n from tsk_p order by n"), ["english|1", "simple|2"]);
+        assert_eq!(q("select n from tsk_p where c = 'english'"), ["1"]);
+        // the old oid written as digits, uncast or cast, is english's too
+        assert_eq!(q("select n from tsk_p where c = '13639'"), ["1"]);
+        assert_eq!(q("select 13639::regconfig = '13639', '13639'::regconfig::oid"), ["true|15106"]);
+        // the unique values are taken
+        assert_eq!(code("insert into tsk_p values (3, 'english', 3)"), "23505");
+        assert_eq!(code("insert into tsk_c values (3, 'simple', 'english')"), "23505");
+        q("insert into tsk_p values (3, 'english', 3) on conflict (c) do update set n = 4");
+        assert_eq!(q("select c, n from tsk_p order by n"), ["simple|2", "english|4"]);
+        // a child finds its parent
+        q("insert into tsk_c values (3, 'english', null)");
+        assert_eq!(
+            q("select tsk_c.id, tsk_p.n from tsk_c join tsk_p on tsk_p.c = tsk_c.c order by 1"),
+            ["1|4", "2|2", "3|4"]
+        );
+        assert_eq!(q("select id from tsk_c where c = 'english' order by id"), ["1", "3"]);
+        // the parent's DELETE finds its children, and so does a change of the value they reference
+        assert_eq!(code("update tsk_p set c = 'french' where n = 4"), "23503");
+        assert_eq!(code("delete from tsk_p where c = 'english'"), "23503");
+        q("update tsk_p set n = 5 where c = 'english'");
+        assert_eq!(q("select count(*), sum(n) from tsk_p"), ["2|7"]);
+        // a unique value let go of is free
+        q("update tsk_c set u = null where id = 1");
+        q("insert into tsk_c values (4, 'simple', 'english')");
+        // and once the children go, with their keys, the parent may
+        q("delete from tsk_c where c = 'english'");
+        assert_eq!(olds("_sonos_ref/tsk_c"), 0);
+        assert_eq!(olds("_sonos_idx/tsk_c"), 0);
+        assert_eq!(olds("_sonos_uniq/tsk_c"), 0);
+        q("delete from tsk_p where c = 'english'");
+        assert_eq!(q("select c from tsk_p"), ["simple"]);
+        assert_eq!(code("insert into tsk_c values (5, 'english', null)"), "23503");
+        assert_eq!(q("select id, c, u from tsk_c order by id"), ["2|simple|simple", "4|simple|english"]);
+        // a unique of many such columns: its old entry is found whatever the number of forms tried
+        let cols: Vec<String> = (0..8).map(|i| format!("c{i} regconfig")).collect();
+        q(&format!("create table tsk_m (id int primary key, {}, unique (c0, c1, c2, c3, c4, c5, c6, c7))", cols.join(", ")));
+        q("insert into tsk_m values (1, 'english', 'english', 'english', 'english', 'english', 'english', 'english', 'english')");
+        let view = db.view_tx(crate::MAIN).unwrap();
+        let mut old: Vec<(String, Option<String>)> = vec![];
+        for prefix in ["tsk_m/", "_sonos_uniq/tsk_m/"] {
+            for r in view.prefix(prefix).unwrap() {
+                let (k, raw) = r.unwrap();
+                let (was, raw) = (then(&k), raw.to_string());
+                if was != k {
+                    old.push((k.clone(), None));
+                }
+                old.push((was, Some(then(&raw))));
+            }
+        }
+        let rows: Vec<(&str, Option<&str>)> = old.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+        db.write(crate::MAIN, &rows).unwrap();
+        assert_eq!(
+            code("insert into tsk_m values (2, 'english', 'english', 'english', 'english', 'english', 'english', 'english', 'english')"),
+            "23505"
+        );
     }
 }
 

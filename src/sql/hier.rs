@@ -3357,9 +3357,11 @@ fn detach_refs_hold(v: &View, parent: &Table, kid: &Table) -> Result<()> {
                     if key.contains(&Value::Null) {
                         return Ok(true);
                     }
-                    if v.prefix(&ref_prefix(child, fk, &key))?.next().is_some() {
-                        found = Some(key);
-                        return Ok(false);
+                    for prefix in ref_prefixes(child, fk, &key) {
+                        if v.prefix(&prefix)?.next().is_some() {
+                            found = Some(key);
+                            return Ok(false);
+                        }
                     }
                     Ok(true)
                 })?;
