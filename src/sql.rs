@@ -4257,10 +4257,9 @@ fn undone_notices(u: &crate::Undone) {
 }
 
 /// An effect as SHOW OUTBOX and CLAIM OUTBOX show it.
-fn outbox_row(e: crate::Effect, landed: &HashMap<String, crate::outbox::Landed>) -> Vec<Value> {
+fn outbox_row(e: crate::Effect) -> Vec<Value> {
     let text = |s: String| if s.is_empty() { Value::Null } else { Value::Text(s) };
-    let from = landed.get(&e.id);
-    let (merged_from, approved) = (from.map(|l| l.world.clone()), from.map(|l| l.approved.clone()));
+    let (merged_from, approved) = e.landed.map(|l| (l.world, l.approved)).unzip();
     vec![
         Value::Text(e.id),
         Value::Text(e.channel),
@@ -11269,12 +11268,17 @@ struct Parser {
 /// How deep a statement may nest: a level per parenthesis, NOT, sign, cast and operator in a
 /// chain (`a + b + c` is a tree as deep as it's long), SUBQUERY per subquery or statement.
 /// Past it the statement is refused, as Postgres's max_stack_depth does, before reading it or
-/// anything that walks the tree (evaluating, dropping it) runs out of a thread's stack: a level
-/// takes up to 2 KB of it to evaluate (release build), so 400 leave room in 2 MB. Reading may
+/// anything that walks the tree (evaluating, dropping it) runs out of a thread's stack: 400 fit
+/// in a connection's (see STACK) whatever a level takes (2 to 6 KB to evaluate, release build), and
+/// on a smaller one evaluating stops before it runs out (see `functions::stack_spent`). Reading may
 /// also use at most MAX_STACK bytes of stack (a parenthesis takes kilobytes).
 const MAX_DEPTH: usize = 400;
 const SUBQUERY: usize = 10;
 const MAX_STACK: usize = 1 << 20;
+
+/// The stack of a thread that runs statements (a connection's, a parallel scan's helper): deep SQL recurses, and
+/// address space is cheap.
+pub const STACK: usize = 16 << 20;
 
 /// About where the stack is now.
 #[inline(never)]
@@ -31993,9 +31997,9 @@ fn helper(mut job: Job, pooled: bool) -> bool {
             Err(e) => job = e.0,
         }
     }
-    // as big a stack as a connection's (the server's 16 MB): helpers evaluate the statement's
-    // expressions too, as deep as MAX_DEPTH lets them nest
-    let b = std::thread::Builder::new().stack_size(16 << 20);
+    // as big a stack as a connection's: helpers evaluate the statement's expressions too, as deep as MAX_DEPTH
+    // lets them nest
+    let b = std::thread::Builder::new().stack_size(STACK);
     if !pooled {
         return b.spawn(job).is_ok();
     }
@@ -34859,6 +34863,33 @@ fn edits(a: &str, b: &str) -> usize {
 }
 
 #[cfg(test)]
+mod small_stack_tests {
+    use super::*;
+
+    /// `n` levels of `wrap` around 1, evaluated on a thread with `stack` bytes of stack.
+    fn on(stack: usize, n: usize, wrap: fn(Expr) -> Expr) -> std::result::Result<Value, &'static str> {
+        let run = move || {
+            let e = (0..n).fold(Expr::Lit(Value::Int(1)), |e, _| wrap(e));
+            eval(&e, &Env { cols: &[], row: &[], params: &[], aggs: &[], sub: None }).map_err(|e| e.code)
+        };
+        std::thread::Builder::new().stack_size(stack).spawn(run).unwrap().join().unwrap()
+    }
+
+    #[test]
+    fn an_expression_too_deep_for_the_stack_left_is_refused_not_a_crash() {
+        let neg: fn(Expr) -> Expr = |e| Expr::Neg(Box::new(e));
+        let cast: fn(Expr) -> Expr = |e| Expr::Cast(Box::new(e), Type::Int);
+        let call: fn(Expr) -> Expr = |e| Expr::Func(Func::Abs, vec![e]);
+        for wrap in [neg, cast, call] {
+            // (deeper than 1 MB holds at 600 bytes a level)
+            assert_eq!(on(1 << 20, 2000, wrap), Err("54001"));
+            // as deep as the parser lets an expression nest, on a connection's stack
+            assert_eq!(on(STACK, MAX_DEPTH, wrap), Ok(Value::Int(1)));
+        }
+    }
+}
+
+#[cfg(test)]
 mod did_you_mean_tests {
     #[test]
     fn close_names_are_suggested_and_far_ones_are_not() {
@@ -34928,8 +34959,19 @@ fn ev<'a>(e: &'a Expr, env: &Env<'a>) -> Result<Cow<'a, Value>> {
             like_pattern(&p)?;
             Cow::Owned(Bool(like(&text(&x, *ci), &p) != *neg))
         }
+        Expr::Cast(a, t) if !matches!(t, Type::Enum(_)) => Cow::Owned(eval_cast(a, *t, env)?),
         e => Cow::Owned(eval_node(e, env)?),
     })
+}
+
+/// A cast to a type that isn't named by the user's schema: apart from `eval_node`, whose frame takes kilobytes of
+/// stack at every level of nested casts.
+#[inline(never)]
+fn eval_cast(a: &Expr, t: Type, env: &Env) -> Result<Value> {
+    if functions::stack_spent() {
+        return too_deep();
+    }
+    coerce(eval(a, env)?, t)
 }
 
 /// The elements of an IN list `rest` that change something (a VOLATILE function, a sequence) run though the list
@@ -35211,6 +35253,9 @@ fn compare_op(op: Op, a: &Value, b: &Value) -> Result<Value> {
 
 fn eval_node(e: &Expr, env: &Env) -> Result<Value> {
     use Value::*;
+    if functions::stack_spent() {
+        return too_deep();
+    }
     Ok(match e {
         Expr::Default => return err(SYNTAX, "DEFAULT is only allowed in an INSERT's VALUES"),
         Expr::Window(_) | Expr::WinRef(..) => {
@@ -47345,8 +47390,7 @@ impl Statement {
             }
             Stmt::ShowOutbox => {
                 let _ = db.announce_ambiguous(); // one whose lease ran out is said on its channel now
-                let landed = db.landed_effects();
-                let rows: Vec<Vec<Value>> = db.outbox(branch)?.into_iter().map(|e| outbox_row(e, &landed)).collect();
+                let rows: Vec<Vec<Value>> = db.outbox(branch)?.into_iter().map(outbox_row).collect();
                 Ok(Output {
                     tag: format!("SELECT {}", rows.len()),
                     columns: self.columns(db, branch, &[])?,
@@ -47403,8 +47447,12 @@ impl Statement {
                             Value::TimestampTz(l.at as i64 * 1000),
                             text(l.by),
                             Value::Text(l.approved),
-                            // gone from the outbox: a worker acknowledged it
-                            Value::Text(now.as_ref().map_or("done", |e| e.state).into()),
+                            // gone from the outbox: taken back unsent by UNDO MERGE, or a worker acknowledged it
+                            Value::Text(
+                                now.as_ref()
+                                    .map_or(if l.cancelled.is_some() { "cancelled" } else { "done" }, |e| e.state)
+                                    .into(),
+                            ),
                             now.as_ref().map_or(Value::Null, |e| Value::Int(e.attempts as i64)),
                             now.map_or(Value::Null, |e| text(e.worker)),
                         ]
@@ -47417,12 +47465,8 @@ impl Statement {
             Stmt::RetryOutbox(ids) => Ok(Output::tag(format!("RETRY {}", db.retry_outbox(ids)?))),
             Stmt::ClaimOutbox { channels, limit, lease, idempotent } => {
                 let _ = db.announce_ambiguous();
-                let landed = db.landed_effects();
-                let rows: Vec<Vec<Value>> = db
-                    .claim_outbox(channels, *limit, *lease, *idempotent)?
-                    .into_iter()
-                    .map(|e| outbox_row(e, &landed))
-                    .collect();
+                let rows: Vec<Vec<Value>> =
+                    db.claim_outbox(channels, *limit, *lease, *idempotent)?.into_iter().map(outbox_row).collect();
                 Ok(Output {
                     typmods: vec![],
                     tag: format!("SELECT {}", rows.len()),
@@ -72762,6 +72806,11 @@ impl<'a> Binder<'a> {
     }
 
     fn go(&mut self, e: &Expr, in_agg: bool) -> Result<Expr> {
+        // binding takes about 20 frames a level of nested casts: on a small stack (2 MB on ARM Linux), 190 of them
+        // ran out of it here, before the evaluator's own check
+        if functions::stack_spent() {
+            return too_deep();
+        }
         // a time's precision past 6 digits, `current_time(7)`, `::timestamp(9)`: 6, with Postgres's warning
         if let Expr::Func(Func::Scalar(funcs::Scalar::TimePrec), a) = e
             && let [x, Expr::Lit(Value::Int(p))] = &a[..]

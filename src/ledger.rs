@@ -59,7 +59,8 @@ pub(crate) fn hash(prev: &str, entry: &Map<String, Json>, key: Option<&[u8; 32]>
 
 /// What a merge's ledger row says beyond its rows: who merged, under what, and why it went through.
 pub(crate) struct Context {
-    pub(crate) actor: String,
+    /// the agent that merged (empty: a person, the database's own user); none: not known (see `crate::Decided`)
+    pub(crate) actor: Option<String>,
     /// the merge policy that judged it (the acting agent's, or the one that held it for review), and the blake3 of
     /// its row as main had it then
     pub(crate) policy: Option<(String, Option<String>)>,
@@ -197,7 +198,7 @@ pub(crate) fn rows(
     let mut out = vec![(key(seq), Some(Json::Object(e).to_string()))];
     if let Some((id, request)) = &ctx.operation {
         let row = json!({ "operation": id, "request": request, "merge_id": merge_id, "seq": seq, "rows": applied });
-        out.push((op_key(&ctx.actor, id), Some(row.to_string())));
+        out.push((op_key(ctx.actor.as_deref().unwrap_or_default(), id), Some(row.to_string())));
     }
     (out, (seq, h))
 }

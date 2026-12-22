@@ -279,7 +279,7 @@ fn start(db: &Arc<Db>, a: &Value) -> Result<Value, Fail> {
         });
         *job.end.lock().unwrap_or_else(|p| p.into_inner()) = Some(End { at: now_ms(), result });
     };
-    if let Err(e) = std::thread::Builder::new().name("studio-import".into()).spawn(run) {
+    if let Err(e) = std::thread::Builder::new().name("studio-import".into()).stack_size(crate::http::STACK).spawn(run) {
         JOBS.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         return Err(Fail(500, json!(format!("couldn't start the import: {e}"))));
     }

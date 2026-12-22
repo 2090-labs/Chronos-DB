@@ -597,7 +597,8 @@ thread_local! {
 
 /// A write-back's pending record: what recovery needs should the commit's outcome be lost. `scope` says what the
 /// merge covered (the world's version it merged at, its keys if partial, and where into), so recovery makes that
-/// merge and no other: not the rest of a partial merge, nor writes to the world since (see `resolve`).
+/// merge and no other: not the rest of a partial merge, nor writes to the world since (see `resolve`); and who made it
+/// and let it through (`who`: see `crate::Decided`).
 pub(crate) fn pending_record(merge_id: &str, world: &str, world_id: &str, rows: Json, others: Json) -> Json {
     json!({"merge": merge_id, "world": world, "world_id": world_id, "rows": rows, "others": others,
         "scope": SCOPE.with_borrow(|s| s.clone())})
@@ -3877,6 +3878,8 @@ pub fn resolve(core: &Core) -> std::result::Result<Option<String>, String> {
         let recorded = o.expected.is_some();
         let skip = SKIP.replace(true);
         let merged = {
+            // who made it and who let it through, as its record says, not whoever recovers it
+            let _decided = crate::Deciding::enter(crate::Decided::of(&s["who"]));
             let _as = recorded.then(|| crate::disk::acting_as(""));
             // a record with no taint (0.6.1's): its rows tainted, the side that can't let an outsider's text through
             let taint = s["taint"].as_u64().map_or(crate::TAINT_WRITTEN, |t| t as u8);

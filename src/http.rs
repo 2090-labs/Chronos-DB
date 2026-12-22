@@ -23,8 +23,8 @@ static REQUEST: LazyLock<Duration> = LazyLock::new(|| Duration::from_secs(env("C
 pub fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
-/// A connection thread's stack: deep SQL recurses, and address space is cheap.
-pub const STACK: usize = 16 << 20;
+/// A connection thread's stack.
+pub const STACK: usize = chronos::sql::STACK;
 
 pub struct Request {
     pub method: String,

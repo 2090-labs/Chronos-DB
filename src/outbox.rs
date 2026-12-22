@@ -61,6 +61,9 @@ pub struct Effect {
     pub worker: String,
     /// when the last claim's lease runs (or ran) out, ms since 1970; None: never claimed, or retried
     pub lease: Option<u64>,
+    /// the merge that brought it into main; None: not in main yet, or queued there by no merge (a transaction's
+    /// COMMIT on main, `NOTIFY ON MERGE` run on it)
+    pub landed: Option<Landed>,
 }
 
 fn bad(message: impl Into<String>) -> Error {
@@ -112,6 +115,34 @@ pub(crate) fn channel_of(raw: &str) -> Option<String> {
     j["channel"].as_str().map(String::from)
 }
 
+/// The effects of `apply` (a merge's changes) new to main, and how each landed as `from` says (all but its id and
+/// channel): written in its own row too, so that no one sees it in main without it, however soon they claim it, and
+/// whatever stops after the merge (see `Core::landing`).
+fn stamp(apply: &mut [crate::Change], from: &Landed) -> Vec<Landed> {
+    let mut out = vec![];
+    for c in apply.iter_mut().filter(|c| entry(&c.key) && c.before.is_none()) {
+        let Some(mut j) = c.after.as_deref().and_then(|a| serde_json::from_str::<Json>(a).ok()) else { continue };
+        let Some(channel) = j["channel"].as_str().map(String::from) else { continue };
+        j["landed"] = json!({"world": from.world, "world_id": from.world_id, "at": from.at, "by": from.by,
+                             "approved": from.approved});
+        c.after = Some(j.to_string().into());
+        out.push(Landed { id: c.key[OUTBOX.len() + 1..].to_string(), channel, ..from.clone() });
+    }
+    out
+}
+
+/// Who lets a merge the acting agent (or a person) makes through, in words (see `Landed::approved`). `review`: the merge
+/// policy that held the world for review; `policy`: the acting agent's own.
+pub(crate) fn approval(review: Option<&str>, policy: Option<&str>) -> String {
+    let by = disk::actor();
+    match (by.is_empty(), review, policy) {
+        (true, Some(p), _) => format!("approved by a person after review (merge policy {p})"),
+        (true, None, _) => "merged by a person".to_string(),
+        (false, _, Some(p)) => format!("on merge policy {p}'s rules"),
+        (false, _, None) => format!("merged by agent {by}, which keeps to no merge policy"),
+    }
+}
+
 /// The notifications the effects among `landed` (rows a merge brings into main) send there.
 pub(crate) fn notes(landed: &[crate::Change]) -> Vec<(String, String)> {
     landed
@@ -150,6 +181,11 @@ fn effect(id: &str, j: &Json, now: u64) -> Option<Effect> {
         attempts: j["attempts"].as_u64().unwrap_or(0),
         worker: j["worker"].as_str().unwrap_or_default().into(),
         lease: j["until"].as_u64(),
+        landed: j["landed"].is_object().then(|| Landed {
+            id: id.to_string(),
+            channel: j["channel"].as_str().unwrap_or_default().into(),
+            ..Landed::of(&j["landed"])
+        }),
     })
 }
 
@@ -177,6 +213,7 @@ impl Core {
             attempts: 0,
             worker: String::new(),
             lease: None,
+            landed: None,
         };
         let v = json!({ "channel": e.channel, "payload": e.payload, "world": e.world, "at": e.at, "by": e.by });
         // the database's own row: past `batch`, which keeps callers off `_sonos_` keys
@@ -191,10 +228,28 @@ impl Core {
         let prefix = format!("{OUTBOX}/");
         let rows = self.view(b)?.prefix(&prefix)?.collect::<Result<Vec<_>>>()?;
         let now = disk::now_ms();
-        Ok(rows
+        let mut out: Vec<Effect> = rows
             .into_iter()
             .filter_map(|(k, v)| effect(&k[prefix.len()..], &serde_json::from_str(&v).ok()?, now))
-            .collect())
+            .collect();
+        self.origins(&mut out);
+        Ok(out)
+    }
+
+    /// Where those of `effects` whose rows don't say came from, as the ledger has it: they landed before rows said so
+    /// (see `stamp`).
+    fn origins(&self, effects: &mut [Effect]) {
+        let mut unsaid: std::collections::HashMap<String, &mut Effect> =
+            effects.iter_mut().filter(|e| e.landed.is_none()).map(|e| (e.id.clone(), e)).collect();
+        if unsaid.is_empty() {
+            return;
+        }
+        let l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+        for x in &l.landed {
+            if let Some(e) = unsaid.get_mut(&x.id) {
+                e.landed = Some(x.clone());
+            }
+        }
     }
 
     /// Whoever acts may work main's outbox: the database's own users, and agents with 'outbox'
@@ -227,7 +282,7 @@ impl Core {
             return Err(bad("a claim's lease must be longer than 0"));
         }
         let worker = disk::actor();
-        let (_, out) = self.batch_with(MAIN, |v| {
+        let (_, mut out) = self.batch_with(MAIN, |v| {
             let prefix = format!("{OUTBOX}/");
             let now = disk::now_ms();
             let (mut rows, mut out) = (vec![], vec![]);
@@ -251,6 +306,7 @@ impl Core {
             }
             Ok::<_, Error>((rows, out))
         })?;
+        self.origins(&mut out); // (read once they're claimed: what landed meanwhile is in it)
         Ok(out)
     }
 
@@ -260,9 +316,9 @@ impl Core {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        let (_, out) = self.batch_with(MAIN, |v| {
-            let now = disk::now_ms();
-            let (mut rows, mut out) = (vec![], vec![]);
+        let now = disk::now_ms();
+        let (_, (out, landed)) = self.batch_with(MAIN, |v| {
+            let (mut rows, mut out, mut landed) = (vec![], vec![], vec![]);
             for id in ids {
                 let k = format!("{OUTBOX}/{id}");
                 let Some(raw) = v.get(&k)? else { continue };
@@ -270,10 +326,24 @@ impl Core {
                 if state(&j, now) == "delayed" {
                     rows.push((k, None));
                     out.push(id.clone());
+                    landed.extend(effect(id, &j, now).and_then(|e| e.landed));
                 }
             }
-            Ok::<_, Error>((rows, out))
+            Ok::<_, Error>((rows, (out, landed)))
         })?;
+        // where each came from stays in the ledger, said to be taken back, so `merge_effects` doesn't call it done
+        // (a crash before this is written leaves it reading as done). Not `records_effects`: an undo is a way back
+        // (`RECOVERING`), but a live one, and its cancelling is never replayed
+        if !landed.is_empty() && !self.replaying() {
+            let mut l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+            for x in landed {
+                match l.landed.iter_mut().rev().find(|y| y.id == x.id) {
+                    Some(y) => y.cancelled = Some(now),
+                    None => l.landed.push(Landed { cancelled: Some(now), ..x }),
+                }
+            }
+            self.save_ledger(&mut l);
+        }
         Ok(out)
     }
 
@@ -282,17 +352,22 @@ impl Core {
     /// refused. Returns how many left.
     pub fn ack_outbox(&self, ids: &[String]) -> Result<usize> {
         self.may_work_outbox("acknowledge")?;
-        let (_, n) = self.batch_with(MAIN, |v| {
-            let mut gone = vec![];
+        let (_, (n, landed)) = self.batch_with(MAIN, |v| {
+            let (mut gone, mut landed) = (vec![], vec![]);
+            let now = disk::now_ms();
             for id in ids {
                 let k = format!("{OUTBOX}/{id}");
-                if v.get(&k)?.is_some() {
+                if let Some(raw) = v.get(&k)? {
+                    landed.extend(serde_json::from_str::<Json>(&raw).ok().and_then(|j| effect(id, &j, now)?.landed));
                     gone.push((k, None));
                 }
             }
             let n = gone.len();
-            Ok::<_, Error>((gone, n))
+            Ok::<_, Error>((gone, (n, landed)))
         })?;
+        // its row said where it came from, and is gone: the ledger says it from here on, if its merge hasn't written
+        // it there yet, or never could (a crash right after it)
+        self.keep(landed);
         Ok(n)
     }
 
@@ -328,8 +403,10 @@ impl Core {
 
 // ---------------------------------------------------------------- the ledger: where effects came from, and those that never went
 
-/// The file the ledger is kept in, beside the log (as `reads` is): not rows of main, which replaying the log must
-/// rebuild exactly, while who merged or dropped a world isn't in what replay applies.
+/// The file the ledger is kept in, beside the log (as `reads` is), not rows of main: what it says outlives them (an
+/// effect's row goes once it's acknowledged, a discarded one's with its world). While an effect is in main its own row
+/// says where it came from (see `stamp`), written by the merge itself: this file is written after the merge, so a
+/// crash can come between.
 const LEDGER: &str = "outbox.ledger";
 /// The file beside it holding the key discarded payloads are hashed under (32 random bytes, made when first needed):
 /// it never leaves the folder, through SQL, a dump or the journal, so only who holds the database can tell whether a
@@ -351,10 +428,13 @@ pub struct Landed {
     pub world_id: String,
     /// when it landed (ms since 1970)
     pub at: u64,
-    /// who merged it (an agent; empty: the database's own user)
+    /// who merged it (an agent; empty: the database's own user, or not known, as `approved` says)
     pub by: String,
-    /// who let it through, in words: a merge policy's rules, a person after a review, a person, an agent with none
+    /// who let it through, in words: a merge policy's rules, a person after a review, a person, an agent with none, or
+    /// that it isn't known (a merge made again after a crash from an older version's record: see `crate::Decided`)
     pub approved: String,
+    /// when `UNDO MERGE` took it back unsent, while its merge policy's `effects_delay` still held it (ms since 1970)
+    pub cancelled: Option<u64>,
 }
 
 /// An effect discarded with its world, never sent (issue #31): kept so that "the agent went quiet" and "the
@@ -401,19 +481,24 @@ pub(crate) struct Ledger {
 impl Landed {
     fn to_json(&self) -> Json {
         json!({"id": self.id, "channel": self.channel, "world": self.world, "world_id": self.world_id, "at": self.at,
-               "by": self.by, "approved": self.approved})
+               "by": self.by, "approved": self.approved, "cancelled": self.cancelled})
     }
     fn from_json(j: &Json) -> Option<Landed> {
-        let s = |k: &str| j[k].as_str().map(String::from);
-        Some(Landed {
-            id: s("id")?,
-            channel: s("channel")?,
-            world: s("world").unwrap_or_default(),
-            world_id: s("world_id").unwrap_or_default(),
+        Some(Landed { id: j["id"].as_str()?.into(), channel: j["channel"].as_str()?.into(), ..Landed::of(j) })
+    }
+    /// How an effect landed, as `j` says: all but which effect it is (its id and channel).
+    fn of(j: &Json) -> Landed {
+        let s = |k: &str| j[k].as_str().unwrap_or_default().to_string();
+        Landed {
+            id: String::new(),
+            channel: String::new(),
+            world: s("world"),
+            world_id: s("world_id"),
             at: j["at"].as_u64().unwrap_or(0),
-            by: s("by").unwrap_or_default(),
-            approved: s("approved").unwrap_or_default(),
-        })
+            by: s("by"),
+            approved: s("approved"),
+            cancelled: j["cancelled"].as_u64(),
+        }
     }
 }
 
@@ -587,53 +672,42 @@ impl Core {
         !self.replaying() && !crate::RECOVERING.get()
     }
 
-    /// The effects a merge of world `b` (forked from `base`, now `ours`) into main lands, as `apply` (the rows it
-    /// writes there) has them, with who let them through: kept for after the merge (see `keep_landed`), by
-    /// `merge_locked` once it can't fail any more. `policy`: the acting agent's merge policy.
-    pub(crate) fn landing(
-        &self,
-        b: &str,
-        world_id: &str,
-        review: Option<&str>,
-        policy: Option<&str>,
-        apply: &[crate::Change],
-    ) {
+    /// Says, in the rows of the effects a merge of world `b` lands in main (`apply`: the rows it writes there), which
+    /// merge brought them, who made it (`by`) and who let them through (`approved`: see `approval`): part of the
+    /// merge, so whoever claims one, however soon, knows. And keeps it for the ledger, written after the merge (see
+    /// `keep_landed`).
+    pub(crate) fn landing(&self, b: &str, world_id: &str, by: String, approved: String, apply: &mut [crate::Change]) {
         if !self.records_effects() {
             return;
         }
-        let by = disk::actor();
-        let approved = match (by.is_empty(), review, policy) {
-            (true, Some(p), _) => format!("approved by a person after review (merge policy {p})"),
-            (true, None, _) => "merged by a person".to_string(),
-            (false, _, Some(p)) => format!("on merge policy {p}'s rules"),
-            (false, _, None) => format!("merged by agent {by}, which keeps to no merge policy"),
+        let from = Landed {
+            id: String::new(),
+            channel: String::new(),
+            world: b.to_string(),
+            world_id: world_id.to_string(),
+            at: disk::now_ms(),
+            by,
+            approved,
+            cancelled: None,
         };
-        let at = disk::now_ms();
-        let landed: Vec<Landed> = apply
-            .iter()
-            .filter(|c| entry(&c.key) && c.before.is_none())
-            .filter_map(|c| {
-                Some(Landed {
-                    id: c.key[OUTBOX.len() + 1..].to_string(),
-                    channel: channel_of(c.after.as_deref()?)?,
-                    world: b.to_string(),
-                    world_id: world_id.to_string(),
-                    at,
-                    by: by.clone(),
-                    approved: approved.clone(),
-                })
-            })
-            .collect();
-        LANDED.set(landed);
+        LANDED.set(stamp(apply, &from));
     }
 
     /// Keeps what the merge just made landed (see `landing`), now that it's done.
     pub(crate) fn keep_landed(&self) {
-        let landed = LANDED.take();
+        self.keep(LANDED.take());
+    }
+
+    /// Writes `landed` in the ledger, those of them not in it yet.
+    fn keep(&self, mut landed: Vec<Landed>) {
         if landed.is_empty() {
             return;
         }
         let mut l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+        landed.retain(|x| !l.landed.iter().rev().any(|y| y.id == x.id)); // (latest first: most are there already)
+        if landed.is_empty() {
+            return;
+        }
         l.landed.extend(landed);
         self.save_ledger(&mut l);
     }
@@ -753,24 +827,22 @@ impl Core {
         l.discarded.iter().filter(|d| d.at >= since).cloned().collect()
     }
 
-    /// How each effect that landed in main came there (see `Landed`), by its id.
-    pub fn landed_effects(&self) -> std::collections::HashMap<String, Landed> {
-        let l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
-        l.landed.iter().map(|x| (x.id.clone(), x.clone())).collect()
-    }
-
     /// What the merges of world `w` (by name or id) brought into main, and where each effect is now: `queued`,
-    /// `claimed`, `ambiguous`, or `done` once acknowledged (gone from the outbox). Oldest first. What whoever
+    /// `claimed`, `ambiguous`, `delayed`, or gone from the outbox: `done` once acknowledged, `cancelled` when
+    /// `UNDO MERGE` took it back unsent (see `Landed::cancelled`). Oldest first. What whoever
     /// approved the merge looks at to see whether what it sent went out.
     pub fn merge_effects(&self, w: &str) -> Result<Vec<(Landed, Option<Effect>)>> {
         let now: std::collections::HashMap<String, Effect> =
             self.outbox(MAIN)?.into_iter().map(|e| (e.id.clone(), e)).collect();
-        let l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(l.landed
-            .iter()
-            .filter(|x| x.world == w || x.world_id == w)
-            .map(|x| (x.clone(), now.get(&x.id).cloned()))
-            .collect())
+        let of = |x: &&Landed| x.world == w || x.world_id == w;
+        let mut all: std::collections::BTreeMap<(u64, String), Landed> = {
+            let l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+            l.landed.iter().filter(of).map(|x| ((x.at, x.id.clone()), x.clone())).collect()
+        };
+        // and those whose rows alone say so: the merge hasn't written the ledger yet, or a crash came before it did
+        let said = now.values().filter_map(|e| e.landed.as_ref()).filter(of);
+        all.extend(said.map(|x| ((x.at, x.id.clone()), x.clone())));
+        Ok(all.into_values().map(|x| (now.get(&x.id).cloned(), x)).map(|(e, x)| (x, e)).collect())
     }
 
     /// Announces, on `AMBIGUOUS_CHANNEL`, each effect in main that turned ambiguous since it was last looked at (its
@@ -784,10 +856,9 @@ impl Core {
         }
         let notes: Vec<(String, String)> = {
             let mut l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
-            let from: std::collections::HashMap<&str, &Landed> = l.landed.iter().map(|x| (x.id.as_str(), x)).collect();
             let mut out = vec![];
             for e in &ambiguous {
-                let origin = from.get(e.id.as_str());
+                let origin = e.landed.as_ref();
                 out.push((
                     (e.id.clone(), e.attempts),
                     json!({"id": e.id, "channel": e.channel, "attempt": e.attempts, "worker": e.worker,

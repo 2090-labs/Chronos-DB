@@ -211,7 +211,8 @@ pub fn run(db: &Arc<Db>, plan: &Plan, jobs: usize, keep: bool, port: Option<u16>
         plan.runs.iter().map(|_| std::sync::Mutex::new((None, 0))).collect();
     std::thread::scope(|s| {
         for _ in 0..jobs.clamp(1, plan.runs.len()) {
-            s.spawn(|| {
+            // (a connection's stack: a run's SQL nests as deep as a client's)
+            let spawned = std::thread::Builder::new().stack_size(chronos::sql::STACK).spawn_scoped(s, || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(r) = plan.runs.get(i) else { break };
@@ -225,6 +226,7 @@ pub fn run(db: &Arc<Db>, plan: &Plan, jobs: usize, keep: bool, port: Option<u16>
                     *done[i].lock().unwrap() = (error, t.elapsed().as_millis());
                 }
             });
+            spawned.expect("a thread for an eval run");
         }
     });
     for (o, d) in out.iter_mut().zip(&done) {

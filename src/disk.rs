@@ -708,7 +708,9 @@ impl Log {
                 pending: vec![],
                 end: 0,
                 clock: 0,
-                actor: String::new(),
+                // not known: the segment it appends to may end with another's Actor record, which readers would give
+                // the next records to, so the first record says who makes it ('\0' is in no agent's name)
+                actor: "\0".into(),
                 off: len,
                 alloc: len,
             }),

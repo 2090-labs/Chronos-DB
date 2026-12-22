@@ -47,8 +47,11 @@ fn trees_deeper_than_parsed_are_refused_on_a_small_stack() {
         assert_eq!(code(&db, &format!("create table c (b bool check ({}))", between(150))), "54001");
         // near the limit: runs, right
         assert_eq!(one(&db, &format!("select count(*) from s where {}", between(90))), "2");
-        let casts = format!("x{}", "::numeric(10,2)".repeat(190));
+        let casts = format!("x{}", "::numeric(10,2)".repeat(100));
         assert_eq!(one(&db, &format!("select count(*) from s where {casts} > 1")), "2");
+        // 190 fit on the Mac; binding them takes about 11 KB a level on ARM Linux, more than 2 MB: refused there
+        let casts = format!("x{}", "::numeric(10,2)".repeat(190));
+        assert!(matches!(code(&db, &format!("select count(*) from s where {casts} > 1")), "ok" | "54001"));
         let casts = format!("x{}", "::numeric(10,2)".repeat(390));
         assert_eq!(code(&db, &format!("select {casts} from s")), "54001");
     });
@@ -62,8 +65,10 @@ fn parallel_scans_evaluate_deep_conditions_safely() {
         run(&db, MAIN, "create table big (x int, b bool)", &[]).unwrap();
         run(&db, MAIN, "insert into big select g, g % 2 = 0 from generate_series(1, 12000) g", &[]).unwrap();
         assert_eq!(one(&db, &format!("select count(*) from big where {}", between(90))), "6000");
-        let casts = format!("x{}", "::numeric(10,2)".repeat(190));
+        let casts = format!("x{}", "::numeric(10,2)".repeat(100));
         assert_eq!(one(&db, &format!("select count(*) from big where {casts} > 1")), "11999");
+        let casts = format!("x{}", "::numeric(10,2)".repeat(190));
+        assert!(matches!(code(&db, &format!("select count(*) from big where {casts} > 1")), "ok" | "54001"));
         assert_eq!(code(&db, &format!("select * from big where {}", between(390))), "54001");
     });
 }

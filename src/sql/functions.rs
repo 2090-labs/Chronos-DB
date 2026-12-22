@@ -25,14 +25,24 @@ const MAX_DEPTH: usize = 40;
 /// quarter of a small stack. Bounds unknown (other systems, or the query failed): measured from
 /// where this thread first asked, against an assumed 2 MB stack (Rust's default for spawned threads).
 fn stack_low() -> bool {
-    thread_local! {
-        // the stack's lowest address, and how much must be left above it
-        static END: (usize, usize) = {
-            let (end, size) = stack_bounds().unwrap_or_else(|| (stack_at().saturating_sub(2 << 20), 2 << 20));
-            (end, (size / 4).min(4 << 20))
-        };
-    }
-    END.with(|&(end, need)| stack_at().saturating_sub(end) < need)
+    !OWN_STACKS && END.with(|&(end, size)| stack_at().saturating_sub(end) < (size / 4).min(4 << 20))
+}
+
+/// Whether this thread's stack can't hold another level of an expression: less left than evaluating one may take
+/// before the next level asks. The parser bounds how deep an expression nests, but not what each level takes, which
+/// differs by system (a nested cast took 11 KB on ARM Linux, so 190 of them overflowed a 2 MB stack).
+pub(super) fn stack_spent() -> bool {
+    !OWN_STACKS && END.with(|&(end, size)| stack_at().saturating_sub(end) < (size / 16).clamp(64 << 10, 256 << 10))
+}
+
+/// Shuttle (tests/sim.rs) runs tasks on stacks of its own, not on their thread's: one that lies below the thread's
+/// would read as having nothing left, and its statements be refused.
+const OWN_STACKS: bool = cfg!(feature = "shuttle");
+
+thread_local! {
+    /// This thread's stack: its lowest address and its size (see `stack_low`).
+    static END: (usize, usize) =
+        stack_bounds().unwrap_or_else(|| (stack_at().saturating_sub(2 << 20), 2 << 20));
 }
 
 /// This thread's stack: its lowest address and its size.
@@ -59,7 +69,21 @@ fn stack_bounds() -> Option<(usize, usize)> {
         let (mut addr, mut size) = (std::ptr::null_mut(), 0);
         let ok = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
         libc::pthread_attr_destroy(&mut attr);
-        ok.then_some((addr as usize, size))
+        if !ok {
+            return None;
+        }
+        let (end, top) = (addr as usize, (addr as usize).checked_add(size)?);
+        // the first thread's stack grows as it is used, up to the process's limit (`ulimit -s`), and musl gives only
+        // what it has grown to so far: a function that called itself 3 times was refused in the shell and over stdio
+        let mut max: libc::rlimit = std::mem::zeroed();
+        if libc::syscall(libc::SYS_gettid) != libc::c_long::from(libc::getpid())
+            || libc::getrlimit(libc::RLIMIT_STACK, &mut max) != 0
+        {
+            return Some((end, size));
+        }
+        // (no limit, or a huge one: counted as a connection's stack, which is enough)
+        let size = size.max(usize::try_from(max.rlim_cur).unwrap_or(usize::MAX).min(crate::sql::STACK));
+        Some((top.checked_sub(size)?, size))
     }
 }
 

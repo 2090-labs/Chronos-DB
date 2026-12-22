@@ -170,3 +170,200 @@ fn an_effect_turning_ambiguous_is_announced_once() {
     q(&db, MAIN, "show outbox");
     assert!(ops.inbox.take().is_empty(), "said once");
 }
+
+/// A folder of its own for a test, gone when the test ends.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("chronos-outbox-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What a claim said of an effect: the world it was queued in, the one whose merge brought it, and who let it through.
+type Claimed = (String, String, String);
+
+/// Runs `merges` while a worker claims main's outbox without a pause and acknowledges what it gets, until it has had
+/// `n` effects; returns what each claim said.
+fn claimed_during(db: &Db, n: usize, merges: impl FnOnce()) -> Vec<Claimed> {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let (mut seen, mut last) = (vec![], std::time::Instant::now());
+            // (gives up once the merges are done and nothing more comes)
+            while seen.len() < n && !(stop.load(std::sync::atomic::Ordering::SeqCst) && last.elapsed().as_secs() >= 5) {
+                let o = q(db, MAIN, "claim outbox limit 20 idempotent");
+                for r in 0..o.rows.len() {
+                    seen.push((cell(&o, r, "world"), cell(&o, r, "merged_from"), cell(&o, r, "approved")));
+                    q(db, MAIN, &format!("ack outbox '{}'", cell(&o, r, "id")));
+                    last = std::time::Instant::now();
+                }
+            }
+            seen
+        });
+        merges();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        worker.join().unwrap()
+    })
+}
+
+#[test]
+fn an_effect_claimed_as_its_merge_lands_says_which_merge() {
+    let dir = Dir::new("race");
+    let db = Db::open(&dir.0).unwrap();
+    let seen = claimed_during(&db, 60, || {
+        for i in 0..60 {
+            q(&db, MAIN, &format!("create world w{i}"));
+            q(&db, &format!("w{i}"), "notify on merge webhook, 'go'");
+            q(&db, MAIN, &format!("merge world w{i}"));
+        }
+    });
+    assert_eq!(seen.len(), 60);
+    for (world, from, approved) in &seen {
+        assert_eq!((from, approved.as_str()), (world, "merged by a person"), "{seen:?}");
+    }
+    // and what each merge sent lists its effect once, acknowledged before the merge had written it down or not
+    for i in 0..60 {
+        let e = q(&db, MAIN, &format!("show merge w{i} effects"));
+        assert_eq!((e.rows.len(), cell(&e, 0, "state")), (1, "done".into()), "w{i}");
+    }
+}
+
+#[test]
+fn effects_claimed_as_several_worlds_merge_at_once_say_which_merge() {
+    let dir = Dir::new("race-several");
+    let db = Db::open(&dir.0).unwrap();
+    q(&db, MAIN, "create table t (id int primary key)");
+    // several merges at the same time, each world's its own
+    let seen = claimed_during(&db, 60, || {
+        std::thread::scope(|s| {
+            for a in 0..4 {
+                let db = &db;
+                s.spawn(move || {
+                    for i in 0..15 {
+                        q(db, MAIN, &format!("create world w{a}_{i}"));
+                        q(db, &format!("w{a}_{i}"), "notify on merge webhook, 'go'");
+                        q(db, MAIN, &format!("merge world w{a}_{i}"));
+                    }
+                });
+            }
+        })
+    });
+    assert_eq!(seen.len(), 60);
+    for (world, from, approved) in &seen {
+        assert_eq!((from, approved.as_str()), (world, "merged by a person"), "{seen:?}");
+    }
+    // several worlds merged as one (CONSOLIDATE): its one merge brought them all
+    let seen = claimed_during(&db, 30, || {
+        for round in 0..10 {
+            for k in 0..3 {
+                q(&db, MAIN, &format!("create world c{round}_{k}"));
+                q(&db, &format!("c{round}_{k}"), "notify on merge webhook, 'go'");
+            }
+            q(&db, MAIN, "consolidate main");
+        }
+    });
+    assert_eq!(seen.len(), 30);
+    for (world, from, approved) in &seen {
+        assert!(world.starts_with('c') && !from.is_empty(), "{seen:?}");
+        assert_eq!(approved, "merged by a person", "{seen:?}");
+    }
+    // a transaction that queues in main and in a world commits both at once: main's came by no merge, and says none;
+    // the world's says its merge once it has one
+    q(&db, MAIN, "create world both");
+    let mut s = Session::new(MAIN);
+    s.run(
+        &db,
+        "begin; insert into t values (1); notify on merge webhook, 'from main'; switch world both; \
+         insert into t values (2); notify on merge webhook, 'from both'; commit",
+        &[],
+    )
+    .unwrap();
+    let o = q(&db, MAIN, "claim outbox limit 20");
+    assert_eq!((o.rows.len(), cell(&o, 0, "payload")), (1, "from main".into()));
+    assert_eq!(o.rows[0][col(&o, "merged_from")], chronos::sql::Value::Null);
+    let seen = claimed_during(&db, 1, || drop(q(&db, MAIN, "merge world both")));
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1, "both");
+}
+
+#[test]
+fn an_effects_origin_outlives_a_crash_before_the_merge_wrote_it_down() {
+    let dir = Dir::new("crash");
+    let db = Db::open(&dir.0).unwrap();
+    q(&db, MAIN, "create world w");
+    q(&db, "w", "notify on merge webhook, 'go'");
+    q(&db, MAIN, "merge world w");
+    drop(db);
+    // what a process that stopped between the merge and its record leaves: the merge in the log, no record beside it
+    std::fs::remove_file(dir.0.join("outbox.ledger")).unwrap();
+    let db = Db::open(&dir.0).unwrap();
+    let e = q(&db, MAIN, "show merge w effects");
+    assert_eq!((e.rows.len(), cell(&e, 0, "state")), (1, "queued".into()));
+    let o = q(&db, MAIN, "claim outbox");
+    assert_eq!((cell(&o, 0, "merged_from"), cell(&o, 0, "approved")), ("w".into(), "merged by a person".into()));
+    q(&db, MAIN, &format!("ack outbox '{}'", cell(&o, 0, "id")));
+    // the entry is gone, where it came from isn't: after another restart too
+    assert_eq!(cell(&q(&db, MAIN, "show merge w effects"), 0, "state"), "done");
+    drop(db);
+    let db = Db::open(&dir.0).unwrap();
+    assert_eq!(cell(&q(&db, MAIN, "show merge w effects"), 0, "state"), "done");
+}
+
+#[test]
+fn a_delayed_effect_says_its_merge_once_it_can_be_claimed() {
+    let db = Db::new();
+    q(&db, MAIN, "create merge policy later with (effects_delay = '1 second')");
+    q(&db, MAIN, "create agent bot with (can = 'read,fork,write_own,merge_own,write_main', policy = 'later')");
+    let mut bot = agent("bot");
+    bot.run(&db, "create world w; use world w; notify on merge mail, 'hi'; use world main; merge world w", &[])
+        .unwrap();
+    assert_eq!(cell(&q(&db, MAIN, "show outbox"), 0, "state"), "delayed");
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let o = q(&db, MAIN, "claim outbox");
+    assert_eq!(
+        (cell(&o, 0, "merged_from"), cell(&o, 0, "approved")),
+        ("w".into(), "on merge policy later's rules".into())
+    );
+    assert_eq!(q(&db, MAIN, "show merge w effects").rows.len(), 1);
+}
+
+/// An effect `UNDO MERGE` takes back while its merge policy's `effects_delay` still holds it is never sent:
+/// `SHOW MERGE w EFFECTS` says `cancelled`, not `done` as for one a worker acknowledged, and still does after a
+/// reopen (Codex P2 on #536).
+#[test]
+fn a_delayed_effect_taken_back_by_undo_reads_cancelled() {
+    let dir = Dir::new("cancelled");
+    {
+        let db = Db::open(&dir.0).unwrap();
+        q(&db, MAIN, "create merge policy later with (effects_delay = '1 hour')");
+        q(&db, MAIN, "create agent bot with (can = 'read,fork,write_own,merge_own,write_main', policy = 'later')");
+        q(&db, MAIN, "create table t (id int primary key)");
+        let mut bot = agent("bot");
+        bot.run(
+            &db,
+            "create world w; use world w; insert into t values (1); notify on merge mail, 'hi'; use world main; \
+             merge world w",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cell(&q(&db, MAIN, "show merge w effects"), 0, "state"), "delayed");
+        q(&db, MAIN, "undo merge of world w");
+        assert_eq!(q(&db, MAIN, "show outbox").rows.len(), 0, "taken back");
+        let e = q(&db, MAIN, "show merge w effects");
+        assert_eq!(
+            (cell(&e, 0, "state"), cell(&e, 0, "approved")),
+            ("cancelled".into(), "on merge policy later's rules".into())
+        );
+    }
+    let db = Db::open(&dir.0).unwrap();
+    assert_eq!(cell(&q(&db, MAIN, "show merge w effects"), 0, "state"), "cancelled", "after a reopen");
+}

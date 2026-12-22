@@ -1359,3 +1359,51 @@ insert into tickets values (1, 'open', 'ada'), (2, 'open', null), (3, 'open', nu
     assert!(!out.contains("_rehearse_"), "{out}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Deep SQL runs the same in the shell, over stdio MCP and in `eval` as it does on a server. On Linux the released
+/// (musl) program took its first thread's stack for the part used so far, and refused a function that called itself 3
+/// times; `eval`'s threads had 2 MB, which 190 nested casts overflowed on ARM, ending the process.
+#[cfg_attr(debug_assertions, ignore = "measures release-build stack use")]
+#[test]
+fn deep_sql_runs_outside_a_server() {
+    let base = std::env::temp_dir().join(format!("chronos-cli-deep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("db");
+    let make = "create table t (x int); insert into t values (1), (2), (3);
+         create function r(n int) returns int language sql as 'select case when n = 0 then 0 else r(n - 1) + 1 end'";
+    let (ok, out, err) = chronos(&dir, &[make], "");
+    assert!(ok, "{out}{err}");
+    let (ok, out, err) = chronos(&dir, &["select r(30)"], "");
+    assert!(ok && out.contains("30"), "{out}{err}");
+    let deep = format!("select count(*) from t where x{} > 1", "::numeric(10,2)".repeat(190));
+    let (ok, out, err) = chronos(&dir, &[&deep], "");
+    assert!(ok && out.contains('2'), "{out}{err}");
+
+    let call = |id: u32, name: &str, args: serde_json::Value| {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
+            .to_string()
+    };
+    let script = [
+        call(1, "fork", serde_json::json!({"name": "mine"})),
+        call(2, "sql", serde_json::json!({"sql": "select r(30) as deep", "branch": "mine"})),
+    ];
+    let mut c = Command::new(env!("CARGO_BIN_EXE_chronos"))
+        .args(["mcp", dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(script.join("\n").as_bytes()).unwrap();
+    let out = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
+    let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    assert_eq!(last["result"]["isError"], false, "{out}");
+    assert!(last["result"]["content"][0]["text"].as_str().unwrap().contains("30"), "{out}");
+
+    std::fs::write(base.join("deep.sql"), &deep).unwrap();
+    let runs = base.join("runs.json");
+    std::fs::write(&runs, r#"[{"name": "deep", "sql": "deep.sql"}]"#).unwrap();
+    let (ok, out, err) = chronos(&dir, &["eval", runs.to_str().unwrap()], "");
+    assert!(ok, "{out}{err}");
+    std::fs::remove_dir_all(&base).unwrap();
+}

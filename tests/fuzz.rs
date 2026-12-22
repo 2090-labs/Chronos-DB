@@ -310,9 +310,23 @@ fn frames_that_make_no_sense_never_stop_the_server() {
     let served = common::serve(&mut cmd, true);
     let (_server, port) = (Server(served.child, dir), served.pg);
     let answers = |what: &str| {
-        let mut c =
-            postgres::Client::connect(&format!("host=127.0.0.1 port={port} user=fuzz dbname=main"), postgres::NoTls)
-                .unwrap_or_else(|e| panic!("seed {}: no connection {what}: {e}", seed()));
+        // (no local port left to connect from, as below: wait for one)
+        let no_port = |e: &postgres::Error| {
+            let io = std::error::Error::source(e).and_then(|s| s.downcast_ref::<std::io::Error>());
+            io.is_some_and(|s| s.kind() == std::io::ErrorKind::AddrNotAvailable)
+        };
+        let mut tries = 0;
+        let mut c = loop {
+            let to = format!("host=127.0.0.1 port={port} user=fuzz dbname=main");
+            match postgres::Client::connect(&to, postgres::NoTls) {
+                Ok(c) => break c,
+                Err(e) if no_port(&e) && tries < 60 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Err(e) => panic!("seed {}: no connection {what}: {e}", seed()),
+            }
+        };
         let one: i32 = c.query_one("select 1", &[]).unwrap_or_else(|e| panic!("seed {}: {what}: {e}", seed())).get(0);
         assert_eq!(one, 1);
     };

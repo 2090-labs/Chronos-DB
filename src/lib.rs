@@ -2140,17 +2140,25 @@ impl Core {
             None => None,
         };
         let reasons = held.as_ref().and_then(|h| h["reasons"].as_array().cloned()).unwrap_or_default();
-        Ok(ledger::Context {
-            actor: disk::actor(),
-            policy,
-            verdict: if held.is_some() { "approved" } else { "merged" },
-            reasons: reasons.into_iter().filter_map(|r| r.as_str().map(String::from)).collect(),
-            operation: o.operation.clone().map(|id| {
-                let wid = child.info.read().unwrap().id.clone(); // (bound to this world, not its name alone)
-                (id.clone(), ledger::request(b, &wid, o))
-            }),
-            key: self.ledger_key(),
-        })
+        let mut reasons: Vec<String> = reasons.into_iter().filter_map(|r| r.as_str().map(String::from)).collect();
+        let verdict = if held.is_some() { "approved" } else { "merged" };
+        let operation = o.operation.clone().map(|id| {
+            let wid = child.info.read().unwrap().id.clone(); // (bound to this world, not its name alone)
+            (id.clone(), ledger::request(b, &wid, o))
+        });
+        let (actor, policy, verdict, reasons, operation) = match DECIDED.with_borrow(Clone::clone) {
+            None => (Some(disk::actor()), policy, verdict, reasons, operation),
+            // made again after a crash: as it was decided then, its operation id with the request it was given (the
+            // merge made again isn't asked as the first was), so a retry by that id finds what it did
+            Some(Decided { by: Some(by), policy, verdict, reasons, operation, .. }) => {
+                (Some(by), policy, verdict, reasons, operation)
+            }
+            Some(Decided { by: None, approved, .. }) => {
+                reasons.push(approved);
+                (None, policy, verdict, reasons, None)
+            }
+        };
+        Ok(ledger::Context { actor, policy, verdict, reasons, operation, key: self.ledger_key() })
     }
 
     /// The merge ledger's hash key, in an encrypted database (see `ledger::KEY`).
@@ -6730,7 +6738,7 @@ impl Core {
         self.after(pos, durable);
         // written back to Postgres: main takes the rows Postgres changed as it wrote them
         attach::after_merge(self);
-        self.keep_landed(); // the effects it brought into main, and who let them through
+        self.keep_landed(); // the effects it brought into main, and who let them through (their rows say it already)
 
         // effects it brought into main happen now: their NOTIFYs, as the rows are there
         sql::deliver(self, MAIN, 0, &notes);
@@ -7990,11 +7998,20 @@ impl Core {
             outbox::delay(&mut apply, ms);
         }
         let notes = if name == MAIN { outbox::notes(&apply) } else { vec![] };
-        // the effects it lands in main, and who lets them through: kept once the merge is done (see `keep_landed`)
-        if name == MAIN && !tx && !rebase && !notes.is_empty() {
-            let info = child.info.read().unwrap();
-            let review = info.meta.get(agents::REVIEW).and_then(|r| r["policy"].as_str());
-            self.landing(b, &info.id, review, policy.as_ref().map(|p| p.name.as_str()), &apply);
+        // the effects it lands in main, and who lets them through: in their rows (the delayed ones' too, which `notes`
+        // leaves out), and kept once the merge is done (see `keep_landed`)
+        let again = DECIDED.with_borrow(Clone::clone); // (made again after a crash: as it was decided then)
+        let (by, approved) = match &again {
+            Some(d) => (d.by.clone().unwrap_or_default(), d.approved.clone()),
+            None => {
+                let info = child.info.read().unwrap();
+                let review = info.meta.get(agents::REVIEW).and_then(|r| r["policy"].as_str());
+                (disk::actor(), outbox::approval(review, policy.as_ref().map(|p| p.name.as_str())))
+            }
+        };
+        if name == MAIN && !tx && !rebase && apply.iter().any(|c| outbox::entry(&c.key) && c.before.is_none()) {
+            let id = child.info.read().unwrap().id.clone();
+            self.landing(b, &id, by.clone(), approved.clone(), &mut apply);
         }
         // an agent's merge into main counts toward its policy's hourly limits once it's done
         // (whose count it goes into is read now, before main's locks: see `tally_of`)
@@ -8304,6 +8321,12 @@ impl Core {
         if stays && let Some(q) = self.quota(&name)? {
             q.check(&name, parent.changed.load(Ordering::Relaxed), n as u64)?;
         }
+        // into main: who merged it and under what, for its ledger row (see `ledger`), and for recovery to write the
+        // same one
+        let audit = match name == MAIN && !tx {
+            true => Some(self.ledger_context(b, &child, policy.as_ref(), o, &theirs_state)?),
+            false => None,
+        };
         // a folder attached to Postgres: everything here passed, so the merge is written there now, in one
         // transaction, before anything is published here (see `attach`); a failure there merges nothing
         if attach::writes_back(self, &name, tx)
@@ -8348,6 +8371,7 @@ impl Core {
                     // for recovery to keep the effects' delay and the rows' taint (see `RECORDED`)
                     "effects_delay": effects_delay,
                     "taint": taint_how,
+                    "who": audit.as_ref().map(|a| Decided::record(a, &approved)),
                     // rows only: `only` takes the unique, reference and index rows they own (and refuses them named)
                     "keys": (!o.only_keys.is_empty() || !o.only_tables.is_empty()).then(|| {
                         keys.iter().filter(|k| !reserved_table(k) && k.contains('/')).collect::<Vec<_>>()
@@ -8385,22 +8409,17 @@ impl Core {
                 }
             }
         }
-        // publish: the result, logged, and the worlds' new states
-        // into main: who merged it and under what, for its ledger row; and its operation id, unless a merge with the
-        // same id got in first (see `ledger`)
-        let audit = match name == MAIN && !tx {
-            true => Some(self.ledger_context(b, &child, policy.as_ref(), o, &theirs_state)?),
-            false => None,
-        };
+        // publish: the result, logged, and the worlds' new states (the merge's own agent's, not a recovery's)
+        let _as = again.map(|_| disk::acting_as(&by));
+        // (its operation id, unless a merge with the same id got in first: see `ledger`)
         if let Some(a) = audit.as_ref()
             && let Some((id, request)) = a.operation.as_ref()
-            && let Some(done) =
-                ledger::repeated(
-                    self.val(&theirs_state, &ledger::op_key(&a.actor, id))?.as_deref(),
-                    id,
-                    request,
-                    &ledger::request_before_ids(b, o),
-                )?
+            && let Some(done) = ledger::repeated(
+                self.val(&theirs_state, &ledger::op_key(&by, id))?.as_deref(),
+                id,
+                request,
+                &ledger::request_before_ids(b, o),
+            )?
         {
             if !locked.is_empty() {
                 *lock(&child.locked) = locked; // unchanged
@@ -9899,6 +9918,80 @@ pub(crate) const TAINT_WRITTEN: u8 = 0;
 pub(crate) const TAINT_NONE: u8 = 1;
 /// or as they were, deleted ones untainted.
 pub(crate) const TAINT_KEPT: u8 = 2;
+
+/// What a merge made again after a crash says of who let it through when its pending record doesn't (see `Decided`).
+pub(crate) const UNKNOWN_APPROVER: &str =
+    "unknown: merged again after a crash, from a record that doesn't say who approved it";
+
+/// Who made a merge into main and who let it through, as its pending record keeps it (`who`), for recovery to say the
+/// same of the merge it makes again (see `attach::resolve`): in the effects it lands, its ledger row and the audit.
+/// Recovery runs as no agent and judges no policy, which alone would read as a person's own merge.
+#[derive(Clone)]
+pub(crate) struct Decided {
+    /// the agent that merged (empty: a person); none: not known, from a record an older version wrote
+    by: Option<String>,
+    /// see `outbox::Landed::approved`
+    approved: String,
+    /// its ledger row's (see `ledger::Context`)
+    policy: Option<(String, Option<String>)>,
+    verdict: &'static str,
+    reasons: Vec<String>,
+    /// the caller's operation id, with the digest of its request (see `ledger::request`)
+    operation: Option<(String, String)>,
+}
+
+impl Decided {
+    /// `who` as a pending record holds it.
+    fn record(a: &ledger::Context, approved: &str) -> serde_json::Value {
+        serde_json::json!({
+            "by": a.actor,
+            "approved": approved,
+            "policy": a.policy.as_ref().map(|p| &p.0),
+            "policy_hash": a.policy.as_ref().and_then(|p| p.1.as_ref()),
+            "verdict": a.verdict,
+            "reasons": a.reasons,
+            "operation": a.operation.as_ref().map(|o| &o.0),
+            "request": a.operation.as_ref().map(|o| &o.1),
+        })
+    }
+
+    /// A pending record's `who`; null (an older version's record): not known.
+    pub(crate) fn of(who: &serde_json::Value) -> Decided {
+        let text = |k: &str| who[k].as_str().map(String::from);
+        let (by, approved) = text("by").zip(text("approved")).unzip();
+        Decided {
+            by,
+            approved: approved.unwrap_or_else(|| UNKNOWN_APPROVER.into()),
+            policy: text("policy").map(|p| (p, text("policy_hash"))),
+            verdict: if who["verdict"] == "approved" { "approved" } else { "merged" },
+            reasons: who["reasons"]
+                .as_array()
+                .map(|r| r.iter().filter_map(|r| r.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            operation: text("operation").zip(text("request")),
+        }
+    }
+}
+
+thread_local! {
+    /// This thread makes again a merge an attached source committed before a crash: who made and approved it then.
+    static DECIDED: std::cell::RefCell<Option<Decided>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Marks this thread as making `Decided`'s merge again until dropped (see `DECIDED`).
+pub(crate) struct Deciding(Option<Decided>);
+
+impl Deciding {
+    pub(crate) fn enter(d: Decided) -> Deciding {
+        Deciding(DECIDED.replace(Some(d)))
+    }
+}
+
+impl Drop for Deciding {
+    fn drop(&mut self) {
+        DECIDED.set(self.0.take());
+    }
+}
 
 /// Marks this thread as applying a recorded merge until dropped (see `RECORDED`).
 pub(crate) struct Recorded(Option<(u64, u8)>);

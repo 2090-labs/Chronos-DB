@@ -3559,6 +3559,239 @@ fn recovery_applies_intent_payload_without_validation() {
     drop_db(&name);
 }
 
+/// Runs `chronos mcp <dir> --agent <agent>` with one call of its `merge` tool, for `world`, and crash point `at`.
+fn merge_as_agent_and_crash(dir: &std::path::Path, agent: &str, world: &str, at: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "merge", "arguments": {"branch": world}}});
+    let mut c = Command::new(env!("CARGO_BIN_EXE_chronos"))
+        .args(["mcp", dir.to_str().unwrap(), "--agent", agent])
+        .env("CHRONOS_ATTACH_CRASH", at)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(format!("{call}\n").as_bytes()).unwrap();
+    c.wait_with_output().unwrap()
+}
+
+/// Not a test on its own: the child process of `a_recovered_merge_keeps_its_operation_id`, which merges a world by an
+/// operation id through the API (SQL gives none) and is killed at the crash point CHRONOS_ATTACH_CRASH names.
+#[test]
+fn child_merges_by_an_operation_id() {
+    let Ok(args) = std::env::var("CHRONOS_TEST_CHILD_MERGE") else { return };
+    let [dir, world, op, agent] = args.split('|').collect::<Vec<_>>()[..] else { panic!("{args}") };
+    let db = Db::open(std::path::Path::new(dir)).unwrap();
+    let _as = chronos::acting_as(agent);
+    let o = chronos::MergeOptions { operation: Some(op.into()), ..Default::default() };
+    let e = db.merge_with(world, &o);
+    panic!("{world}: not killed at the crash point: {e:?}");
+}
+
+/// A merge by an operation id, which Postgres committed before a crash and recovery made in Chronos, keeps its id:
+/// the caller's retry by that id (it never heard back) returns what the merge did, as a retry after any merge does,
+/// rather than an error that the world is gone. For an agent's id and a person's; another request by the id is
+/// still refused.
+#[test]
+fn a_recovered_merge_keeps_its_operation_id() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("recovered_op") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    pg.batch_execute("create table t (id int primary key, v text); insert into t values (1, 'a'), (2, 'a')").unwrap();
+    let dir = folder("recovered_op");
+    let (ok, out) = attach(&dir, &["--tables", "t"]);
+    assert!(ok, "{out}");
+    {
+        let db = Db::open(&dir).unwrap();
+        run(&db, MAIN, "create merge policy p with (max_rows = 10)", &[]).unwrap();
+        run(&db, MAIN, "create agent bot with (can = 'read,fork,write_own,write_main,merge_own', policy = 'p')", &[])
+            .unwrap();
+    }
+    for (agent, world) in [("bot", "by_bot"), ("", "by_person")] {
+        let op = format!("op-{world}");
+        let db = Db::open(&dir).unwrap();
+        let mut s = Session::new(MAIN);
+        s.agent = (!agent.is_empty()).then(|| agent.to_string());
+        s.run(&db, &format!("create world {world}; use world {world}; update t set v = '{world}'"), &[]).unwrap();
+        run(&db, MAIN, &format!("alter world {world} set (durable = true)"), &[]).unwrap();
+        drop(db);
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_merges_by_an_operation_id", "--nocapture", "--test-threads", "1"])
+            .env("CHRONOS_TEST_CHILD_MERGE", format!("{}|{world}|{op}|{agent}", dir.display()))
+            .env("CHRONOS_ATTACH_CRASH", "after_commit")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(aborted(&out.status), "{world}: it crashed: {said}");
+        assert!(dir.join("attached.pending").exists(), "{world}");
+        assert_eq!(pg_cell(&mut pg, "select string_agg(v, ',' order by id) from t"), format!("{world},{world}"));
+        // the caller retries: recovery makes the merge first, and the retry gets what it did
+        let db = Db::open(&dir).unwrap();
+        let _as = chronos::acting_as(agent);
+        let o = chronos::MergeOptions { operation: Some(op.clone()), ..Default::default() };
+        let n = db.merge_with(world, &o).unwrap_or_else(|e| panic!("{world}: the retry: {e}"));
+        assert!(n >= 2, "{world}: the rows the recovered merge made, {n}");
+        assert!(!dir.join("attached.pending").exists(), "{world}");
+        assert!(db.world(world).is_err(), "{world} is merged");
+        let rows = db.ledger_rows().unwrap();
+        assert_eq!(rows.iter().filter(|r| r["source"] == world).count(), 1, "{world}: merged once");
+        assert_eq!(rows.iter().rfind(|r| r["source"] == world).unwrap()["operation"], op.as_str());
+        assert!(db.verify_ledger().unwrap().iter().all(|(_, ok, _)| *ok), "{world}");
+        // another request by the same id: refused, as after any merge
+        let other = chronos::MergeOptions { only_tables: vec!["t".into()], ..o.clone() };
+        let e = db.merge_with(world, &other).unwrap_err().to_string();
+        assert!(e.contains("already used"), "{world}: {e}");
+        // and across a restart
+        drop(_as);
+        drop(db);
+        let db = Db::open(&dir).unwrap();
+        let _as = chronos::acting_as(agent);
+        assert_eq!(db.merge_with(world, &o).unwrap(), n, "{world}: reopened");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
+/// A merge Postgres committed before a crash, made in Chronos at recovery, says who made it and who let it through
+/// as the merge itself would have: in the effects it lands, the merge ledger and the audit. Recovery runs as no agent
+/// and judges nothing again, which read as a person's own merge. A pending record an older version wrote doesn't say:
+/// then it's said to be unknown, and no one is named.
+#[test]
+fn a_recovered_merge_says_who_approved_it() {
+    let Some((mut pg, name, _url, _turn)) = throwaway("recovered_by") else {
+        eprintln!("skipped: set CHRONOS_TEST_PG to a Postgres URL");
+        return;
+    };
+    pg.batch_execute(
+        "create table t (id int primary key, v text); insert into t select g, 'a' from generate_series(1, 5) g",
+    )
+    .unwrap();
+    let dir = folder("recovered_by");
+    let (ok, out) = attach(&dir, &["--tables", "t"]);
+    assert!(ok, "{out}");
+    let db = Db::open(&dir).unwrap();
+    run(&db, MAIN, "create merge policy p with (max_rows = 3)", &[]).unwrap();
+    run(&db, MAIN, "create agent bot with (can = 'read,fork,write_own,write_main,merge_own', policy = 'p')", &[])
+        .unwrap();
+    let fork = |db: &Db, w: &str, rows: &str| {
+        let mut bot = Session::new(MAIN);
+        bot.agent = Some("bot".into());
+        let sql = format!(
+            "create world {w}; use world {w}; update t set v = '{w}' where id in ({rows}); notify on merge mail, '{w}'"
+        );
+        bot.run(db, &sql, &[]).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        run(db, MAIN, &format!("alter world {w} set (durable = true)"), &[]).unwrap();
+        bot
+    };
+    // what an uninterrupted merge of each kind says: the agent's on its policy's rules, a person's after the policy
+    // held it, a person's own
+    let kinds = ["rules", "review", "person"];
+    let make = |db: &Db, w: &str, kind: &str| match kind {
+        "rules" => drop(fork(db, w, "1")),
+        "review" => {
+            let e = fork(db, w, "1, 2, 3, 4, 5").run(db, &format!("use world main; merge world {w}"), &[]).unwrap_err();
+            assert!(e.message.contains("SHOW REVIEWS"), "{}", e.message);
+        }
+        _ => {
+            run(db, MAIN, &format!("create world {w}"), &[]).unwrap();
+            run(db, MAIN, &format!("alter world {w} set (durable = true)"), &[]).unwrap();
+            run(db, w, &format!("update t set v = '{w}' where id = 1; notify on merge mail, '{w}'"), &[]).unwrap();
+        }
+    };
+    // (approved, merged_by; the ledger's actor, policy, policy_hash, verdict, reasons; the agent the audit gives it to)
+    let says = |db: &Db, w: &str| {
+        let e = run(db, MAIN, &format!("show merge {w} effects"), &[]).unwrap().pop().unwrap();
+        let at = |n: &str| e.rows[0][e.columns.as_ref().unwrap().iter().position(|c| c.0 == n).unwrap()].to_text();
+        let landed = db.outbox(MAIN).unwrap().into_iter().filter_map(|x| x.landed);
+        let claimable = landed.into_iter().find(|l| l.world == w).unwrap_or_else(|| {
+            panic!("{w}: no effect landed: outbox {:?}; show merge effects {:?}", db.outbox(MAIN), e.rows)
+        });
+        assert_eq!((claimable.world.as_str(), claimable.approved.as_str()), (w, at("approved").as_str()));
+        let l = db.ledger_rows().unwrap().into_iter().rfind(|r| r["source"] == w).unwrap();
+        let audit = db.audit(None, 1000).unwrap().into_iter().find(|a| a.world == w && a.action == "merge into main");
+        (
+            (at("approved"), at("merged_by")),
+            ["actor", "policy", "policy_hash", "verdict", "reasons"].map(|k| l[k].clone()),
+            audit.map(|a| a.agent), // (the audit lists agents' doings, not a person's)
+        )
+    };
+    let mut want = vec![];
+    for kind in kinds {
+        let w = format!("whole_{kind}");
+        make(&db, &w, kind);
+        match kind {
+            "rules" => {
+                let mut bot = Session::new(MAIN);
+                bot.agent = Some("bot".into());
+                bot.run(&db, &format!("merge world {w}"), &[]).unwrap();
+            }
+            _ => drop(run(&db, MAIN, &format!("merge world {w}"), &[]).unwrap()),
+        }
+        want.push(says(&db, &w));
+    }
+    assert_eq!(want[0].0, ("on merge policy p's rules".into(), "bot".into()));
+    let (ledger, audit) = (&want[0].1, want[0].2.as_deref());
+    assert_eq!((ledger[0].as_str(), ledger[1].as_str(), audit), (Some("bot"), Some("p"), Some("bot")));
+    assert_eq!(want[1].0.0, "approved by a person after review (merge policy p)");
+    assert_eq!(want[1].1[3], "approved");
+    assert_eq!(want[2].0.0, "merged by a person");
+    drop(db);
+
+    // the same merges, each killed once Postgres committed it and made again at recovery; `old`: from a record that
+    // doesn't say who made it, as versions before this one wrote
+    for old in [false, true] {
+        for (kind, want) in kinds.iter().zip(&want) {
+            let w = format!("{}_{kind}", if old { "old" } else { "cut" });
+            let db = Db::open(&dir).unwrap();
+            make(&db, &w, kind);
+            drop(db);
+            let out = match *kind {
+                "rules" => merge_as_agent_and_crash(&dir, "bot", &w, "after_commit"),
+                _ => Command::new(env!("CARGO_BIN_EXE_chronos"))
+                    .args([dir.to_str().unwrap(), &format!("merge world {w};")])
+                    .env("CHRONOS_ATTACH_CRASH", "after_commit")
+                    .output()
+                    .unwrap(),
+            };
+            let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            assert!(aborted(&out.status), "{w}: it crashed: {said}");
+            let pending = dir.join("attached.pending");
+            if old {
+                let mut p: serde_json::Value = serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+                p["scope"].as_object_mut().unwrap().remove("who");
+                std::fs::write(&pending, p.to_string()).unwrap();
+            }
+            let db = Db::open(&dir).unwrap();
+            // (a policy changed since isn't the one that judged it)
+            run(&db, MAIN, "alter merge policy p set (max_rows = 2)", &[]).unwrap();
+            let said = chronos::attach::resolve(&db).unwrap().unwrap_or_default();
+            run(&db, MAIN, "alter merge policy p set (max_rows = 3)", &[]).unwrap();
+            assert!(!pending.exists(), "{w}: {said}");
+            assert!(db.world(&w).is_err(), "{w} is merged: {said}");
+            assert_eq!(cell(&db, MAIN, "select v from t where id = 1"), w, "{said}");
+            let got = says(&db, &w);
+            if old {
+                assert!(got.0.0.starts_with("unknown"), "{w}: {got:?}");
+                assert_eq!(got.0.1, "", "{w}: NULL, no one is named");
+                assert!(got.1[0].is_null(), "{w}: the ledger names no one: {got:?}");
+            } else {
+                assert_eq!(&got, want, "{w}");
+            }
+            assert!(db.verify_ledger().unwrap().iter().all(|(_, ok, _)| *ok), "{w}");
+            // and as it is read back from the log
+            drop(db);
+            assert_eq!(says(&Db::open(&dir).unwrap(), &w), got, "{w}: reopened");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(pg);
+    drop_db(&name);
+}
+
 /// A Postgres that may lose commits it acknowledged is said at `chronos attach` and when `serve` opens the folder
 /// (`attach::check`), not only at the first merge; not with CHRONOS_ATTACH_UNSAFE_SOURCE=1, nor once it is set back.
 #[test]

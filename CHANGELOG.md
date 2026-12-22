@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+## 0.9.5 (beta), 2026-12-22
+
+**Deep SQL works in the Linux shell, over stdio MCP and in `chronos eval`, and an outgoing effect always says which
+merge it came from.** Upgrade if you run `chronos <folder>`, `chronos mcp` or `chronos eval` on Linux, if a worker
+reads `merged_from` or `approved` from `CLAIM OUTBOX`, or if you run Chronos beside Postgres, MySQL, MariaDB or
+MongoDB. Nothing changes in how rows are stored: 0.9.5 opens and writes data format 8 as 0.9.4 does. Built and signed
+on the maintainer's Mac as 0.9.4 was.
+
+- **Linux: deep SQL runs in the shell, over stdio MCP and in `eval`.** The released Linux programs took the first
+  thread's stack for the part of it used so far, so in `chronos <folder>` and `chronos mcp` a SQL function that called
+  itself 3 times was refused (54001); they now read the process's limit. `chronos eval` and Studio imports ran SQL on 2
+  MB of stack, which 190 nested casts overflowed on ARM, ending the process; they now have a connection's 16 MB. A
+  nested cast takes less stack, and an expression too deep for the stack left is refused with 54001 on any thread,
+  when its names and types are resolved as well as when it runs.
+- **`CLAIM OUTBOX` always says which merge an effect came from.** A worker that claimed an effect while its merge was
+  still waiting for the disk got `merged_from` and `approved` NULL, and one that polls without a pause got it nearly
+  every time; a process that stopped in that moment never recorded them at all. The merge now writes both in the
+  effect's own row, so they land with it. Effects a merge policy delays (`effects_delay`) had neither, ever, and
+  weren't in `SHOW MERGE world EFFECTS`: now they are. Effects that landed before the upgrade read as they did.
+- **A merge recovered after a crash says who approved it.** Beside Postgres, MySQL, MariaDB or MongoDB, a merge the
+  source had committed when Chronos stopped is made here at the next start or merge, and that read as a person's own: an
+  agent's merge on its policy's rules showed `approved` as `merged by a person` and `merged_by` NULL, with no agent or
+  policy in the merge ledger, and `SHOW AUDIT` didn't give it to the agent. The record kept for recovery now says who
+  merged, under which policy and on whose approval, and recovery writes that. One an older version left unfinished
+  doesn't say, so it reads `unknown: ...` and the ledger's `actor` is null: no one is named.
+- **The audit gives a person's first change after a restart to the person.** A folder reopened went on writing its
+  log where it left off, and what a person did first was read as the doing of the last agent before the restart:
+  `SHOW AUDIT` listed it under that agent and `UNDO AGENT` would undo it.
+- **A merge recovered after a crash keeps its operation id.** A merge into main given an operation id (the HTTP API's
+  `operation`) that the attached database committed just before Chronos stopped was made again at recovery without
+  it, so the caller's retry by that id failed with "branch does not exist" instead of returning what the merge did,
+  and the ledger row had no `operation`. The record kept for recovery now holds the id and its request; a retry gets
+  the merge's result, and another request by the id is still refused.
+
+Release checks: the supply-chain step (no advisory, every licence on the list; SBOM attached as
+`chronos-0.9.5.cdx.json`); the release gate (crash points, kill -9 under concurrent merges, simulated interleavings,
+fuzz tests at 100,000 rounds, the tenant-agent simulation); the cargo-fuzz targets, 10 minutes each with no crash
+(`sql_run` 0.63 million inputs); a 10-minute soak; the whole suite on the Mac (2,960 tests, 2,952 passed, 8 known
+failures, none outside `tests/known_failures.txt`); the **whole suite on Linux, on ARM only**: Ubuntu 24.04, aarch64,
+against Postgres 16.16, with S3 against moto (commit 1a8a93b7: 2,960 tests, 2,945 passed, 14 known failures, 17
+skipped, and **1 new failure**, the degree functions' last digits, as in 0.9.4). Two parts of the gate failed at first.
+The simulated interleavings did because the check for stack left misread the simulator's own stacks; it is off in the
+simulator's builds alone, and five runs passed after. The wire-protocol fuzz test once couldn't connect to the server;
+its error wasn't kept, so the cause isn't known, and it passed the two runs after. Not run for this release: the Linux
+gate on x86_64, and its installer test and latency budgets. Summary attached as `linux-gate-summary.md`. Drivers and
+ORMs: psycopg, SQLAlchemy, Django, Alembic, LangGraph, a pytest fixture, node-postgres, Knex, Prisma, TypeORM,
+Sequelize, JDBC, Flyway and Hibernate passed; pgx and GORM were not run (no Go toolchain on the Mac).
+
 ## 0.9.4 (beta), 2026-12-20
 
 **A fix for wrong query results after `ALTER TABLE`, and faster catalog, commit and `ORDER BY` reads.** Upgrade if you
