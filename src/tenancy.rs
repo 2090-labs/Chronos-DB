@@ -126,6 +126,9 @@ impl Core {
     /// by a tenant agent, nor declared a tenant's (assign the world first). Returns the parent's identity, for `mark`.
     pub(crate) fn inherit(&self, from: &str, meta: &mut Map<String, Json>, creator: Option<&Json>) -> Result<Identity> {
         let parent = self.identity(from)?;
+        if self.sandboxed(from) {
+            meta.insert(crate::sandbox::SANDBOX.into(), Json::Bool(true)); // (its changes are in this one's too)
+        }
         let said = meta.get("tenant").cloned();
         let said = match &said {
             None => None,

@@ -3472,7 +3472,9 @@ impl Acting<'_> {
         let owner = self.forks(1)?;
         let meta = self.fork_meta(from, meta, owner)?;
         self.core.tenant_first(from, &meta)?;
-        self.core.fork_owned(from, name, meta)
+        let made = self.core.fork_owned(from, name, meta)?;
+        self.core.live_born(name);
+        Ok(made)
     }
 
     /// A new world's metadata, for a world this agent makes from `from` (a fork, a simulation's or a replay's
@@ -3492,6 +3494,8 @@ impl Acting<'_> {
         crate::reserved_keys(&meta)?; // only the database sets its own keys (owner, expiry, last use, ...)
         crate::stale::from_meta(&mut meta)?;
         crate::durable::from_meta(&mut meta)?;
+        crate::live::from_meta(&mut meta)?;
+        crate::sandbox::from_meta(&mut meta)?;
         // an agent held to a tenant forks only that tenant's worlds: declared so, whatever it says
         if let Some(t) = &self.agent.tenant {
             let mine = json!({ t["column"].as_str().unwrap_or_default(): t["value"].clone() });

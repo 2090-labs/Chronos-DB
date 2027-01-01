@@ -375,6 +375,11 @@ pub fn call_as(db: &Db, me: &chronos::Acting, op: &str, a: &Value) -> Result<Val
     match op {
         "get" | "find" | "world" | "branches" | "worlds" => me.may_read(branch)?,
         "history" | "check_reads" => me.may_see_changes(branch)?,
+        // (its rows in conflict by key alone, and not one it may not read: `call` gives them whole)
+        "live" if s("branch").is_some() => {
+            me.may_see_changes(branch)?;
+            return Ok(mask_live(db, &me.agent.name, db.live_status(branch, false)?));
+        }
         "diff" => match s("to") {
             Some(to) => me.may_see_between(branch, to)?,
             None => me.may_see_changes(branch)?,
@@ -560,6 +565,52 @@ pub fn mask_conflicts(db: &Db, agent: Option<&str>, a: &Value, body: &mut Value)
             o.insert("key".into(), json!(format!("{}/(masked)", table.as_deref().unwrap_or("(masked)"))));
         }
     }
+}
+
+/// A live world's status as agent `agent` may see it: a row in conflict whose key has a masked column, or whose table
+/// a policy limits for it, reads `table/(masked)`. Why the world is blocked and which reads went stale quote rows and
+/// queries of any table, so they are withheld from an agent that some table of either world hides anything from.
+fn mask_live(db: &Db, agent: &str, mut st: Value) -> Value {
+    if !sql::row_security_possible(db) {
+        return st;
+    }
+    let name = |k: &str| st[k].as_str().unwrap_or(chronos::MAIN).to_string();
+    let worlds = [name("world"), name("parent")];
+    // (what can't be told is hidden)
+    let limited =
+        |t: &str| worlds.iter().any(|w| !matches!(sql::row_security_refuses(db, agent, w, &[t], false), Ok(None)));
+    // (its own changes are its tenant's: only what the texts quote may be another's)
+    let others = |t: &str| worlds.iter().any(|w| !matches!(sql::tenant_refuses(db, agent, w, &[t], false), Ok(None)));
+    let masked = |t: &str| masks_in_merge(db, Some(agent), &worlds[0], Some(&worlds[1]), t);
+    for c in st["conflicts"].as_array_mut().into_iter().flatten() {
+        let table = c["key"].as_str().and_then(|k| k.split_once('/')).map(|(t, _)| t.to_string());
+        let hide = table.as_deref().is_none_or(|t| {
+            let (hide, key) = masked(t);
+            (hide && key) || limited(t)
+        });
+        if hide {
+            c["key"] = json!(format!("{}/(masked)", table.as_deref().unwrap_or("(masked)")));
+        }
+    }
+    let quotes = !st["reason"].is_null() && st["state"] == "blocked";
+    let stale = st["stale_reads"].as_array().map_or(0, Vec::len);
+    if !quotes && stale == 0 {
+        return st;
+    }
+    let hidden = worlds.iter().any(|w| match sql::tables(db, w) {
+        Ok(all) => all.iter().any(|t| masked(&t.name).0 || limited(&t.name) || others(&t.name)),
+        Err(_) => true,
+    });
+    if hidden {
+        let why = "not shown: it may quote rows this agent reads masked or not at all (a person sees it whole)";
+        if quotes {
+            st["reason"] = json!(why);
+        }
+        if stale > 0 {
+            st["stale_reads"] = json!(vec![why; stale]);
+        }
+    }
+    st
 }
 
 /// Row-level security for an agent's call of the row API, which reads and writes rows as they are:
@@ -1140,6 +1191,14 @@ fn call_op(db: &Db, op: &str, a: &Value) -> Result<Value, Fail> {
             let at = db.checkpoint_world(need("branch")?, need("name")?)?;
             Ok(json!({ "ok": true, "at": at }))
         }
+        // worlds that follow their parent: where each is, and its rows in conflict (see `live`)
+        "live" => match a.get("branch").and_then(Value::as_str) {
+            Some(b) => Ok(db.live_status(b, true)?),
+            None => {
+                let all = db.live_worlds().into_iter().filter_map(|w| db.live_status(&w, false).ok());
+                Ok(json!({ "worlds": all.collect::<Vec<_>>(), "source": db.live_source() }))
+            }
+        },
         // a folder attached to Postgres: main takes Postgres's rows as they are now (see chronos::attach::refresh)
         "refresh" => match db.attached() {
             None => Err(fail(409, "this folder isn't attached to a database (chronos attach makes one that is)")),

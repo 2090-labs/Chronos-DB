@@ -2,6 +2,62 @@
 
 ## Unreleased
 
+## 0.10.0 (beta), 2027-01-01
+
+**A world can be a live staging database beside a production Postgres, and a merge holds every row it brings to its
+table as merged.** Upgrade if you merge worlds while the tables' constraints change, or settle conflicts on tables with
+UNIQUE or FOREIGN KEY constraints: in 0.9.5 and before, such a merge could leave two rows with one unique value, a null
+in a NOT NULL column, or wrong constraint entries. After upgrading, run `VERIFY DATABASE` once: it lists rows an earlier
+merge left so. Merges that went through before may now be refused, naming the row. Nothing changes in how rows are
+stored: 0.10.0 opens and writes data format 8 as 0.9.5 does, but a folder with a live world that took changes isn't
+opened by an older Chronos. Built and signed on the maintainer's Mac as 0.9.5 was.
+
+- **A settled row keeps the right UNIQUE and FOREIGN KEY entries.** When both sides changed a row and a merge or a
+  rebase settled it (`USING OURS`, `USING THEIRS`, `BY COLUMNS`, `RESOLVE`, into the parent or another world), the
+  entries behind its constraints could stay those of the side that lost: a UNIQUE column then took a value the row
+  already had, refused one no row had, and a row could be deleted while the settled row still referenced it. They now
+  match what the row ends as, and a merge that would leave two rows with one value, or a reference to nothing, is
+  refused. A `RESOLVE` of a row whose unique value both sides changed, refused before with 23505, goes through. Merges
+  already in a folder's log replay as they were made, so entries an earlier merge left wrong stay: `VERIFY DATABASE`
+  now lists them, and dropping and adding the constraint again makes them anew. Run it once after upgrading if you
+  settle conflicts on tables with UNIQUE or FOREIGN KEY constraints.
+- **NOT NULL across a merge.** A merge or rebase that brings a row with a null into a column the other side made NOT
+  NULL after the fork is refused (23502, naming the row). It went through before, leaving a null in the column:
+  `VERIFY DATABASE` lists such rows.
+- **Generated columns and limits across a merge.** A merge or rebase works out a generated column for the rows of the
+  side that hasn't it, and holds them to a length (`varchar(3)`) or a precision the other side gave a column. They came
+  out null, or too long, before; an update of such a row makes it right.
+- **A UNIQUE or FOREIGN KEY made after the fork.** The rows a merge brings are held to one the other side made since. Two
+  rows of one value, both the world's, went in before, and a row that went in wasn't seen by later inserts:
+  `VERIFY DATABASE` lists such rows.
+- **Live worlds.** A world made `WITH (live = true)` (or `ALTER WORLD w SET (live = true)`) takes its parent's changes
+  by itself under `chronos serve`, its own kept on top; with `--follow`, a change committed in Postgres reaches it in
+  about a fifth of a second on one machine. A row both sides changed stays as the world has it and in conflict until
+  someone settles it, so no merge writes over the parent's change unseen. HTTP `live` gives a world's state and
+  conflicts. While a live world is open, `--follow` reads Postgres's changes 5 times a second instead of once. A
+  folder with a live world that took changes isn't opened by an older Chronos: drop live worlds before going back.
+- **Sandbox worlds.** `CREATE WORLD w WITH (sandbox = true)`: a world that never merges, whoever asks, nor does any
+  world forked from it. Beside an attached database it takes `CREATE`, `ALTER` and `DROP TABLE`, indexes and types, which
+  no other world there does: an app's migrations, for a staging database. A live one goes on following its parent under
+  them, combining a row both sides changed column by column.
+- **A Postgres connection can be held to its world.** `-c chronos.confined=on` among a login's options: the connection
+  may change its own world only, for as long as it lasts (no merge, no switch, no other world, role, agent, policy or
+  setting), and the server answers that it does so. For a gateway that lets clients in as an agent.
+
+Release checks: the supply-chain step (no known vulnerability, every licence on the list; `cargo audit` warns that
+`chrono` and `humantime` are no longer maintained, and that the locked versions of `serde`, `serde_core`, `serde_derive`,
+`yoke-derive`, `clipboard-win` and `pin-project-lite` were withdrawn by their authors; SBOM attached as
+`chronos-0.10.0.cdx.json`); the release gate (crash points, kill -9 under concurrent merges, simulated interleavings, fuzz tests at 100,000 rounds, the
+tenant-agent simulation); the cargo-fuzz targets, 10 minutes each with no crash (`sql_parse` 1.48 million inputs,
+`sql_run` 0.50 million), built with the release compiler, 1.95.0, as no nightly was installed; a 10-minute soak; the whole
+suite on the Mac (3,000 tests, 2,992 passed, 8 known failures, none outside `tests/known_failures.txt`); the whole suite
+on Linux, Ubuntu 24.04 on x86_64, against Postgres 16.16, with S3 against moto (3,000 tests, 2,988 passed, 12 known
+failures, none new), with its doctests, installer test and latency budgets. The five tests of live worlds over a real
+Postgres (`tests/attach_live.rs`) skipped themselves on Linux, which counts them as passed; they ran on the Mac. Not run
+for this release: the whole suite on ARM Linux. Linux summary attached as `linux-gate-summary.md`. Drivers and ORMs:
+psycopg, SQLAlchemy, Django, Alembic, LangGraph, a pytest fixture, node-postgres, Knex, Prisma, TypeORM, Sequelize, JDBC,
+Flyway and Hibernate passed; pgx and GORM were not run (no Go toolchain on the Mac).
+
 ## 0.9.5 (beta), 2026-12-22
 
 **Deep SQL works in the Linux shell, over stdio MCP and in `chronos eval`, and an outgoing effect always says which

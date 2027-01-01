@@ -1214,9 +1214,30 @@ impl Conn<'_> {
         if self.session.agent.is_none() && !role_login && auth.guest(admin) {
             self.session.agent = Some(chronos::GUEST.into()); // the guest's rights (see `crate::Mode`)
         }
-        // psql connects to a database named after the user unless told otherwise: that means main
+        // (the options as pairs: `-c TimeZone=Asia/Kolkata`)
+        let options = opts.get("options").map_or(vec![], |o| {
+            let mut kv = vec![];
+            let mut words = o.split_whitespace();
+            while let Some(w) = words.next() {
+                let w = if w == "-c" { words.next().unwrap_or_default() } else { w };
+                let w = w.strip_prefix("--").or_else(|| w.strip_prefix("-c")).unwrap_or(w);
+                if let Some((k, v)) = w.split_once('=') {
+                    kv.push((k.to_string(), v.to_string()));
+                }
+            }
+            kv
+        });
+        let asked: Vec<(String, String)> = opts.iter().map(|(k, v)| (k.clone(), v.clone())).chain(options).collect();
+        // `-c chronos.confined=on`: this connection may change its own world only, for as long as it lasts (what a
+        // gateway asks when it lets a run's client in: see `Session::confined`). Asked once it holds, whatever else the
+        // options say, and nothing sets it off; the answer (`chronos.confined`, below) names the world it is held to, so
+        // who asked knows that this server took it, and where the connection is
+        let confined = asked.iter().any(|(k, v)| k.eq_ignore_ascii_case("chronos.confined") && v == "on");
+        self.session.confined = confined;
+        // psql connects to a database named after the user unless told otherwise: that means main (not to a connection
+        // held to its world, which is the one it names: an agent's may have the agent's own name)
         self.session.branch = match opts.get("database").cloned().unwrap_or_default() {
-            d if d.is_empty() || d == user => chronos::MAIN.into(),
+            d if d.is_empty() || (d == user && !confined) => chronos::MAIN.into(),
             // a database made with CREATE DATABASE is a world; `postgres` and `template1`, where tools
             // connect to make it, are main unless a world is named so
             d => sql::database_world(self.db, &d).unwrap_or(d),
@@ -1239,19 +1260,6 @@ impl Conn<'_> {
         }
         // TimeZone, as a startup parameter or in options (`-c TimeZone=Asia/Kolkata`), as Postgres
         // takes it: a zone this can't honour refuses the connection rather than serve it in UTC
-        let options = opts.get("options").map_or(vec![], |o| {
-            let mut kv = vec![];
-            let mut words = o.split_whitespace();
-            while let Some(w) = words.next() {
-                let w = if w == "-c" { words.next().unwrap_or_default() } else { w };
-                let w = w.strip_prefix("--").or_else(|| w.strip_prefix("-c")).unwrap_or(w);
-                if let Some((k, v)) = w.split_once('=') {
-                    kv.push((k.to_string(), v.to_string()));
-                }
-            }
-            kv
-        });
-        let asked: Vec<(String, String)> = opts.iter().map(|(k, v)| (k.clone(), v.clone())).chain(options).collect();
         if let Some((_, ds)) = asked.iter().rfind(|(k, _)| k.eq_ignore_ascii_case("datestyle")) {
             let q = format!("set datestyle = '{}'", ds.replace('\'', "''"));
             if let Err(e) = self.session.run(self.db, &q, &[]) {
@@ -1287,6 +1295,12 @@ impl Conn<'_> {
             let mut b = vec![];
             cstr(&mut b, k);
             cstr(&mut b, v);
+            self.send(b'S', &b)?;
+        }
+        if confined {
+            let mut b = vec![];
+            cstr(&mut b, "chronos.confined");
+            cstr(&mut b, &self.session.branch.clone());
             self.send(b'S', &b)?;
         }
         let (id, secret) = backend_key()?;

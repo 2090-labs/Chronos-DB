@@ -601,6 +601,25 @@ fn an_agent_merges_its_world_on_a_masked_table() {
     assert_eq!(status, 409, "{reply}");
     assert!(!reply.to_string().contains("K-SECRET"), "{reply}");
     assert_eq!(reply["error"]["conflicts"][0]["key"], "codes/(masked)", "{reply}");
+    // nor does a live world's status, and why it is blocked, which names rows, isn't quoted
+    let reply = ok("live", r#"{"branch": "mm_w3"}"#);
+    assert_eq!((&reply["conflicts"][0]["key"], &reply["conflict_count"]), (&"codes/(masked)".into(), &1.into()), "{reply}");
+    admin.batch_execute("create table tags (code text primary key, n int unique); alter table tags alter column code set masked").unwrap();
+    ok("fork", r#"{"name": "mm_live", "meta": {"live": true}}"#);
+    for sql in ["use world mm_live", "insert into tags values ('K-SECRET-4', 7)", "use world main"] {
+        admin.batch_execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    admin.batch_execute("insert into tags values ('K-SECRET-5', 7)").unwrap();
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let reply = loop {
+        let reply = ok("live", r#"{"branch": "mm_live"}"#);
+        if reply["state"] == "blocked" || std::time::Instant::now() > by {
+            break reply;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(reply["state"], "blocked", "{reply}");
+    assert!(reply["reason"].as_str().unwrap().contains("not shown") && !reply.to_string().contains("K-SECRET"), "{reply}");
 
     // a masked key in a unique-constraint refusal (two rows, one from each side, share a unique value): not shown
     admin
@@ -630,6 +649,20 @@ fn an_agent_merges_its_world_on_a_masked_table() {
     assert_eq!(status, 409, "{reply}");
     let text = reply.to_string();
     assert!(!text.contains("mine-private") && !text.contains("theirs-private"), "{reply}");
+
+    // a table row security limits for it (last: the agent is a role from here): the row in conflict isn't named
+    admin.batch_execute("create table deals (id text primary key, n int); insert into deals values ('D-SECRET', 1)").unwrap();
+    ok("fork", r#"{"name": "mm_w6"}"#);
+    ok("sql", r#"{"branch": "mm_w6", "sql": "update deals set n = 2"}"#);
+    admin.batch_execute("update deals set n = 3").unwrap();
+    assert_eq!(ok("live", r#"{"branch": "mm_w6"}"#)["conflicts"][0]["key"], "deals/D-SECRET");
+    admin
+        .batch_execute(
+            "create role mm_bot; alter table deals enable row level security;
+             create policy none on deals to mm_bot using (false)",
+        )
+        .unwrap();
+    assert_eq!(ok("live", r#"{"branch": "mm_w6"}"#)["conflicts"][0]["key"], "deals/(masked)");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

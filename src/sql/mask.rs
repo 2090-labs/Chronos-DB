@@ -600,7 +600,8 @@ pub(super) fn ddl(v: &View, st: &Stmt) -> Result<()> {
         },
         _ => return Ok(()),
     };
-    if of(v, &table)?.is_empty() {
+    let masked = of(v, &table)?;
+    if masked.is_empty() || (v.core.sandboxed(&v.branch) && tells_nothing(st, &masked)) {
         return Ok(());
     }
     refuse(format!(
@@ -608,6 +609,38 @@ pub(super) fn ddl(v: &View, st: &Stmt) -> Result<()> {
          triggers, rules or policies (they could read the masked values as they are)",
         rel_part(&table)
     ))
+}
+
+/// Whether `st`, a change to a table with columns `masked`, neither reads nor tests a value of theirs, so that whoever
+/// may not read them may make it: what migrations mostly do to such a table (columns added, dropped, renamed; indexes
+/// and keys on other columns). In a sandbox only (see `crate::sandbox`): anywhere else a table with masked columns is
+/// a person's to change.
+fn tells_nothing(st: &Stmt, masked: &[(String, char)]) -> bool {
+    let plain = |c: &String| !masked.iter().any(|(m, _)| m == c);
+    let key = |d: &ConstraintDef| match d {
+        ConstraintDef::Unique { cols, include, .. } => cols.iter().chain(include).all(plain),
+        ConstraintDef::Foreign { cols, .. } => cols.iter().all(plain), // (what it references: see `foreign_keys`)
+        _ => false,
+    };
+    match st {
+        Stmt::Alter { changes, .. } => changes.iter().all(|c| match c {
+            Alter::AddColumn(d, _) => d.generated.is_none() && plain(&d.name) && d.constraints.iter().all(key),
+            Alter::DropColumn(..) | Alter::SetDefault(..) => true,
+            // (a masked one on its own: what comes after it in the statement would name it by a name not in `masked`)
+            Alter::RenameColumn(c, _) => plain(c) || changes.len() == 1,
+            Alter::NotNull(c, on) => !*on || plain(c),
+            Alter::SetType(c, _, _, _, using) => plain(c) && using.is_none(),
+            Alter::AddConstraint(d) => key(d),
+            Alter::DropConstraint(..) | Alter::Noop(_) => true,
+            _ => false,
+        }),
+        Stmt::CreateIndex { cols, include, filter, .. } => {
+            filter.is_none()
+                && include.iter().all(plain)
+                && cols.iter().all(|c| matches!(c, IndexPart::Col(c) if plain(c)))
+        }
+        _ => false,
+    }
 }
 
 /// A foreign key (CREATE TABLE's, ALTER TABLE ... ADD CONSTRAINT's or ADD COLUMN's) tests whether a value is in the

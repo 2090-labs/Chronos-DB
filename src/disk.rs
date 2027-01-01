@@ -79,7 +79,8 @@ pub(crate) struct Applied<S> {
     pub(crate) version: u64,
     /// rows the merge applied, as `merge` returned it
     pub(crate) applied: u64,
-    /// a partial merge of only some of the world's rows (not one `into` another world)
+    /// a partial merge of only some of the world's rows (not one `into` another world); a rebase of a live world, which
+    /// leaves its version as it was (see `live`)
     pub(crate) part: bool,
     /// when it was committed (ms since 1970): a rebase's time (see `REBASED`)
     pub(crate) at: u64,
@@ -88,7 +89,8 @@ pub(crate) struct Applied<S> {
     pub(crate) rows: Vec<(S, Option<S>)>,
     /// rows of the database's own written with the merge: its ledger row, and its operation row (see `ledger`)
     pub(crate) ledger: Vec<(S, Option<S>)>,
-    /// a partial merge: the world's fork point for these rows, now
+    /// a partial merge: the world's fork point for these rows, now; a live world's rebase: the rows left in conflict, at
+    /// the fork point they keep
     pub(crate) settled: Vec<(S, Option<S>)>,
     /// blake3 of `rows` (see `rows_digest`), checked at recovery; the ledger row keeps it too
     pub(crate) digest: [u8; 32],

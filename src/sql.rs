@@ -28006,6 +28006,42 @@ fn ref_key(t: &Table, f: &Fk, vals: &[Value], id: &str) -> Option<String> {
     Some(format!("{}{id}", ref_prefix(t, f, &x)))
 }
 
+/// The unique and reference rows that `rows` (each a row's key and its stored value) have in `v`, each with its row's
+/// id. `old`: the ones an older Chronos wrote for them too (see `old_uniq_keys`, `ts_then`). `world`: whose functions
+/// an index's expression or WHERE calls (see `reindex`).
+pub(crate) fn constraint_rows(
+    v: &View,
+    rows: &[(String, crate::Val)],
+    old: bool,
+    world: &str,
+) -> Result<Vec<(String, String)>> {
+    let find = || {
+        let mut tables: HashMap<&str, Option<Table>> = HashMap::new();
+        let mut out = vec![];
+        for (k, raw) in rows {
+            let Some((tn, id)) = k.split_once('/') else { continue };
+            if !tables.contains_key(tn) {
+                tables.insert(tn, load(v, tn)?);
+            }
+            let Some(t) = &tables[tn] else { continue };
+            if t.uniques.is_empty() && t.fks.is_empty() {
+                continue;
+            }
+            let vals = decode_raw(t, id, raw, None)?;
+            let mut keys: Vec<String> = t.uniques.iter().filter_map(|u| uniq_key(t, u, &vals)).collect();
+            keys.extend(t.fks.iter().filter_map(|f| ref_key(t, f, &vals, id)));
+            if old {
+                keys.extend(t.uniques.iter().flat_map(|u| old_uniq_keys(t, u, &vals)));
+                let then = ts_then(&vals);
+                keys.extend(then.iter().flat_map(|then| t.fks.iter().filter_map(|f| ref_key(t, f, then, id))));
+            }
+            out.extend(keys.into_iter().map(|key| (key, id.to_string())));
+        }
+        Ok(out)
+    };
+    merge_world(v, world, || userdefs::in_world(v, find))
+}
+
 /// Whether a key is a B-tree index entry (see `btree`).
 /// A row's key (`table/id`) as its table and its id, as people read them (see `show_key`).
 fn split_row_key(key: &str) -> (String, String) {
@@ -29699,6 +29735,83 @@ fn check_merge_in(v: &View, before: &View, keys: &[String], fresh: &HashSet<Stri
     Ok(())
 }
 
+/// The rows of a merge as the merged state `v` has their tables, where the two sides have a table otherwise (`before`: the
+/// world merged into, as it was; `from`: the one merged): each as an INSERT of it there would leave it, its generated
+/// columns worked out, its values rounded to its columns' precision, and refused where one doesn't fit. That is, of the
+/// rows `keys` merged, and of every row of a table whose columns the merge changes so. The rows that come out different.
+pub(crate) fn refit(
+    v: &View,
+    before: &View,
+    from: &View,
+    keys: &[String],
+    world: &str,
+    into: &str,
+) -> Result<Vec<(String, Option<crate::Val>)>> {
+    let mut tables = vec![];
+    for t in schemas_shared(v)?.iter().filter(|t| t.schema && t.cols.iter().any(fits)) {
+        let k = schema_key(&t.name);
+        if before.get(&k)? != from.get(&k)? {
+            tables.push(t.clone());
+        }
+    }
+    if tables.is_empty() {
+        return Ok(vec![]);
+    }
+    let world = check_world(v, before, world, into)?;
+    merge_world(v, world, || userdefs::in_world(v, || in_merged(v, || refit_in(v, before, keys, &tables))))
+}
+
+/// Whether column `c` makes something of a value given it, or refuses one.
+fn fits(c: &Col) -> bool {
+    c.generated.is_some() || c.not_null || c.small || c.chars.is_some() || c.numeric.is_some() || c.dim.is_some()
+}
+
+fn refit_in(
+    v: &View,
+    before: &View,
+    keys: &[String],
+    tables: &[Table],
+) -> Result<Vec<(String, Option<crate::Val>)>> {
+    // (a NOT NULL the merge brings is checked on every row in `recheck_merge`, which says so)
+    let made = |t: &Table| -> Vec<_> {
+        let of = |c: &Col| (c.id, c.generated.clone(), c.chars, c.numeric, c.dim, c.small);
+        t.cols.iter().filter(|c| fits(c)).map(of).filter(|m| (&m.1, m.2, m.3, m.4, m.5) != (&None, None, None, None, false)).collect()
+    };
+    let mut out = vec![];
+    for t in tables {
+        let prefix = format!("{}/", t.name);
+        let whole = keys.iter().any(|k| *k == schema_key(&t.name))
+            && load(before, &t.name)?.is_some_and(|old| made(&old) != made(t));
+        let mut row = |k: &str, raw: &str| -> Result<()> {
+            let id = &k[prefix.len()..];
+            let was = decode_raw(t, id, raw, None)?;
+            let mut vals = was.clone();
+            let said = |e: SqlError| SqlError { message: format!("{}/{}: {}", t.name, show_id(id), e.message), ..e };
+            check_not_null(t, &mut vals).map_err(said)?;
+            if vals != was && t.cols.iter().any(|c| c.generated.is_some()) {
+                check_not_null(t, &mut vals).map_err(said)?; // (what is generated, from the values as rounded)
+            }
+            if vals != was {
+                out.push((k.to_string(), Some(pack(&vals, t.layout()).into())));
+            }
+            Ok(())
+        };
+        if whole {
+            for r in v.prefix(&prefix)? {
+                let (k, raw) = r?;
+                row(&k, &raw)?;
+            }
+            continue;
+        }
+        for k in keys.iter().filter(|k| k.starts_with(&prefix)) {
+            if let Some(raw) = v.get(k)? {
+                row(k, &raw)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The checks merges gained after 0.5.5 (run only outside a replay: see `Core::rechecks`), in the merged state `v`
 /// (`before`: the world merged into, as it was) for the rows `keys` merged. A table whose definition the merge changes
 /// so that it gains a UNIQUE, FOREIGN KEY or NOT NULL constraint has every row checked against it, not only the rows
@@ -30017,8 +30130,12 @@ pub(crate) fn orphans(v: &View, before: &View, tables: &[String], most: usize) -
     })
 }
 
+/// How to put right what is kept behind a constraint, for `violations`.
+const REMAKE: &str = "drop the constraint and add it again";
+
 /// Every row of `v` that breaks a constraint of its table (NOT NULL, UNIQUE, FOREIGN KEY, CHECK), as a line naming the
-/// row, the constraint and how. A merge made before merges checked them all could have left one (see `recheck_merge`):
+/// row, the constraint and how; and what is kept behind UNIQUE and FOREIGN KEY constraints (see `UNIQ`) that isn't
+/// what the rows need. A merge made before merges checked them all could have left one (see `recheck_merge`):
 /// VERIFY DATABASE lists them.
 pub(crate) fn violations(v: &View) -> Result<Vec<String>> {
     userdefs::in_world(v, || {
@@ -30031,6 +30148,10 @@ pub(crate) fn violations(v: &View) -> Result<Vec<String>> {
             let parents: Vec<Option<Table>> = fks.iter().map(|f| load(v, &f.table)).collect::<Result<_>>()?;
             let uniques: Vec<&Unique> = t.uniques.iter().filter(|u| uniq_index(t, u).is_none()).collect();
             let mut held: Vec<HashMap<String, String>> = vec![HashMap::new(); uniques.len()];
+            let mut shared: HashSet<String> = HashSet::new(); // unique values two rows have, said below
+            let mut refs: HashSet<String> = HashSet::new(); // the reference rows the rows need
+            let mut unread = false;
+            let get = |k: &str| -> Result<Option<String>> { Ok(v.get(k)?.map(|x| x.to_string())) };
             let prefix = format!("{}/", t.name);
             for r in v.prefix(&prefix)? {
                 let (k, raw) = r?;
@@ -30040,6 +30161,7 @@ pub(crate) fn violations(v: &View) -> Result<Vec<String>> {
                     Ok(vals) => vals,
                     Err(e) => {
                         out.push(format!("{row}: can't be read: {}", e.message));
+                        unread = true;
                         continue;
                     }
                 };
@@ -30050,7 +30172,14 @@ pub(crate) fn violations(v: &View) -> Result<Vec<String>> {
                 }
                 for (u, held) in uniques.iter().zip(&mut held) {
                     let Some(key) = uniq_key(t, u, &vals) else { continue };
-                    if let Some(other) = held.insert(key, id.to_string()) {
+                    if v.get(&key)?.is_none() && old_holder(t, u, &vals, &get)?.is_none() {
+                        out.push(format!(
+                            "{row}: its values for unique constraint \"{}\" aren't kept as taken ({REMAKE})",
+                            u.name
+                        ));
+                    }
+                    if let Some(other) = held.insert(key.clone(), id.to_string()) {
+                        shared.insert(key);
                         out.push(format!(
                             "{row}: the same values as {}/{} for unique constraint \"{}\"",
                             t.name,
@@ -30065,7 +30194,16 @@ pub(crate) fn violations(v: &View) -> Result<Vec<String>> {
                         continue;
                     }
                     let Some(x) = fk_vals(t, f, &vals) else { continue };
-                    let get = |k: &str| -> Result<Option<String>> { Ok(v.get(k)?.map(|x| x.to_string())) };
+                    let then = ts_then(&vals).and_then(|then| ref_key(t, f, &then, id));
+                    let keys: Vec<String> = ref_key(t, f, &vals, id).into_iter().chain(then).collect();
+                    let mut kept = false;
+                    for k in &keys {
+                        kept |= v.get(k)?.is_some();
+                    }
+                    if !kept {
+                        out.push(format!("{row}: its reference by foreign key {} isn't kept ({REMAKE})", f.name));
+                    }
+                    refs.extend(keys);
                     if fk_parent_any(v, parent.as_ref(), f, &x, &get)?.is_none() {
                         let shown: Vec<String> = x.iter().map(Value::to_text).collect();
                         out.push(format!(
@@ -30078,6 +30216,45 @@ pub(crate) fn violations(v: &View) -> Result<Vec<String>> {
                 }
                 if let Err(e) = check_row(t, &checks, id, &vals) {
                     out.push(format!("{row}: {}", e.message));
+                }
+            }
+            if unread {
+                continue; // (what the rows that can't be read need isn't known)
+            }
+            // and what is kept behind the constraints that no row needs: a value refused though it is free, a parent
+            // that can't be deleted (a merge before `Core::settle_constraint_rows` could leave either)
+            for (u, held) in uniques.iter().zip(&held) {
+                for r in v.prefix(&format!("{UNIQ}/{}/{}/", t.name, u.name))? {
+                    let (k, id) = r?;
+                    if held.get(&k).is_some_and(|h| **h == *id) || shared.contains(&k) {
+                        continue;
+                    }
+                    // (an entry an older Chronos wrote for the row as it is: see `old_uniq_keys`)
+                    if let Some(raw) = v.get(&row_key(&t.name, &id))?
+                        && old_uniq_keys(t, u, &decode_raw(t, &id, &raw, None)?).contains(&k)
+                    {
+                        continue;
+                    }
+                    let vals = k.splitn(4, '/').nth(3).unwrap_or_default();
+                    out.push(format!(
+                        "{}/{}: unique constraint \"{}\" keeps {vals} as its values, which it doesn't have ({REMAKE})",
+                        t.name,
+                        show_id(&id),
+                        u.name
+                    ));
+                }
+            }
+            for f in &fks {
+                for r in v.prefix(&format!("{REFS}/{}/{}/", t.name, f.name))? {
+                    let (k, _) = r?;
+                    if !refs.contains(&k) {
+                        out.push(format!(
+                            "{}/{}: foreign key {} keeps a reference it doesn't have ({REMAKE})",
+                            t.name,
+                            show_id(k.rsplit('/').next().unwrap_or_default()),
+                            f.name
+                        ));
+                    }
                 }
             }
         }
@@ -30911,7 +31088,10 @@ pub(crate) struct MergedTable {
 /// side may change, and when both added columns the world mustn't change any (its parts name its
 /// columns by id, which move). None where the two can't be combined: one column changed by both,
 /// two columns of one name, or layouts that aren't the fork's with more after them.
-pub(crate) fn merge_table_def(base: &str, ours: &str, theirs: &str) -> Option<MergedTable> {
+///
+/// With `same`, a column both added by one name and type is one (a migration run on both: see `live`): the parent's, in
+/// its place and with its mask, defined as the world has it.
+pub(crate) fn merge_table_def(base: &str, ours: &str, theirs: &str, same: bool) -> Option<MergedTable> {
     let parse = |s: &str| serde_json::from_str::<Json>(s).ok().filter(Json::is_object);
     let (b, o, t) = (parse(base)?, parse(ours)?, parse(theirs)?);
     let layouts = |j: &Json| -> Option<Vec<Vec<u64>>> {
@@ -30925,8 +31105,24 @@ pub(crate) fn merge_table_def(base: &str, ours: &str, theirs: &str) -> Option<Me
     if no < nb || nt < nb {
         return None;
     }
-    let renumbered = no > nb && nt > nb;
-    let id = |old: u64| if old >= nb { old - nb + nt } else { old };
+    // the ids the world's own columns get: past the parent's, but the parent's own for one both added
+    let shapes = |s: &str| if same { column_shapes(&Val::from(s)).unwrap_or_default() } else { vec![] };
+    let (so, st) = (shapes(ours), shapes(theirs));
+    let both = |i: u64| -> Option<u64> {
+        let (_, name, ty) = so.iter().find(|(o, ..)| u64::from(*o) == i)?;
+        st.iter().find(|(t, n, y)| u64::from(*t) >= nb && n == name && y == ty).map(|(t, ..)| u64::from(*t))
+    };
+    let mut ids: HashMap<u64, u64> = HashMap::new();
+    let mut next = nt;
+    for i in nb..no {
+        let to = both(i).unwrap_or_else(|| {
+            next += 1;
+            next - 1
+        });
+        ids.insert(i, to);
+    }
+    let renumbered = nt > nb && ids.iter().any(|(from, to)| from != to);
+    let id = |old: u64| ids.get(&old).copied().unwrap_or(old);
     let (bo, oo) = (b.as_object()?, o.as_object()?);
     let mut m = t.as_object()?.clone();
     // everything but the columns: the world's change, where the parent made none or the same
@@ -30956,7 +31152,20 @@ pub(crate) fn merge_table_def(base: &str, ours: &str, theirs: &str) -> Option<Me
     for c in &ct {
         let i = col_id(c)?;
         if i >= nb {
-            out.push(c.clone()); // the parent's own new column
+            // the parent's own new column; or one both added, as the world has it
+            let ours = co.iter().find(|o| col_id(o).is_some_and(|o| o >= nb && id(o) == i && both(o).is_some()));
+            out.push(match ours {
+                Some(o) => {
+                    let mut o = o.clone();
+                    o["id"] = Json::from(i);
+                    match c.get("mask") {
+                        Some(m) => o["mask"] = m.clone(),
+                        None => drop(o.as_object_mut()?.remove("mask")),
+                    }
+                    o
+                }
+                None => c.clone(),
+            });
             continue;
         }
         let bc = find(&cb, i)?;
@@ -30975,7 +31184,7 @@ pub(crate) fn merge_table_def(base: &str, ours: &str, theirs: &str) -> Option<Me
         }
     }
     // the world's own new columns, after the parent's
-    for c in co.iter().filter(|c| col_id(c).is_some_and(|i| i >= nb)) {
+    for c in co.iter().filter(|c| col_id(c).is_some_and(|i| i >= nb && both(i).is_none())) {
         let mut c = c.clone();
         c["id"] = Json::from(id(col_id(&c)?));
         out.push(c);
@@ -31009,7 +31218,7 @@ pub(crate) fn merge_table_def(base: &str, ours: &str, theirs: &str) -> Option<Me
     };
     m.insert("columns".into(), Json::Array(out));
     m.insert("layouts".into(), serde_json::json!(all));
-    m.insert("next_id".into(), Json::from(nt + (no - nb)));
+    m.insert("next_id".into(), Json::from(next));
     Some(MergedTable { def: Json::Object(m).to_string(), from: lb.len(), to: lo.len(), by: lt.len() - lb.len() })
 }
 
@@ -44851,7 +45060,8 @@ fn non_volatile_refusal(s: &Stmt) -> Option<SqlError> {
 /// written back to Postgres as rows. Reads and row writes, transactions, and the database's own commands (worlds,
 /// merges, agents, policies) go on; so do GRANT, REVOKE and COMMENT, which stay here, and on main (`branch`; None: a
 /// function's statement) SET MASKED and DROP MASKED, which change only what agents read here, never Postgres.
-fn attached_refusal(db: &Db, branch: Option<&str>, s: &Stmt) -> Result<()> {
+/// A sandbox (`world`'s: see `crate::sandbox`) takes any but the masks: nothing of it merges.
+fn attached_refusal(db: &Db, world: &str, branch: Option<&str>, s: &Stmt) -> Result<()> {
     let Some(att) = db.core.attached.as_deref() else { return Ok(()) };
     if crate::RECOVERING.get() {
         return Ok(());
@@ -44871,6 +45081,13 @@ fn attached_refusal(db: &Db, branch: Option<&str>, s: &Stmt) -> Result<()> {
                 ),
             ),
         };
+    }
+    let masks = |s: &Stmt| {
+        matches!(s, Stmt::Alter { changes, .. }
+            if changes.iter().any(|c| matches!(c, Alter::ColOpt(_, ColOpt::Mask(_)))))
+    };
+    if db.core.sandboxed(world) && !masks(s) {
+        return Ok(());
     }
     let tag = match s {
         Stmt::Truncate { .. } => Some("TRUNCATE TABLE".to_string()),
@@ -46176,7 +46393,7 @@ impl Statement {
     }
 
     fn execute_inner(&self, db: &Db, branch: &str, params: &[Value], types: &[Type]) -> Result<Output> {
-        attached_refusal(db, Some(branch), &self.0)?;
+        attached_refusal(db, branch, Some(branch), &self.0)?;
         // the event triggers a DDL command fires (not the statements a command runs itself: see `IN_COMMAND`)
         let fires = if userdefs::IN_COMMAND.get() { None } else { event_tag(&self.0) };
         if let Some(tag) = &fires {
@@ -57095,7 +57312,7 @@ impl<'a> Exec<'a> {
 
     /// Runs a statement from a function's body (SELECT, INSERT, UPDATE or DELETE).
     fn run_stmt(&self, s: &Stmt) -> Result<Output> {
-        attached_refusal(self.db, None, s)?;
+        attached_refusal(self.db, self.branch, None, s)?;
         // (in a READ ONLY transaction, what a function or trigger writes to the world is refused too)
         if read_only_in(&self.db.core)
             && let Some(e) = read_only_refusal(s)

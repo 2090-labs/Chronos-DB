@@ -416,6 +416,24 @@ merge world close_stale;
 - **Shown:** `SHOW WORLDS` and `SHOW REVIEWS` have a `scope` column (JSON: `may_change` as `[{"table": ..., "column": ...}]`, `tenant` as `{"column": ..., "value": ...}`, `max_rows`, `max_deletes`, `row_rules` as `[[table, condition]]`, `intent`, `run`); the world's owner is the agent that forked it. Over HTTP and MCP a world has a `scope` field.
 - **Required:** a merge policy with `require_scope = true` refuses its agents' forks that declare neither `may_change` nor `tenant` (counts alone don't do).
 
+## Live worlds
+
+`CREATE WORLD w WITH (live = true)`, or `ALTER WORLD w SET (live = true | false)`: under `chronos serve`, the world
+takes its parent's changes as they land, as a `REBASE WORLD` that a conflict doesn't stop. A row both sides changed
+stays as the world has it, and in conflict, until `REBASE WORLD ... RESOLVE` or its merge settles it. The world's
+version doesn't move. HTTP `live` gives its state and conflicts. See
+[Live worlds beside Postgres](../guides/attach-postgres.md#live-worlds-productions-changes-in-an-open-world).
+
+## Sandbox worlds
+
+`CREATE WORLD w WITH (sandbox = true)`: a world whose changes never leave it. Every merge of it, whole or part, is
+refused (0A000), for people and agents alike, and so is every merge of a world forked from it, except into another
+sandbox. It is set when forking and can't be changed. Beside an attached database a sandbox takes table changes
+(`CREATE`, `ALTER`, `DROP TABLE`, `CREATE INDEX`, `CREATE TYPE`, `TRUNCATE`), which every other world there refuses.
+Masks stay a person's to set on main. With `live = true` it goes on following its parent under those changes: a row
+both changed in different columns has both, a column both added by one name and type is one, and a table it dropped
+stays dropped. What can't be combined leaves it `blocked`, saying why.
+
 ## REBASE WORLD
 
 ```

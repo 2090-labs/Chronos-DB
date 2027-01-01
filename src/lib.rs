@@ -23,8 +23,9 @@ mod index;
 mod ledger;
 mod lifecycle;
 pub mod limits;
-pub mod metrics;
+mod live;
 pub mod memory;
+pub mod metrics;
 mod migrate;
 pub mod myclient;
 pub mod obs;
@@ -36,6 +37,7 @@ mod proposals;
 mod reads;
 mod remote;
 pub mod salvage;
+mod sandbox;
 mod scope;
 pub mod scrub;
 pub mod search;
@@ -780,6 +782,8 @@ pub struct Core {
     tallies: Mutex<tally::Tallies>, // agents' merges into main in the last hour (see `tally`)
     /// the folder is attached to a Postgres database (see `attach`): its main changes only by merges written there
     attached: Option<Arc<attach::Attached>>,
+    /// live worlds, as this process last brought them up (see `live`)
+    live: live::Live,
     /// the folder's size against its cap (see `disk_bytes`)
     folder: Folder,
     /// the operator's ceilings over `settings` and the history retention (see `setting`)
@@ -1585,6 +1589,7 @@ impl Core {
             ledger_head: Mutex::new(None),
             tallies: Default::default(),
             attached: None,
+            live: live::Live::default(),
             folder: Folder::default(),
             ceilings: limits::Ceilings::default(),
             secaudit: secaudit::Log::default(),
@@ -2248,13 +2253,22 @@ impl Core {
             }
             disk::AppliedKind::Rebase => {
                 let theirs = target.snapshot();
-                let mut next = theirs.clone();
-                put(&mut next);
+                let own = a.ledger.iter().any(|(k, _)| k == live::OWN);
+                let mut next = if own { source.snapshot() } else { theirs.clone() };
+                for (k, v) in &a.rows {
+                    next.set(k, v.as_deref().map(Val::from));
+                }
                 *source.snap.write().unwrap() = next;
                 source.stamp.store(stamp(), Ordering::Relaxed);
-                *source.base.write().unwrap() = theirs;
-                source.version.fetch_add(1, Ordering::Relaxed);
-                source.active.store(a.at, Ordering::Relaxed);
+                let mut base = theirs;
+                for (k, v) in &a.settled {
+                    base.set(k, v.as_deref().map(Val::from)); // (rows in conflict: see `live`)
+                }
+                *source.base.write().unwrap() = base;
+                if !a.part {
+                    source.version.fetch_add(1, Ordering::Relaxed);
+                    source.active.store(a.at, Ordering::Relaxed);
+                }
                 source.info.write().unwrap().meta.insert(REBASED.into(), serde_json::json!(a.at));
             }
         }
@@ -3396,6 +3410,14 @@ impl Core {
         if let Some(on) = patch.remove("durable") {
             self.set_durable(b, &br, on)?;
         }
+        if patch.contains_key("sandbox") {
+            return Err(bad_meta(
+                "a world is made a sandbox when it is forked (CREATE WORLD w WITH (sandbox = true)), and stays one".into(),
+            ));
+        }
+        if let Some(on) = patch.remove("live") {
+            self.set_live(b, on)?;
+        }
         // the scope and the rest in one write: all of it, or (if any of it is refused) none. A
         // scope change waits for a merge of the world in progress (merges hold its writer lock
         // from reading the scope to committing), so none commits under a scope already changed
@@ -3497,7 +3519,11 @@ impl Core {
                         ),
                     });
                 }
-                self.set_reserved(b, stale::CHECK_READS, None)?;
+                self.put_meta(b, |meta| {
+                    meta.remove(stale::CHECK_READS);
+                    meta.remove(live::READS); // (what it read that a live world has moved on past, with it)
+                    Ok(())
+                })?;
                 *br.reads.write().unwrap() = None;
             }
             _ => return Err(bad_meta("check_reads must be true or false".into())),
@@ -4014,7 +4040,8 @@ impl Core {
         // keys typed as `orders/5` for tables whose integer keys are in number order
         // (and `t/`, the empty text's row)
         let typed_id = |id: &str| id.is_empty() || id.parse::<i64>().is_ok() || sql::may_be_encoded(id);
-        let typed: Vec<(String, Option<&str>)> = if rows.iter().any(|(k, _)| k.rsplit('/').next().is_some_and(typed_id)) {
+        let typed: Vec<(String, Option<&str>)> = if rows.iter().any(|(k, _)| k.rsplit('/').next().is_some_and(typed_id))
+        {
             let s = self.view_tx(b)?.s;
             rows.iter().map(|(k, v)| Ok((self.typed(&s, k)?.into_owned(), *v))).collect::<Result<_>>()?
         } else {
@@ -4703,9 +4730,11 @@ impl Core {
         let wrote: std::collections::HashSet<String> =
             self.state_diff(&base, &ours)?.into_iter().map(|c| c.key).collect();
         let now = self.branch(&parent)?.snapshot();
+        let noted = live::reads_noted(&br.info.read().unwrap().meta);
         let mut out: Vec<(String, String)> = self
             .stale_reasons(&set, &parent, &base, &now, &wrote)?
             .into_iter()
+            .chain(noted)
             .map(|r| (parent.clone(), agents::for_caller(&r)))
             .collect();
         if parent == MAIN
@@ -4922,7 +4951,9 @@ impl Core {
                                 ev(format!("merged {}{w}", if a.part { "part of " } else { "" }), rows);
                             }
                         }
-                        disk::AppliedKind::Rebase if w == b => ev(format!("rebased onto {into}"), 0),
+                        disk::AppliedKind::Rebase if w == b => {
+                            ev(format!("{} {into}", if a.part { "followed" } else { "rebased onto" }), 0)
+                        }
                         disk::AppliedKind::Rebase => {}
                     }
                 }
@@ -6042,6 +6073,8 @@ impl Core {
         reserved_keys(&meta)?;
         stale::from_meta(&mut meta)?; // `check_reads = true`: its reads are checked at merge
         durable::from_meta(&mut meta)?; // `durable`: its writes wait for the disk
+        live::from_meta(&mut meta)?; // `live`: it follows its parent
+        sandbox::from_meta(&mut meta)?; // `sandbox`: it never merges
         // what it may change, held to at its merge, and its tenant (its parent's, if that has one)
         self.creation_identity(from, &mut meta)?;
         self.budget_from_meta(from, &mut meta)?; // budget_rows, budget_statements: at most what `from` has left
@@ -6049,6 +6082,7 @@ impl Core {
         let info = Info { meta, ..Info::new() };
         self.fork_info(from, name, info)?;
         self.durable_born(name);
+        self.live_born(name);
         self.world(name)
     }
 
@@ -6172,7 +6206,8 @@ impl Core {
                 // a world that checks its reads keeps them from its fork, as `fork_info`'s does: without a read set of
                 // its own, the first read would make one that knows nothing of before (as after a restart), and its
                 // merge would be held whatever it read
-                let reads = ((info.meta.contains_key(stale::CHECK_READS) || info.meta.contains_key(stale::WATCH_READS))
+                let reads = ((info.meta.contains_key(stale::CHECK_READS)
+                    || info.meta.contains_key(stale::WATCH_READS))
                     && !self.replaying())
                 .then(|| Arc::new(Mutex::new(stale::ReadSet::of(&info.meta, true))));
                 let br = Branch::new(born, data.clone(), data.clone(), info);
@@ -6717,7 +6752,7 @@ impl Core {
         };
         let (n, pos, notes, kept) = match merged {
             Merged::Done(n, pos, notes, kept) => (n, pos, notes, kept),
-            Merged::Plan(..) => unreachable!("only a dry run plans"),
+            Merged::Plan(..) | Merged::Reads(..) => unreachable!("only a dry run plans"),
             Merged::Review(p, reasons, person, version) => {
                 self.ask_review(b, &p, &reasons, &person, version, o)?;
                 return Err(agents::needs_review(b, &p, &reasons));
@@ -6820,7 +6855,7 @@ impl Core {
             for (i, b, o, ..) in &todo {
                 match self.merge_locked(b, o, &settles(o), Mode::Merge) {
                     Ok(Merged::Done(n, _, notes, _)) => done.push((*i, n, notes)),
-                    Ok(Merged::Plan(..)) => unreachable!("only a dry run plans"),
+                    Ok(Merged::Plan(..) | Merged::Reads(..)) => unreachable!("only a dry run plans"),
                     out => {
                         refused = Some((b.to_string(), out));
                         break;
@@ -6978,8 +7013,10 @@ impl Core {
         }
         let o = MergeOptions::default();
         let rules = writeback::Rules::default();
-        let resolved =
-            self.resolve(diff, [&base, &ours, &theirs], into.born, &HashMap::new(), o.how, o.columns, &rules)?;
+        let (sides, picks) = ([&base, &ours, &theirs], HashMap::new());
+        let none = Default::default();
+        let mut resolved = self.resolve(diff, sides, into.born, &picks, o.how, o.columns, &rules, false, &none)?;
+        self.settle_constraint_rows(&mut resolved, sides, into.born, &picks, b)?;
         // (B-tree index entries aren't taken from the world, as `merge_locked` doesn't take them: a row both sides
         // changed stays the parent's while the world's entries for it would go, so they're rebuilt from the rows)
         let mut apply = resolved.apply;
@@ -7022,7 +7059,7 @@ impl Core {
             let _g = self.gate();
             match self.merge_locked(b, o, &picks, Mode::Dry)? {
                 Merged::Plan(plan) => *plan,
-                Merged::Done(..) | Merged::Review(..) => unreachable!("a dry run only plans"),
+                Merged::Done(..) | Merged::Review(..) | Merged::Reads(..) => unreachable!("a dry run only plans"),
             }
         };
         if plan.blocked.is_none() && self.branch(b)?.flagged.load(Ordering::Relaxed) {
@@ -7070,6 +7107,16 @@ impl Core {
     /// rows of the parent's it took in. A long-running world rebases to pick up what changed
     /// under it, and settle conflicts as they come rather than all at its merge.
     pub fn rebase(&self, b: &str, o: &MergeOptions) -> Result<usize> {
+        match self.rebase_as(b, o, false)? {
+            Ok(n) => Ok(n),
+            Err(_) => unreachable!("only a live world's rebase gives back what it read"),
+        }
+    }
+
+    /// `rebase`; with `live`, as a live world is brought up (see `live`): rows both sides changed stay in conflict,
+    /// and don't stop it. Then, with nothing changed, why its merge is to be held for what it read, when that isn't in
+    /// its metadata yet.
+    fn rebase_as(&self, b: &str, o: &MergeOptions, live: bool) -> Result<std::result::Result<usize, Vec<String>>> {
         not_tx(b)?;
         let br = self.branch(b)?;
         self.check_alive(b, &br)?; // it changes the world: not once its time is up
@@ -7086,20 +7133,34 @@ impl Core {
             e.parent.clone().ok_or(Error::IsMain)?
         };
         self.upgrade_log();
+        // (its record says which rows stay in conflict, which only a physical one can)
+        if live && self.log.as_ref().is_some_and(|l| !l.applied_ok.load(Ordering::Relaxed)) {
+            return Err(Error::Io(io::Error::other("the folder's checkpoint isn't out yet, which a live world needs")));
+        }
         // a write done in batches to either side finishes first (see `batch_long`), as for a merge
         let mut sides: Vec<Arc<Branch>> = [b, parent.as_str()].iter().filter_map(|x| self.branch(x).ok()).collect();
         sides.sort_by_key(|x| std::cmp::Reverse(x.born));
         let longs: Vec<_> = sides.iter().map(|x| lock(&x.long)).collect();
         let done = {
             let _g = self.gate();
-            self.merge_locked(b, o, &picks, Mode::Rebase)?
+            // (a live world: by its parent's changes alone, where they are rows)
+            match if live { self.follow_changes(b)? } else { None } {
+                Some(done) => done,
+                None => self.merge_locked(b, o, &picks, if live { Mode::Live } else { Mode::Rebase })?,
+            }
         };
         drop(longs);
-        let Merged::Done(n, pos, ..) = done else { unreachable!("a rebase is done or refused") };
-        self.touch(b);
+        let (n, pos) = match done {
+            Merged::Done(n, pos, ..) => (n, pos),
+            Merged::Reads(reasons) => return Ok(Err(reasons)),
+            Merged::Plan(..) | Merged::Review(..) => unreachable!("a rebase is done or refused"),
+        };
+        if !live {
+            self.touch(b);
+        }
         sql::world_types_moved(self, b); // (its parent's composite types may be others by now)
         self.after(pos, self.branch(b).is_ok_and(|w| durable::is_durable(&w)));
-        Ok(n)
+        Ok(Ok(n))
     }
 
     /// A row both sides changed, merged by columns: the parent's row with the columns this branch
@@ -7170,7 +7231,9 @@ impl Core {
 
     /// Resolve, the first step of a merge (see `merge_locked`): the three-way result of `diff` (the world's changes,
     /// base to ours) against `sides` (base, ours, theirs: the world merged into, as it is now), settled row by row as
-    /// `picks` say, by columns (`columns`, a table's own setting, or `rules`' delta columns), then by `how`. Pure: it
+    /// `picks` say, by columns (`columns`, a table's own setting, or `rules`' delta columns), then by `how`; with `same`,
+    /// a column both sides added to a table by one name and type is one (see `sql::merge_table_def`).
+    /// `restated`: rows of `diff` whose values are in the layout of theirs (see `live::restate`). Pure: it
     /// reads the three states and tables' definitions only, and judges nothing (no rights, scope, policy, constraint
     /// or check): what can refuse or hold the merge is the validation that follows it.
     #[allow(clippy::too_many_arguments)]
@@ -7183,6 +7246,8 @@ impl Core {
         how: Resolve,
         columns: bool,
         rules: &writeback::Rules,
+        same: bool,
+        restated: &std::collections::HashSet<String>,
     ) -> Result<Resolved> {
         assert!(!(RESOLVE_PANICS.get() && self.replaying()), "a merge was resolved while replaying the log");
         let [base_state, ours_state, theirs_state] = sides;
@@ -7197,7 +7262,7 @@ impl Core {
                 continue;
             }
             let (Some(b), Some(o), Some(t)) = (&ch.before, &ch.after, &theirs) else { continue };
-            if let Some(m) = sql::merge_table_def(b, o, t) {
+            if let Some(m) = sql::merge_table_def(b, o, t, same) {
                 let table = ch.key["_sonos_tables/".len()..].to_string();
                 relayouts.push(Relayout { prefix: format!("{table}/"), from: m.from, to: m.to, by: m.by });
                 ch.before = theirs;
@@ -7277,9 +7342,14 @@ impl Core {
                     !reserved_table(t)
                         && *by_table.entry(t.to_string()).or_insert_with(|| sql::merges_by_columns(&parent_view, t))
                 });
+            // (a row restated in the parent's columns, both its sides: see `live::restate`)
+            let states = match restated.contains(&ch.key) {
+                true => [theirs_state; 3],
+                false => [base_state, ours_state, theirs_state],
+            };
             let mut by_cols_overwrites = None; // a row settled by columns: whether it overwrites the parent's change
             let settled = if sql::internal(&ch.key) {
-                None // rows behind constraints follow the rows they index
+                None // rows behind constraints follow the rows they index (see `settle_constraint_rows`)
             } else {
                 match picks.get(&ch.key) {
                     Some(Settle::Json(j)) => {
@@ -7296,7 +7366,6 @@ impl Core {
                             .or_insert_with(|| sql::merge_deltas(&parent_view, t))
                             .is_empty() =>
                     {
-                        let states = [base_state, ours_state, theirs_state];
                         let vals = [&ch.before, &ch.after, &theirs];
                         match self.delta_settle(&ch.key, states, vals, combine, &deltas[t], &packing_view)? {
                             Some(v) => {
@@ -7315,7 +7384,7 @@ impl Core {
                     None if combine => self
                         .by_columns(
                             &ch.key,
-                            [base_state, ours_state, theirs_state],
+                            states,
                             [&ch.before, &ch.after, &theirs],
                             how,
                             &packing_view,
@@ -7382,6 +7451,112 @@ impl Core {
         })
     }
 
+    /// The unique and reference rows of the rows `r` settled, made to match what each row ends as. `resolve` merges
+    /// those rows key by key, which holds for a row one side changed, but a row both changed ends as one side's (or
+    /// neither's), and then the other side's entries for it must go and its own come back. A row still in conflict
+    /// counts as the parent's, as it stays there. Entries of other rows are left as they merged; one that two rows
+    /// neither of them settled here both claim stays too, for the validation to refuse.
+    ///
+    /// A merge logged as what it did (`Op::MergeWith` and the like) logs these rows with the settled ones, and replay
+    /// takes them from there (`picks`): one logged before merges did this has none, and replays as it was made.
+    fn settle_constraint_rows(
+        &self,
+        r: &mut Resolved,
+        [base, ours, theirs]: [&State; 3],
+        born: u64,
+        picks: &HashMap<String, Settle>,
+        world: &str,
+    ) -> Result<()> {
+        let constraint = |k: &str| k.starts_with("_sonos_uniq/") || k.starts_with("_sonos_ref/");
+        let mut ends: std::collections::BTreeMap<String, Option<Val>> = Default::default();
+        if self.replaying() {
+            for (k, s) in picks.iter().filter(|(k, _)| constraint(k)) {
+                if let Settle::Stored(v) = s {
+                    ends.insert(k.clone(), v.clone());
+                }
+            }
+        } else if self.rechecks() {
+            let row = |k: &str| {
+                let t = table_of(k);
+                k.contains('/')
+                    && !sql::internal(k)
+                    && !reserved_table(t)
+                    && !r.schema_clash.iter().any(|c| c.strip_prefix("_sonos_tables/") == Some(t))
+            };
+            // the settled rows, as the parent has them and as they end
+            let (mut were, mut are) = (vec![], vec![]);
+            let mut settled: std::collections::HashSet<String> = Default::default();
+            let kept = r.conflicts.iter().map(|c| (&c.key, &c.theirs));
+            for (k, end) in r.outcomes.iter().map(|(k, (_, v))| (k, v)).chain(kept).filter(|(k, _)| row(k)) {
+                let was = self.val(theirs, k)?;
+                let end = if *end == was { was.clone() } else { relayout(&r.relayouts, k, end.clone()) };
+                were.extend(was.map(|v| (k.clone(), v)));
+                are.extend(end.map(|v| (k.clone(), v)));
+                settled.insert(k.clone());
+            }
+            if settled.is_empty() {
+                return Ok(());
+            }
+            let failed = |e: sql::SqlError| Error::Constraint { code: e.code, message: e.message };
+            let view = |s: &State| View { core: self, born, s: s.clone(), branch: String::new(), reads: None };
+            let gone = sql::constraint_rows(&view(theirs), &were, true, world).map_err(failed)?;
+            let claims: HashMap<String, String> =
+                sql::constraint_rows(&view(&r.packing), &are, false, world).map_err(failed)?.into_iter().collect();
+            // the entries this merge brings from the world (a partial merge doesn't bring them all)
+            let brought: std::collections::HashSet<String> = (r.apply.iter().map(|c| &c.key))
+                .chain(r.conflicts.iter().map(|c| &c.key))
+                .chain(r.outcomes.keys())
+                .filter(|k| constraint(k))
+                .cloned()
+                .collect();
+            let mut keys: std::collections::BTreeSet<String> = gone.into_iter().map(|(k, _)| k).collect();
+            keys.extend(claims.keys().cloned());
+            for k in &brought {
+                let (b, o) = (self.val(base, k)?, self.val(ours, k)?);
+                if sql::owners(k, [b.as_deref(), o.as_deref()]).iter().any(|r| settled.contains(r)) {
+                    keys.insert(k.clone());
+                }
+            }
+            for k in keys {
+                let now = self.val(theirs, &k)?;
+                let end = if k.starts_with("_sonos_ref/") {
+                    claims.contains_key(&k).then(|| Val::from("")) // (its key names its row: no other's)
+                } else if let Some(id) = claims.get(&k) {
+                    Some(Val::from(id.as_str()))
+                } else {
+                    // no settled row's: another row's that has it in the parent, or took it in the world
+                    let others = |v: &Option<Val>| {
+                        v.clone().filter(|id| !sql::owners(&k, [Some(id), None]).iter().any(|r| settled.contains(r)))
+                    };
+                    let brings = brought.contains(&k);
+                    let taken = if brings { others(&self.val(ours, &k)?) } else { None };
+                    match (others(&now), taken) {
+                        (Some(a), Some(b)) if a != b => continue,
+                        // (the row that has it in the parent gave it up in the world)
+                        (Some(_), None) if brings && now == self.val(base, &k)? => None,
+                        (a, b) => a.or(b),
+                    }
+                };
+                if brought.contains(&k) || end != now {
+                    ends.insert(k, end);
+                }
+            }
+        }
+        if ends.is_empty() {
+            return Ok(());
+        }
+        r.apply.retain(|c| !ends.contains_key(&c.key));
+        r.conflicts.retain(|c| !ends.contains_key(&c.key));
+        r.outcomes.retain(|k, _| !ends.contains_key(k));
+        for (key, after) in ends {
+            r.logged.push((key.clone(), 2, after.as_deref().map(String::from)));
+            if after != self.val(theirs, &key)? {
+                r.apply.push(Change { before: self.val(base, &key)?, key, after });
+            }
+        }
+        Ok(())
+    }
+
     /// The merge itself (see `merge_with`), or with `dry` its plan. `o.picks` is ignored: rows
     /// settled one by one come in `picks` (replay gives them as they were stored).
     ///
@@ -7392,7 +7567,8 @@ impl Core {
     /// (see `replay_applied`).
     fn merge_locked(&self, b: &str, o: &MergeOptions, picks: &HashMap<String, Settle>, mode: Mode) -> Result<Merged> {
         let (how, expected, columns) = (o.how, o.expected, o.columns);
-        let (dry, rebase) = (mode == Mode::Dry, mode == Mode::Rebase);
+        let live = mode == Mode::Live;
+        let (dry, rebase) = (mode == Mode::Dry, mode == Mode::Rebase || live);
         SETTLED.set(Settled::NONE);
         // `parent` is the world merged into: the branch's parent, or `into`
         let (child, parent, name, into) = {
@@ -7425,6 +7601,9 @@ impl Core {
         }
         if *parent_gone {
             return Err(Error::NoBranch(name)); // `into` merged or discarded meanwhile
+        }
+        if !rebase && !self.replaying() && RECORDED.get().is_none() {
+            self.never_merges(b, &name)?;
         }
         // either side merged by a consolidation of its parent (see `consolidate::Hold`)
         self.check_held(b, &child)?;
@@ -7593,9 +7772,45 @@ impl Core {
         };
         let columns_reviewed =
             policy.iter().chain(also.iter()).any(|p| !p.review_columns.is_empty() || p.max_nulled.is_some());
+        // (a live world's rows, where its parent's table has other columns now, as that table holds them)
+        let restated = match live {
+            true => self.restate(&mut diff, [&base_state, &ours_state, &theirs_state])?,
+            false => Default::default(),
+        };
+        // (and its tables, where both sides changed one: see `live::settle_tables`)
+        let gone_tables = match live {
+            true => self.settle_tables(&mut diff, [&base_state, &theirs_state])?,
+            false => vec![],
+        };
+        // (a sandbox's rows never reach its parent: a row both changed, in different columns, has both changes)
+        let columns = columns || (live && self.sandboxed(b));
         // resolve: the three-way result, which nothing here has judged yet
         // what it changes, kept for the SERIALIZABLE transactions open meanwhile (see `Serial`)
         let serial_diff = (tx && child.serial_open.lock().unwrap().is_some()).then(|| diff.clone());
+        let sides = [&base_state, &ours_state, &theirs_state];
+        let mut resolved = self.resolve(diff, sides, parent.born, picks, how, columns, &rules, live, &restated)?;
+        // a live world brought up (see `live`): a row both sides changed stays as the world has it, and in conflict: its
+        // fork point is still what both started from (`kept`)
+        let live = live && resolved.schema_clash.is_empty();
+        let (mut kept, rows) = match live {
+            true => self.keep_conflicts(&mut resolved, sides, &restated, &gone_tables, self.sandboxed(b))?,
+            false => Default::default(),
+        };
+        self.settle_constraint_rows(&mut resolved, sides, parent.born, picks, b)?;
+        if live {
+            // (what is left of those follows the rows it indexes: a value two rows have now is found below)
+            resolved.conflicts.retain(|c| !sql::internal(&c.key));
+            // (a table the world dropped: the parent's rows of it, changed or new, aren't the world's to have)
+            for k in self.rows_of_tables(&gone_tables, &theirs_state)? {
+                resolved.apply.retain(|c| c.key != k);
+                resolved.apply.push(Change { key: k, before: None, after: None });
+            }
+            // (nor do the index and constraint rows behind a row kept move on)
+            for k in self.behind(&rows, &base_state, &theirs_state)? {
+                let was = self.val(&base_state, &k)?;
+                kept.push((k, was));
+            }
+        }
         let Resolved {
             mut apply,
             mut conflicts,
@@ -7606,7 +7821,7 @@ impl Core {
             overwrote,
             counts,
             packing,
-        } = self.resolve(diff, [&base_state, &ours_state, &theirs_state], parent.born, picks, how, columns, &rules)?;
+        } = resolved;
         // the world merged into with the definitions this merge brings it (see `Resolved::packing`)
         let packing_view = View { s: packing, ..parent_view.clone() };
         // validate: everything from here to `publish` can refuse the merge or hold it for review, and nothing else
@@ -7880,6 +8095,7 @@ impl Core {
             }
             if let Some(set) = stale_set {
                 broken.extend(self.stale_reasons(set, &name, &base_state, &theirs_state, &wrote)?);
+                broken.extend(live::reads_noted(&child.info.read().unwrap().meta));
             }
             if let Some(p) = policy.iter().chain(also.iter()).find(|p| p.review_every).filter(|_| !tx && !rebase)
                 && broken.is_empty()
@@ -7978,7 +8194,7 @@ impl Core {
             }
         }
         let n = apply.len();
-        let keys: Vec<String> = apply.iter().map(|c| c.key.clone()).collect();
+        let mut keys: Vec<String> = apply.iter().map(|c| c.key.clone()).collect();
         if tx {
             // a transaction's COMMIT on main is a change made straight into it
             self.guard_main(&name, keys.iter().map(String::as_str))?;
@@ -8043,7 +8259,9 @@ impl Core {
             p.into_iter()
                 .chain(also.clone())
                 .filter(|p| {
-                    p.all_rows_per_hour.is_some() || p.all_deletes_per_hour.is_some() || p.all_effects_per_hour.is_some()
+                    p.all_rows_per_hour.is_some()
+                        || p.all_deletes_per_hour.is_some()
+                        || p.all_effects_per_hour.is_some()
                 })
                 .map(|p| {
                     let (rows, deletes, effects) = agents::counts(&apply);
@@ -8108,6 +8326,27 @@ impl Core {
             set.push((ch.key, v));
         }
         let before = View { core: self, born: parent.born, s: parent.snapshot(), branch: String::new(), reads: None };
+        // what a row needs by the merged table's definition, which the side it comes from may not have had (a parent left
+        // as the branch forked from it has no side of its own: see `unchanged`): its generated columns and limits, then
+        // its UNIQUE and reference rows
+        if self.rechecks() && !base_state.same(&theirs_state) {
+            let failed = |e: sql::SqlError| Error::Constraint {
+                code: e.code,
+                message: format!("{}; nothing was merged", e.message),
+            };
+            let now = |next: &State| View { s: next.clone(), ..before.clone() };
+            let rows = sql::refit(&now(&next), &before, &now(&ours_state), &keys, b, &name).map_err(failed)?;
+            let made: Vec<String> = rows.iter().map(|(k, _)| k.clone()).collect();
+            live::put_rows(&mut next, &mut set, rows);
+            if !made.is_empty() {
+                let moved = self.moved_constraint_rows(&now(&next), &before, &made, b).map_err(failed)?;
+                live::put_rows(&mut next, &mut set, moved);
+                let had: std::collections::HashSet<String> = keys.iter().cloned().collect();
+                keys.extend(made.into_iter().filter(|k| !had.contains(k)));
+            }
+            let missing = self.missing_constraint_rows(&now(&next), &keys, b).map_err(failed)?;
+            live::put_rows(&mut next, &mut set, missing);
+        }
         let after = View { core: self, born: parent.born, s: next.clone(), branch: String::new(), reads: None };
         let entries = match sql::reindex(&after, &before, &keys, b) {
             Ok(entries) => entries,
@@ -8157,6 +8396,16 @@ impl Core {
             Some(set) => self.stale_reasons(set, &name, &base_state, &theirs_state, &wrote)?,
             None => vec![],
         };
+        if !tx && stale_set.is_some() {
+            let meta = child.info.read().unwrap().meta.clone();
+            match rebase {
+                // (a live world moves on past what it read, once its metadata says why its merge is to be held)
+                true if live && live::all_noted(&meta, &stale) => stale.clear(),
+                true if live => return Ok(Merged::Reads(stale)),
+                true => {}
+                false => stale.extend(live::reads_noted(&meta)),
+            }
+        }
         // and what SERIALIZABLE transactions committed into it since this one began (`Serial`): a row they changed
         // and changed back reads the same at both ends
         let from = child.serial_open.lock().unwrap().as_ref().map(|o| o.from);
@@ -8176,7 +8425,10 @@ impl Core {
                     let shown: Vec<String> = hit.iter().take(5).map(|k| agents::shown_key(k)).collect();
                     stale.insert(
                         0,
-                        format!("read rows another SERIALIZABLE transaction wrote since it began: {}", shown.join(", ")),
+                        format!(
+                            "read rows another SERIALIZABLE transaction wrote since it began: {}",
+                            shown.join(", ")
+                        ),
                     );
                 }
             }
@@ -8272,10 +8524,19 @@ impl Core {
                     ),
                 });
             }
-            let taken = self
-                .state_diff_iter(&base_state, &theirs_state, None)?
-                .filter(|c| c.as_ref().map_or(true, |c| shown(&c.key)))
-                .count();
+            let mut base = theirs_state;
+            for (k, v) in &kept {
+                base.set(k, v.clone());
+            }
+            let mut taken = 0;
+            let mut moved = !live;
+            for c in self.state_diff_iter(&base_state, &base, None)? {
+                moved = true;
+                taken += c.map_or(1, |c| shown(&c.key) as usize);
+            }
+            if !moved {
+                return Ok(Merged::Done(0, 0, vec![], None)); // a live world already there
+            }
             let to = Publish {
                 b,
                 name: &name,
@@ -8289,7 +8550,7 @@ impl Core {
                 version: actual,
                 audit: None,
             };
-            return self.publish(to, Disposition::Rebased { theirs: theirs_state, taken });
+            return self.publish(to, Disposition::Rebased { base, kept, live, own: false, taken });
         }
         // rows it locked: refused if changed, or locked FOR UPDATE by a merge, since it forked
         let locked = match stays || rebase {
@@ -8496,7 +8757,7 @@ impl Core {
         for (k, v) in &book {
             next.set(k, v.as_deref().map(Val::from));
         }
-        let applied = |kind: disk::AppliedKind, settled: &[(String, Option<Val>)]| {
+        let applied = |kind: disk::AppliedKind, settled: &[(String, Option<Val>)], part: bool, own: bool| {
             self.record(|| {
                 let rows: Vec<(&str, Option<&str>)> = set.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
                 Op::Applied(Box::new(disk::Applied {
@@ -8507,17 +8768,20 @@ impl Core {
                     target_id: target_id.as_str(),
                     version,
                     applied: n as u64,
-                    part: !o.only_tables.is_empty() || !o.only_keys.is_empty(),
+                    part,
                     at,
                     digest,
                     rows,
-                    ledger: book.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect(),
+                    ledger: match own {
+                        true => vec![(live::OWN, None)],
+                        false => book.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect(),
+                    },
                     settled: settled.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect(),
                 }))
             })
         };
         match d {
-            Disposition::Rebased { theirs, taken } => {
+            Disposition::Rebased { base, kept, live, own, taken } => {
                 // the world as if forked now: its fork point the parent as it is, its own changes on
                 // top as the merge would leave them. What it read stays as it was (unchanged, as
                 // checked), so a later merge checks those reads from the new fork point
@@ -8525,7 +8789,7 @@ impl Core {
                 self.flush_batch(child);
                 self.flush_batch(parent);
                 let rec = match physical {
-                    true => applied(disk::AppliedKind::Rebase, &[]),
+                    true => applied(disk::AppliedKind::Rebase, &kept, live, own),
                     false => self.record(|| {
                         Op::Rebase(
                             b,
@@ -8538,9 +8802,12 @@ impl Core {
                 let mut snap = child.snap.write().unwrap(); // held through the append, as `write` does
                 *snap = next;
                 child.stamp.store(stamp(), Ordering::Relaxed);
-                *child.base.write().unwrap() = theirs;
-                child.version.fetch_add(1, Ordering::Relaxed);
-                child.active.store(at, Ordering::Relaxed);
+                *child.base.write().unwrap() = base;
+                // (a live world's own changes are as they were, so the version someone saw of them is too)
+                if !live {
+                    child.version.fetch_add(1, Ordering::Relaxed);
+                    child.active.store(at, Ordering::Relaxed);
+                }
                 // its fork point moved: going back past now would put back rows as they sat on the old
                 // one (see `restore`). Set with the rebase, under its locks, and again by its replay
                 child.info.write().unwrap().meta.insert(REBASED.into(), serde_json::json!(at));
@@ -8551,7 +8818,12 @@ impl Core {
                 self.flush_batch(child); // the merge reads them
                 self.flush_batch(parent);
                 let rec = match physical {
-                    true => applied(disk::AppliedKind::Partial, &settled),
+                    true => applied(
+                        disk::AppliedKind::Partial,
+                        &settled,
+                        !o.only_tables.is_empty() || !o.only_keys.is_empty(),
+                        false,
+                    ),
                     false => self.record(|| Op::MergeSome {
                         branch: b,
                         into: into.unwrap_or(""),
@@ -8587,7 +8859,7 @@ impl Core {
             Disposition::Retired { locked } => {
                 // rows settled here are logged as the values they got, so replay settles them the same
                 let rec = match physical {
-                    true => applied(disk::AppliedKind::Whole, &[]),
+                    true => applied(disk::AppliedKind::Whole, &[], false, false),
                     false => self.record(|| match logged.is_empty() {
                         true => Op::Merge(b.to_string(), how, expected),
                         false => Op::MergeWith(b.to_string(), how, expected, logged),
@@ -9651,6 +9923,8 @@ enum Merged {
     /// those of them only a person may approve it past (see `MergePolicy::person_only`), and the branch's version
     /// they were checked at
     Review(String, Vec<String>, Vec<String>, u64),
+    /// a live world's rebase, not done: why its merge is to be held for what it read, to note first (see `live`)
+    Reads(Vec<String>),
 }
 
 /// What `merge_locked` does with what it works out.
@@ -9662,6 +9936,8 @@ enum Mode {
     Dry,
     /// moves the branch's fork point up to its parent as it is (see `rebase`): the parent doesn't change
     Rebase,
+    /// `Rebase`, of a live world: rows both sides changed stay in conflict (see `live`)
+    Live,
 }
 
 /// Rows a logged merge settled (see `Op::MergeWith`), to settle them the same on replay.
@@ -10294,9 +10570,11 @@ enum Disposition<'a> {
     /// A partial merge (`ONLY`), or one `into` another world: the world stays, its fork point moved on for the rows
     /// that merged into its parent (`settled`; none for `into`).
     Advanced { into: Option<&'a str>, settled: Vec<(String, Option<Val>)> },
-    /// A rebase: the world's fork point is the parent as it is (`theirs`), its own changes on top; `taken`: rows of
-    /// the parent's it took in.
-    Rebased { theirs: State, taken: usize },
+    /// A rebase: the world's fork point is the parent as it is (`base`), its own changes on top; `taken`: rows of
+    /// the parent's it took in. A live world's (`live`) keeps the old fork point for rows in conflict (`kept`, in
+    /// `base` already): see `live`.
+    /// `own`: the rows set are over the world's own state (see `live::OWN`).
+    Rebased { base: State, kept: Vec<(String, Option<Val>)>, live: bool, own: bool, taken: usize },
 }
 
 /// A merge's three-way result (see `Core::resolve`), before anything has judged it.

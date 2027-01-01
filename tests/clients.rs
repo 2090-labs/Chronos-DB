@@ -603,3 +603,77 @@ fn a_stopped_server_keeps_acknowledged_writes() {
     assert!(!db.world("w").unwrap().flagged, "a stop is no crash");
     db.merge("w", chronos::Resolve::Fail).unwrap();
 }
+
+/// `-c chronos.confined=on` at a Postgres login (what a gateway asks for a run's client): the connection may change its
+/// own world, and nothing it sends takes it out of it, merges it or lifts that.
+#[test]
+fn a_confined_postgres_connection_stays_in_its_world() {
+    let dir = std::env::temp_dir().join(format!("chronos-serve-{}-confined", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let admin = "confined-admin-confined-admin";
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chronos"));
+    cmd.args(["serve", dir.to_str().unwrap()]).env("CHRONOS_ADMIN_TOKEN", admin);
+    let s = common::serve(&mut cmd, true);
+    let port = s.pg;
+    let _server = Server(s.child, dir);
+    let connect = |user: &str, password: &str, world: &str, options: &str| {
+        let mut c = postgres::Config::new();
+        c.host("127.0.0.1").port(port).user(user).password(password).dbname(world).options(options);
+        c.connect(postgres::NoTls)
+    };
+    let mut main = connect("chronos", admin, "main", "").unwrap();
+    main.batch_execute("create table t (id int primary key, v text); insert into t values (1, 'a')").unwrap();
+    let row = main.query_one("create agent bot with (can = 'read,fork,write_own,write_main,merge_own')", &[]).unwrap();
+    let token: String =
+        (0..row.len()).filter_map(|i| row.try_get::<_, String>(i).ok()).max_by_key(String::len).unwrap();
+    connect("bot", &token, "main", "").unwrap().batch_execute("create world w; create world other").unwrap();
+
+    let mut c = connect("bot", &token, "w", "-c chronos.confined=off -c chronos.confined=on").unwrap();
+    c.batch_execute("update t set v = 'w' where id = 1; insert into t values (2, 'b')").unwrap();
+    assert_eq!(c.query("select v from t where id = $1", &[&1]).unwrap()[0].get::<_, String>(0), "w");
+    let refused = [
+        "merge world w",
+        "use world other",
+        "set chronos.world = 'other'",
+        "set chronos.world = 'main'",
+        "rebase world w",
+        "create world third",
+        "drop world other",
+        "alter system set protect_main = on",
+        "create agent more with (can = 'read')",
+        "do $$ begin execute 'merge world w'; end $$",
+        "explain analyze merge world w",
+    ];
+    for round in 0..2 {
+        for sql in refused {
+            assert!(c.batch_execute(sql).is_err(), "{sql} (round {round})");
+            let _ = c.batch_execute("rollback");
+        }
+        // (set_config keeps the value and moves nothing: only a SET is SWITCH WORLD by another name)
+        for sql in [
+            "select set_config('chronos.world', 'main', false)",
+            "begin; select set_config('chronos.world', 'main', true)",
+        ] {
+            let _ = c.batch_execute(sql);
+            let n = c.query("select count(*) from t", &[]).unwrap()[0].get::<_, i64>(0);
+            assert_eq!(n, 2, "still in its world, which has two rows (main has one): {sql}");
+            let _ = c.batch_execute("rollback");
+        }
+        // what a pooler sends between clients doesn't lift it; nor does setting the option
+        c.batch_execute("discard all").unwrap();
+        let _ = c.batch_execute("set chronos.confined = off");
+        let _ = c.batch_execute("reset all");
+    }
+    assert_eq!(c.query("select count(*) from t", &[]).unwrap()[0].get::<_, i64>(0), 2, "still in its world");
+    assert_eq!(main.query("select v from t", &[]).unwrap().len(), 1, "main is as it was");
+    // a world with its agent's own name: that world, where a database named as the user is main otherwise
+    main.batch_execute("create world bot").unwrap();
+    main.batch_execute("grant write on world bot to bot").unwrap();
+    let mut own = connect("bot", &token, "bot", "-c chronos.confined=on").unwrap();
+    own.batch_execute("insert into t values (3, 'own')").unwrap();
+    assert_eq!(own.query("select v from t", &[]).unwrap().len(), 2);
+    assert_eq!(main.query("select v from t", &[]).unwrap().len(), 1, "main is as it was");
+    // the same agent without it merges: it is the option that held it
+    connect("bot", &token, "w", "").unwrap().batch_execute("merge world w").unwrap();
+    assert_eq!(main.query("select v from t", &[]).unwrap().len(), 2);
+}

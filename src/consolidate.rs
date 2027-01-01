@@ -406,6 +406,9 @@ impl Core {
         if kids.is_empty() {
             return Ok(0);
         }
+        for (c, _) in &kids {
+            self.never_merges(c, p)?;
+        }
         // a child with worlds of its own couldn't be discarded after: refused before anything
         {
             let m = self.branches.read().unwrap();

@@ -404,6 +404,38 @@ past the changes only once main took them, so a server stopped halfway reads the
   Drop the slot (`chronos refresh ./crm --unfollow`) when the folder won't be followed again, and on Postgres 13 or
   later set `max_slot_wal_keep_size` so a forgotten slot can't fill the disk.
 
+### Live worlds: production's changes in an open world
+
+A world keeps the rows it forked with until someone runs `REBASE WORLD`. A live world takes its parent's changes by
+itself, its own kept on top:
+
+```sql
+create world staging with (live = true);      -- or, for one there is: alter world staging set (live = true)
+```
+
+With `serve --follow`, a change committed in Postgres goes to main and on into each live world. While one is open the
+server reads Postgres's changes 5 times a second. This is polling of a replication slot, not a push.
+
+- **A row only Postgres changed** (inserted, updated, deleted) changes in the world. **A row only the world changed**
+  stays as the world has it.
+- **A row both changed is a conflict.** The world's row stays, and the row is flagged until it is settled: `MERGE`
+  refuses it (40001) and writes nothing. HTTP `live` with `{"branch": "staging"}` lists each one as it was, as the
+  world has it and as Postgres has it. Settle it with `REBASE WORLD staging RESOLVE ('orders/1' = OURS | THEIRS)`, or
+  in the merge. The other rows keep coming in meanwhile.
+- **Columns added, dropped, renamed or retyped in Postgres** come in too, the world's own rows restated to fit.
+- **Nothing is written to Postgres** by any of this: only a merge does that.
+- **A world held for review, or proposed, is paused**, so a person decides on what they were shown.
+- **`blocked`** in the status means the world can't take the changes as a whole, with the reason: both sides added a
+  row under one unique value, or a row's parent row was deleted there. It stays as it was until either side moves.
+- **`check_reads`:** if a row the world read changes, the new row comes in and the world's merge is held for it.
+- **For a staging database** make it a [sandbox](../reference/worlds.md#sandbox-worlds) too: it never merges, and takes
+  your app's migrations.
+- **Limits:** a transaction open in the world whose row Postgres changed meanwhile fails at `COMMIT` (40001): try it
+  again. `RESTORE WORLD` can't go back past the last change taken in. Each change costs work for every live world
+  (about 15 µs a world for one row), whatever the world changed itself; a change to a table's columns in Postgres
+  costs in proportion to the rows and indexes the world changed there, once. MySQL and MariaDB aren't followed, so a
+  live world there moves only with the refresh timer. Drop live worlds before going back to an older Chronos.
+
 ## Undoing a merge that reached Postgres
 
 `UNDO MERGE OF WORLD w` (or HTTP `undo_merge`) on a merge into main puts the rows back through Postgres: they go

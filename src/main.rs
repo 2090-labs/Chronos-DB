@@ -1005,6 +1005,8 @@ fn main() {
                 }
             });
         }
+        let (moved, main_moved) = std::sync::mpsc::sync_channel::<()>(1);
+        let following = follow;
         // --follow: main takes Postgres's rows as they change there, through a replication slot (see
         // chronos::attach::follow)
         if follow {
@@ -1019,9 +1021,13 @@ fn main() {
                 let mut failing: Option<String> = None;
                 let mut wait = FOLLOW_EVERY;
                 loop {
-                    std::thread::sleep(wait);
+                    // (sooner while a live world waits for it, and never long after the database is back)
+                    std::thread::sleep(if db.any_live() { wait.min(FOLLOW_LIVE.max(wait / 12)) } else { wait });
                     match chronos::attach::follow(&db) {
                         Ok(r) => {
+                            if r.changed() > 0 {
+                                let _ = moved.try_send(()); // live worlds: now, not at their next look
+                            }
                             if failing.take().is_some() {
                                 eprintln!("chronos: following the database's changes again");
                             }
@@ -1036,7 +1042,8 @@ fn main() {
                                 ),
                                 None => {}
                             }
-                            wait = FOLLOW_EVERY;
+                            // (more left there: read on now)
+                            wait = if r.more { std::time::Duration::ZERO } else { FOLLOW_EVERY };
                             said(&r, from);
                         }
                         Err(e) => {
@@ -1046,6 +1053,27 @@ fn main() {
                             }
                             wait = (wait * 2).min(std::time::Duration::from_secs(60));
                         }
+                    }
+                }
+            });
+        }
+        // live worlds: brought up to their parent whatever moved it (the follow above brings them its own changes at
+        // once; this has the rest: merges, refreshes, a world held until now)
+        {
+            let db = sh.db.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let began = std::time::Instant::now();
+                    said_live(db.keep_live());
+                    // (many live worlds, or ones with much of their own: at most a fifth of the time goes on them, and
+                    // the follow never waits for it)
+                    let took = began.elapsed();
+                    if took > LIVE_EVERY / 10 {
+                        std::thread::sleep(took * 4);
+                    }
+                    match following {
+                        true => drop(main_moved.recv_timeout(LIVE_EVERY)),
+                        false => std::thread::sleep(LIVE_EVERY), // (no one to wake it)
                     }
                 }
             });
@@ -1588,6 +1616,19 @@ fn is_sql(line: &str) -> bool {
 /// A time such as `90`, `90s`, `5m` or `1h` (seconds without a unit), at least one second.
 /// How often `serve --follow` reads Postgres's changes.
 const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// And while a live world is open.
+const FOLLOW_LIVE: std::time::Duration = std::time::Duration::from_millis(200);
+/// How often live worlds are looked at (see `Core::keep_live`): nothing to do for one whose parent hasn't moved.
+const LIVE_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Live worlds that couldn't be brought up, said once each until that changes.
+fn said_live(done: Vec<(String, Result<usize, String>)>) {
+    for (w, r) in done {
+        if let Err(e) = r {
+            eprintln!("chronos: live world {w} stays where it is: {e}");
+        }
+    }
+}
 
 /// The database a folder is attached to, by its name, for what is said to a person.
 fn source_name(db: &Db) -> &'static str {

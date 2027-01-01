@@ -3978,6 +3978,8 @@ pub struct Refreshed {
     pub at: u64,
     /// the replication slot `follow` made (and refreshed every table, as its changes start there)
     pub slot: Option<String>,
+    /// a `follow` read as many changes as it takes at a time, and the source has more
+    pub more: bool,
 }
 
 impl Refreshed {
@@ -4114,6 +4116,7 @@ fn pg_refresh_skipping(
     only: Option<&[usize]>,
     timer: bool,
 ) -> std::result::Result<Refreshed, String> {
+    let _landing = crate::live::Landing(core); // (see `reshape`)
     let mut pg = att.lease()?;
     let (unread, seen) = match only {
         None => unwritten(att, &mut pg, timer),
@@ -4447,11 +4450,23 @@ pub fn follow(core: &Core) -> std::result::Result<Refreshed, String> {
     let Some(att) = core.attached.as_deref() else {
         return Err("this folder isn't attached to a database (chronos attach makes one that is)".into());
     };
-    let _held = att.hold();
-    if att.pending() {
-        resolve(core).map_err(|e| format!("a merge written to Postgres before isn't settled yet: {e}"))?;
+    // (what live worlds' status says of how old main may be: see `crate::live`)
+    let at = crate::now_ms();
+    let out = {
+        let _held = att.hold();
+        match att.pending() {
+            true => resolve(core)
+                .map(|_| ())
+                .map_err(|e| format!("a merge written to Postgres before isn't settled yet: {e}")),
+            false => Ok(()),
+        }
+        .and_then(|()| att.src.follow(core, att))
+    };
+    match &out {
+        Ok(r) if r.more => {}
+        out => core.followed(out.as_ref().map(|_| at).map_err(|e| e.as_str())),
     }
-    att.src.follow(core, att)
+    out
 }
 
 /// `follow`, of Postgres, with the write-back lock held and no write-back left pending.
@@ -4495,6 +4510,7 @@ fn pg_follow(core: &Core, att: &Attached) -> std::result::Result<Refreshed, Stri
         })
         .map_err(|e| format!("moving replication slot {slot} past what main took: {e}"))?;
     }
+    out.more = more;
     // (main is as Postgres was when the slot was read; the record is written at most once a minute)
     if !more && (out.changed() > 0 || at.saturating_sub(att.refreshed_at()) > 60_000) {
         att.refreshed(at).map_err(|e| e.to_string())?;
@@ -4902,6 +4918,7 @@ fn take_labels(core: &Core, pg: &mut Client, out: &mut Refreshed) -> Result<()> 
 /// (see `forked_before`): main's rows read its rows by column, and a renamed column would read as never set.
 fn reshape(core: &Core, att: &Attached, ti: usize, re: Reshape) -> std::result::Result<(), String> {
     let db = core.db().ok_or("no database")?;
+    core.hold_live();
     let t = att.tables()[ti].clone();
     let main = core.view(MAIN).map_err(|e| e.to_string())?;
     let schema = core.val(&main.s, &format!("{}/{}", crate::sql::SCHEMAS, t.name)).map_err(|e| e.to_string())?;
