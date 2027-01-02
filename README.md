@@ -72,7 +72,7 @@ If a merge keeps to every rule (no deletes, at most 500 rows, nothing in `paymen
 
 ## Contents
 
-- [What's new in 0.6](#whats-new-in-06)
+- [What's new in 0.10](#whats-new-in-010)
 - [Install](#install)
 - [Quickstart: five minutes](#quickstart-five-minutes)
 - [Chronos Studio](#chronos-studio)
@@ -85,6 +85,31 @@ If a merge keeps to every rule (no deletes, at most 500 rows, nothing in `paymen
 - [Feedback and contributing](#feedback-and-contributing)
 - [What's in this repository](#whats-in-this-repository)
 - [License](#license)
+
+## What's new in 0.10
+
+- **Live worlds.** `CREATE WORLD w WITH (live = true)` makes a world that takes its parent's changes by itself under `chronos serve`. Beside Postgres with `--follow`, a change committed there arrives in about a fifth of a second (measured on one machine). A row both sides changed stays as the world has it until someone settles it.
+- **Sandbox worlds.** `CREATE WORLD w WITH (sandbox = true)` makes a world that never merges, whoever asks. Beside an attached database it also takes an app's migrations. Make it live too, and you have a staging database that keeps up with production.
+- **Connections held to one world.** With `-c chronos.confined=on`, a Postgres connection can change only its own world: no merge, no switch, no settings.
+- **Merges keep every constraint.** UNIQUE, FOREIGN KEY, NOT NULL, generated columns and length limits hold for every row a merge brings, including ones added after the fork. After upgrading, run `VERIFY DATABASE` once: it lists rows an earlier merge left wrong. A folder with a live world that took changes can't be opened by an older Chronos.
+
+## What's new in 0.9
+
+- **0.9.5: clearer records.** `CLAIM OUTBOX` always says which merge an effect came from, and a merge recovered after a crash says who approved it. Deep SQL no longer fails in the Linux shell or over stdio MCP.
+- **0.9.4: a fix for wrong results after `ALTER TABLE`.** On 0.9.3 and earlier, a filter on a column just added, renamed or dropped could miss rows until a restart. If you change columns on tables in use, upgrade. `ORDER BY <primary key> LIMIT n` now reads n rows, not the whole table.
+- **0.9.3: tighter tenant agents.** An agent held to a tenant can't reach another tenant's rows through a foreign key or a cascading delete.
+- **0.9.0: security review.** Fixes for 36 findings of a code review of 0.8.0, six of them high, and confined SQL for gateways. **Breaking:** a `CHRONOS_KEY_FILE` that others may read is refused; `chmod 600` it.
+
+## What's new in 0.8
+
+0.7.0 was tagged but never published, so its changes are here too.
+
+- **A new licence.** From 0.8.0 the engine is under FSL-1.1-ALv2: use it for anything except a competing product or service, and each version becomes Apache-2.0 two years after its release. 0.6.2 and earlier stay under BUSL-1.1.
+- **Agent memory.** `memory_add`, `memory_search`, `memory_forget` and more, over MCP and HTTP. Search combines keywords, vectors, recency and importance, and every memory has a history. Chronos makes no model calls: you send the vectors.
+- **`SERIALIZABLE` transactions.** A commit is refused (40001) if another commit changed what it read.
+- **Transactions across worlds.** One transaction may switch worlds and commit its changes to several of them together.
+- **Try a migration first.** `chronos rehearse` runs it on a copy and reports the timings, the rows rewritten and the rows left breaking a constraint.
+- **TLS on by default in Docker.** **Breaking:** a container started without a certificate exits instead of serving in plain text. Plain HTTP is still there if you ask for it.
 
 ## What's new in 0.6
 
@@ -287,7 +312,7 @@ Chronos DB is a **public beta**, at 0.10.0 today. Use it with staging copies fir
 | Differential tests against a real Postgres 17 (`tests/pgdiff.rs`) | 495 tests, each giving the same rows or the same error class |
 | Speed, one client over the protocol, same machine, both flushing every commit (2026-09-28) | key lookups and updates level with Postgres 17; single-row commits 3–11% faster; slower than Postgres for merges under 1,000 concurrent agents |
 
-Known gaps include: no C extensions or functions in languages other than SQL and PL/pgSQL (common extensions such as `vector`, `pgcrypto`, `citext`, `hstore` and `pg_trgm` are built in); `SERIALIZABLE` is refused rather than weakened; no replication or `pg_hba.conf`; text sorts by bytes unless a column has an ICU collation. Full list and tested drivers and ORMs: [Postgres compatibility](docs/postgres-compatibility.md#where-it-stands-beta).
+Known gaps include: no C extensions or functions in languages other than SQL and PL/pgSQL (common extensions such as `vector`, `pgcrypto`, `citext`, `hstore` and `pg_trgm` are built in); no replication or `pg_hba.conf`; text sorts by bytes unless a column has an ICU collation. Full list and tested drivers and ORMs: [Postgres compatibility](docs/postgres-compatibility.md#where-it-stands-beta).
 
 ### Beside which databases
 
