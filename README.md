@@ -32,7 +32,7 @@ It speaks the Postgres wire protocol, so `psql`, drivers and ORMs connect to it.
 <p align="center"><img src="docs/assets/attach-demo.gif" alt="An agent cleans up a CRM in its own world beside a real Postgres: the diff, a merge policy holding back its deletes, Postgres unchanged until a person approves, then the change written to Postgres" width="820"></p>
 
 > [!IMPORTANT]
-> **Public beta (0.6.2).** Try it on a staging copy first, not production. It is built by a small team, with one engineer on the engine, and has no outside production use yet. Chronos is not Postgres: it runs much of Postgres 16's SQL, not all of it. Read [Where it stands](#where-it-stands) before you move data in.
+> **Public beta (0.10.0).** Try it on a staging copy first, not production. It is built by a small team, with one engineer on the engine, and has no outside production use yet. Chronos is not Postgres: it runs much of Postgres 16's SQL, not all of it. Read [Where it stands](#where-it-stands) before you move data in.
 
 | | |
 |---|---|
@@ -128,7 +128,7 @@ Options, set as environment variables for the script:
 | Variable | What it does |
 |---|---|
 | `CHRONOS_INSTALL_DIR=<folder>` | installs into another folder you can write (default `~/.local/bin`) |
-| `CHRONOS_VERSION=v0.6.2` | installs a given release tag instead of the latest |
+| `CHRONOS_VERSION=v0.10.0` | installs a given release tag instead of the latest |
 | `CHRONOS_VERIFY=1` | requires the signature check (keyless, Sigstore), which runs anyway when [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) is installed; `CHRONOS_VERIFY=0` skips it |
 
 If `~/.local/bin` isn't on your `PATH`, the script says so; add it with `export PATH="$HOME/.local/bin:$PATH"`. The examples below use `psql`: `brew install libpq` on macOS, `sudo apt-get install postgresql-client` on Debian or Ubuntu.
@@ -274,7 +274,7 @@ Other things in the box: time travel (`select * from orders as of '-1 hour'`, `r
 
 ## Where it stands
 
-Chronos DB is a **public beta**, at 0.6.2 today. Use it with staging copies first. The figures below, with their sources: [headline facts](docs/facts.md). More detail: [What Chronos guarantees today](docs/guarantees.md) and [What it protects, and what it doesn't](docs/what-chronos-protects.md).
+Chronos DB is a **public beta**, at 0.10.0 today. Use it with staging copies first. The figures below, with their sources: [headline facts](docs/facts.md). More detail: [What Chronos guarantees today](docs/guarantees.md) and [What it protects, and what it doesn't](docs/what-chronos-protects.md).
 
 **Project.** A small team; one engineer writes the engine. The storage engine has not had an outside review. No outside production use yet.
 
@@ -392,7 +392,7 @@ The same pages, with search, are on the [docs site](https://chronosdb-docs.verce
 - **Security issues:** report them privately, as [SECURITY.md](SECURITY.md) describes.
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-What changed in each release: [CHANGELOG.md](CHANGELOG.md). The newest build is always at [releases/latest](https://github.com/2090-labs/Chronos-DB/releases/latest); as this page was written that was [v0.6.2](https://github.com/2090-labs/Chronos-DB/releases/tag/v0.6.2), 2026-11-19.
+What changed in each release: [CHANGELOG.md](CHANGELOG.md). The newest build is always at [releases/latest](https://github.com/2090-labs/Chronos-DB/releases/latest); as this page was written that was [v0.10.0](https://github.com/2090-labs/Chronos-DB/releases/tag/v0.10.0), 2027-01-01.
 
 ## What's in this repository
 
